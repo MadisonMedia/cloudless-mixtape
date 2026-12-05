@@ -16,13 +16,16 @@ export class MixtapePanel extends LitElement {
     :host {
       display: block;
       height: 100%;
+      min-height: 100vh;
+      min-height: 100dvh;
       background: #101014;
       color: #fff;
     }
     .page {
       display: grid;
       grid-template-rows: auto minmax(0, 1fr);
-      height: 100%;
+      height: 100vh;
+      height: 100dvh;
     }
     .bar {
       display: flex;
@@ -38,7 +41,9 @@ export class MixtapePanel extends LitElement {
       --app-header-text-color: #fff;
     }
     cloudless-mixtape-player {
+      display: block;
       min-height: 0;
+      height: 100%;
     }
   `;
 

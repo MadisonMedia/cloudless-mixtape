@@ -457,10 +457,12 @@ export const playerStyles = css`
 
   /* ---------- nothing plays ---------- */
   .idle-box {
-    align-content: center;
+    align-content: safe center;
     gap: 12px;
     padding: 56px 16px 16px;
     text-align: center;
+    overflow-y: auto;
+    scrollbar-width: none;
   }
   .idle-icon {
     width: clamp(36px, 16cqmin, 64px);
@@ -526,6 +528,47 @@ export const playerStyles = css`
   }
   .tabs button.on {
     color: var(--mx-text);
+  }
+  .tabs .tab-ic,
+  .tabs .tab-short {
+    display: none;
+  }
+  /* Narrow: an app-like navigation with icon and short label, all tabs in view */
+  @container (max-width: 560px) {
+    .tabs {
+      gap: 0;
+      padding: 4px 4px 0;
+    }
+    .tabs button {
+      flex: 1 1 0;
+      min-width: 0;
+      display: grid;
+      justify-items: center;
+      gap: 2px;
+      min-height: 52px;
+      padding: 4px 2px 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .tabs .tab-ic {
+      display: block;
+      width: 22px;
+      height: 22px;
+    }
+    .tabs .tab-label {
+      display: none;
+    }
+    .tabs .tab-short {
+      display: block;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tabs button.on::after {
+      left: 22%;
+      right: 22%;
+    }
   }
   .tabs button.on::after {
     content: "";
@@ -907,8 +950,10 @@ export const playerStyles = css`
     overflow-x: auto;
     scrollbar-width: none;
   }
-  .tabs button {
-    flex: none;
+  @container (min-width: 561px) {
+    .tabs button {
+      flex: none;
+    }
   }
 
   /* ---------- message ---------- */
@@ -1053,7 +1098,15 @@ export const playerStyles = css`
     overflow: hidden;
   }
   .idle-box .tiles {
+    display: flex;
     width: min(100%, 460px);
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-snap-type: x proximity;
+  }
+  .idle-box .tile {
+    flex: 0 0 clamp(72px, 22cqw, 104px);
+    scroll-snap-align: start;
   }
   .tile {
     display: grid;
@@ -1086,7 +1139,7 @@ export const playerStyles = css`
   .tile:active {
     transform: scale(0.97);
   }
-  @container (max-height: 300px) {
+  @container (max-height: 420px) {
     .idle-box .tiles {
       display: none;
     }

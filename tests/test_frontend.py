@@ -29,6 +29,9 @@ async def test_pictures_of_music_assistant_are_passed_on(
     hass: HomeAssistant, hass_client_no_auth, aioclient_mock, entry, fake_ma
 ) -> None:
     assert await async_setup_component(hass, "http", {})
+    # The test client freezes the router, so everything that registers views comes first
+    assert await async_setup_component(hass, "websocket_api", {})
+    assert await async_setup_component(hass, "panel_custom", {})
     with patch.object(frontend.frontend, "add_extra_js_url"):
         await frontend.async_register_frontend(hass)
     client = await hass_client_no_auth()

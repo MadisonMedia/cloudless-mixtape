@@ -6,7 +6,7 @@ import { keyed } from "lit/directives/keyed.js";
 import { repeat } from "lit/directives/repeat.js";
 
 import { intervalWords, translator, type Translate } from "./i18n";
-import { icon } from "./icons";
+import { icon, type IconName } from "./icons";
 import "./clock";
 import "./library";
 import "./lyrics";
@@ -42,6 +42,14 @@ const FEATURE_SHUFFLE = 32768;
 const FEATURE_REPEAT = 262144;
 const STORE_LYRICS = "cloudless_mixtape_lyrics";
 const TABS: Tab[] = ["queue", "library", "devices", "mix", "stats", "settings"];
+const TAB_ICONS: Record<Tab, IconName> = {
+  queue: "queue",
+  library: "music",
+  devices: "speakers",
+  mix: "tune",
+  stats: "chart",
+  settings: "settings",
+};
 /** From this width on, queue rows show their actions at once instead of opening on a tap. */
 const WIDE_PX = 520;
 
@@ -703,7 +711,7 @@ export class MixtapePlayer extends LitElement {
               class=${this.tab === tab ? "on" : ""}
               @click=${() => (this.tab = tab)}
             >
-              ${t(tab)}
+              ${icon(TAB_ICONS[tab], "tab-ic")}<span class="tab-label">${t(tab)}</span><span class="tab-short">${tab === "queue" || tab === "settings" ? t(`tab_short_${tab}`) : t(tab)}</span>
             </button>`,
         )}
       </div>
