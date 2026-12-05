@@ -1372,6 +1372,123 @@ export const playerStyles = css`
     }
   }
 
+  /* ---------- narrow page: the stage folds to a bar ---------- */
+  .foldable .stage-box {
+    transition:
+      height calc(var(--mx-t) * 0.34s) var(--mx-ease),
+      min-height calc(var(--mx-t) * 0.34s) var(--mx-ease);
+  }
+  .foldable .stage {
+    transition:
+      opacity calc(var(--mx-t) * 0.22s) ease,
+      transform calc(var(--mx-t) * 0.34s) var(--mx-ease);
+    transform-origin: 50% 0;
+  }
+  .foldable.folded .stage-box {
+    height: 68px;
+    min-height: 0;
+  }
+  .foldable.folded .stage {
+    opacity: 0;
+    transform: scale(0.96) translateY(-12px);
+    pointer-events: none;
+    visibility: hidden;
+    transition:
+      opacity calc(var(--mx-t) * 0.18s) ease,
+      transform calc(var(--mx-t) * 0.34s) var(--mx-ease),
+      visibility 0s linear calc(var(--mx-t) * 0.34s);
+  }
+  .fold-bar {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 6px 0 12px;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    background: rgba(16, 16, 20, 0.35);
+    transition:
+      opacity calc(var(--mx-t) * 0.24s) ease,
+      transform calc(var(--mx-t) * 0.34s) var(--mx-ease);
+  }
+  .folded .fold-bar {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+    transition-delay: calc(var(--mx-t) * 0.08s);
+  }
+  .fold-bar:focus-visible {
+    outline: 2px solid var(--mx-accent);
+    outline-offset: -2px;
+  }
+  .fold-art {
+    flex: none;
+    width: 48px;
+    height: 48px;
+    border-radius: 8px;
+    object-fit: cover;
+    display: grid;
+    place-items: center;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .fold-art .ic {
+    width: 22px;
+    height: 22px;
+    opacity: 0.6;
+  }
+  .fold-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+  .fold-title,
+  .fold-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fold-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--mx-text);
+  }
+  .fold-sub {
+    font-size: 12.5px;
+    color: var(--mx-sub);
+  }
+  .fold-rating {
+    flex: none;
+    --mx-rating-size: 18px;
+    --mx-rating-hit: 28px;
+    --mx-rating-gap: 0px;
+  }
+  @container (max-width: 519px) {
+    .fold-rating {
+      display: none;
+    }
+  }
+  .fold-btn,
+  .fold-toggle {
+    flex: none;
+  }
+  .fold-pill {
+    flex: none;
+    min-height: 36px;
+    padding: 0 12px;
+  }
+  .fold-toggle .ic {
+    transform: rotate(180deg);
+    transition: transform calc(var(--mx-t) * 0.34s) var(--mx-ease);
+  }
+  .folded .fold-toggle .ic {
+    transform: none;
+  }
+
   /* ---------- lite mode for weak displays ---------- */
   .lite {
     --mx-motion: 0;

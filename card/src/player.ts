@@ -52,6 +52,10 @@ const TAB_ICONS: Record<Tab, IconName> = {
 };
 /** From this width on, queue rows show their actions at once instead of opening on a tap. */
 const WIDE_PX = 520;
+/** Scrolled this far, the stage of a narrow page folds to a bar. */
+const FOLD_AT_PX = 56;
+/** A pull this long at the top of the content unfolds it again. */
+const PULL_PX = 64;
 
 /** The version in the address this copy of the card was loaded from, to notice when the integration has a newer one. */
 const OWN_VERSION = (() => {
@@ -115,6 +119,14 @@ export class MixtapePlayer extends LitElement {
   @state() private _playOverride: boolean | null = null;
   @state() private _songOverride: { uri: string; rating: number | null; favorite: boolean } | null = null;
   @state() private _volumeOverride: number | null = null;
+  /** Narrow page: the stage folded to a bar because the content was scrolled. */
+  @state() private _autoFolded = false;
+  /** Narrow page: the stage folded by hand; kept on this device. */
+  @state() private _handFolded = getPrefs().stage_folded;
+  private _scrollBody: HTMLElement | null = null;
+  private _ignoreScrollUntil = 0;
+  private _scrollFrame = 0;
+  private _pull: { x: number; y: number; top: number } | null = null;
 
   private _hass?: Hass;
   private _unsubscribe: (() => void) | null = null;
@@ -211,6 +223,7 @@ export class MixtapePlayer extends LitElement {
     this._partsObserver?.disconnect();
     this._listObserver?.disconnect();
     this._observedList = null;
+    this._unwatchScroll();
     this._observedTop = this._observedBottom = null;
     window.clearTimeout(this._volumeTimer);
     window.clearTimeout(this._toastTimer);
@@ -253,6 +266,8 @@ export class MixtapePlayer extends LitElement {
       if (old) {
         // The new tab slides in from the side it lies on; each tab keeps its own scroll position
         this._tabDir = TABS.indexOf(this.tab) >= TABS.indexOf(old) ? 1 : -1;
+        // Restoring the scroll position of the other tab must not fold or unfold the stage
+        this._ignoreScrollUntil = performance.now() + 500;
         const body = this.renderRoot?.querySelector<HTMLElement>(".panel-body");
         if (body) this._scrollByTab[old] = body.scrollTop;
       }
@@ -277,6 +292,7 @@ export class MixtapePlayer extends LitElement {
     this._loadAccent(entity);
     this._watchParts();
     this._watchList();
+    this._watchScroll();
     this._hintUpdate();
   }
 
@@ -294,6 +310,191 @@ export class MixtapePlayer extends LitElement {
     this._listObserver.disconnect();
     this._observedList = body;
     if (body) this._listObserver.observe(body);
+  }
+
+  /** Only the large player on a narrow page folds its stage. */
+  private get _foldable(): boolean {
+    return this._stacked && this.dialog;
+  }
+
+  private get _folded(): boolean {
+    return this._foldable && (this._handFolded || this._autoFolded);
+  }
+
+  /** Scrolling the content down folds the stage; pulling down at the top unfolds it. */
+  private _watchScroll(): void {
+    const body = this._foldable ? this.renderRoot.querySelector<HTMLElement>(".panel-body") : null;
+    if (body === this._scrollBody) return;
+    this._unwatchScroll();
+    this._scrollBody = body;
+    if (!body) return;
+    body.addEventListener("scroll", this._onBodyScroll, { passive: true });
+    body.addEventListener("touchstart", this._onPullStart, { passive: true });
+    body.addEventListener("touchmove", this._onPullMove, { passive: true });
+    body.addEventListener("touchend", this._onPullEnd, { passive: true });
+    body.addEventListener("touchcancel", this._onPullEnd, { passive: true });
+    body.addEventListener("wheel", this._onWheel, { passive: true });
+  }
+
+  private _unwatchScroll(): void {
+    const body = this._scrollBody;
+    if (!body) return;
+    body.removeEventListener("scroll", this._onBodyScroll);
+    body.removeEventListener("touchstart", this._onPullStart);
+    body.removeEventListener("touchmove", this._onPullMove);
+    body.removeEventListener("touchend", this._onPullEnd);
+    body.removeEventListener("touchcancel", this._onPullEnd);
+    body.removeEventListener("wheel", this._onWheel);
+    this._scrollBody = null;
+    cancelAnimationFrame(this._scrollFrame);
+  }
+
+  private _onBodyScroll = (): void => {
+    if (this._scrollFrame) return;
+    this._scrollFrame = requestAnimationFrame(() => {
+      this._scrollFrame = 0;
+      const body = this._scrollBody;
+      if (!body || this._folded || performance.now() < this._ignoreScrollUntil) return;
+      // Fold only once the content really moved; unfolding needs a pull at the top (hysteresis)
+      if (body.scrollTop > FOLD_AT_PX) this._setFold(true, false);
+    });
+  };
+
+  private _onPullStart = (event: TouchEvent): void => {
+    const touch = event.touches[0];
+    this._pull = touch && event.touches.length === 1 ? { x: touch.clientX, y: touch.clientY, top: this._scrollBody?.scrollTop ?? 0 } : null;
+  };
+
+  private _onPullMove = (event: TouchEvent): void => {
+    const pull = this._pull;
+    const touch = event.touches[0];
+    if (!pull || !touch || !this._folded || this._handFolded) return;
+    if (pull.top > 0 || (this._scrollBody?.scrollTop ?? 0) > 0) return;
+    // Rows that are dragged or swiped have the gesture already
+    if (this.renderRoot.querySelector(".dragging-row")) return;
+    const dy = touch.clientY - pull.y;
+    const dx = Math.abs(touch.clientX - pull.x);
+    if (dy > PULL_PX && dy > dx * 1.5) {
+      this._pull = null;
+      this._setFold(false, false);
+    }
+  };
+
+  private _onPullEnd = (): void => {
+    this._pull = null;
+  };
+
+  private _onWheel = (event: WheelEvent): void => {
+    if (!this._folded || this._handFolded || event.deltaY > -30) return;
+    if ((this._scrollBody?.scrollTop ?? 0) <= 0) this._setFold(false, false);
+  };
+
+  /** Fold or unfold the stage. By hand it is remembered on this device. */
+  private _setFold(folded: boolean, byHand: boolean): void {
+    this._ignoreScrollUntil = performance.now() + 450;
+    if (byHand || !folded) {
+      this._handFolded = byHand && folded;
+      if (getPrefs().stage_folded !== this._handFolded) setPref("stage_folded", this._handFolded);
+    }
+    this._autoFolded = folded && !byHand;
+  }
+
+  private _renderFoldBar(
+    t: Translate,
+    entity: HassEntity | undefined,
+    player: PlayerState | undefined,
+    hasTrack: boolean,
+    playing: boolean,
+    picture: string,
+  ): TemplateResult {
+    const folded = this._folded;
+    const toggle = this._foldToggle(t);
+    const stop = (event: Event) => event.stopPropagation();
+    const song = hasTrack ? this._currentSong(player) : undefined;
+    const content = hasTrack
+      ? html`${picture
+            ? html`<img class="fold-art" src=${picture} alt="" draggable="false" />`
+            : html`<span class="fold-art">${icon("music")}</span>`}
+          <span class="fold-text">
+            <span class="fold-title">${entity!.attributes.media_title}</span>
+            <span class="fold-sub">${entity!.attributes.media_artist ?? ""}</span>
+          </span>
+          ${song
+            ? html`<cloudless-mixtape-rating
+                class="fold-rating"
+                .mode=${this._snapshot!.settings.rating_mode}
+                .rating=${song.rating}
+                .favorite=${song.favorite}
+                .halfStars=${this._snapshot!.settings.half_stars}
+                .label=${t(this._snapshot!.settings.rating_mode === "stars" ? "rate" : "favorite")}
+                @click=${stop}
+                @rate=${(event: CustomEvent<RateDetail>) =>
+                  this._rate(event.detail, song.song_id ? { song_id: song.song_id } : { player_id: player!.player_id }, song, true)}
+              ></cloudless-mixtape-rating>`
+            : nothing}
+          <button
+            class="btn ghost fold-btn"
+            aria-label=${t(playing ? "pause" : "play")}
+            @click=${(event: Event) => {
+              stop(event);
+              this._playPause(playing);
+            }}
+          >
+            ${keyed(playing, icon(playing ? "pause" : "play"))}
+          </button>
+          <button
+            class="btn ghost fold-btn"
+            aria-label=${t("next")}
+            @click=${(event: Event) => {
+              stop(event);
+              this._media("media_next_track");
+            }}
+          >
+            ${icon("next")}
+          </button>`
+      : html`<span class="fold-art">${icon("music")}</span>
+          <span class="fold-text">
+            <span class="fold-title">${entity?.attributes.friendly_name ?? ""}</span>
+          </span>
+          ${player
+            ? html`<button
+                class="pill primary fold-pill"
+                @click=${(event: Event) => {
+                  stop(event);
+                  void this._toggleRotation();
+                }}
+              >
+                ${icon("shuffle")}<span>${t("rotation_start")}</span>
+              </button>`
+            : nothing}`;
+    return html`<div
+        class="fold-bar"
+        role="button"
+        tabindex=${folded ? "0" : "-1"}
+        aria-hidden=${folded ? "false" : "true"}
+        aria-label=${t("stage_unfold")}
+        @click=${() => this._setFold(false, true)}
+        @keydown=${(event: KeyboardEvent) => (event.key === "Enter" || event.key === " ") && event.target === event.currentTarget && this._setFold(false, true)}
+      >
+        ${content}${folded ? toggle : nothing}
+      </div>`;
+  }
+
+  /** The button that folds the stage by hand, or opens it again. */
+  private _foldToggle(t: Translate): TemplateResult {
+    const folded = this._folded;
+    return html`<button
+      class="btn ghost fold-toggle"
+      aria-label=${t(folded ? "stage_unfold" : "stage_fold")}
+      title=${t(folded ? "stage_unfold" : "stage_fold")}
+      aria-expanded=${folded ? "false" : "true"}
+      @click=${(event: Event) => {
+        event.stopPropagation();
+        this._setFold(!folded, true);
+      }}
+    >
+      ${icon("chevron")}
+    </button>`;
   }
 
   /** A card that is older than the integration says so once, and offers to load the new one. */
@@ -426,6 +627,8 @@ export class MixtapePlayer extends LitElement {
       this.config.effects === "lite" ? "lite" : "",
       this._lyricsOn && hasTrack && tier !== "mini" ? "lyrics-on" : "",
       this._suggesting(entity, hasTrack, playing) ? "overlay-on" : "",
+      this._foldable ? "foldable" : "",
+      this._folded ? "folded" : "",
     ].join(" ");
     return html`<div
       class=${classes}
@@ -437,6 +640,7 @@ export class MixtapePlayer extends LitElement {
       <div class="backdrop" style=${picture ? `background-image:url('${picture}')` : ""}></div>
       <div class="stage-box">
         <div class="stage">${this._renderStage(t, entity, player, hasTrack, playing, picture)}</div>
+        ${this._foldable ? this._renderFoldBar(t, entity, player, hasTrack, playing, picture) : nothing}
       </div>
       ${tier === "medium" ? this._renderBelow(t, player) : nothing} ${tier === "large" ? this._renderPanel(t, player) : nothing}
       ${this._sheet ? this._renderSheet(t, player) : nothing}
@@ -480,6 +684,7 @@ export class MixtapePlayer extends LitElement {
             </button>`
         : nothing}
       ${expandable ? html`<button class="btn ghost" aria-label=${t("open_player")} @click=${() => this._open("queue")}>${icon("expand")}</button>` : nothing}
+      ${this._foldable && !this._folded ? this._foldToggle(t) : nothing}
       ${this.dialog && !this.page
         ? html`<button class="btn ghost" aria-label=${t("close")} @click=${this._requestClose}>${icon("close")}</button>`
         : nothing}

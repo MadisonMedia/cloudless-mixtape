@@ -12,9 +12,16 @@ export interface Prefs {
   library_swipe_right: "end" | "next";
   /** Where "More like this" finds its songs: only in the library, or in the whole catalog. */
   radio_source: "library" | "catalog";
+  /** On a phone, the large player folded to a slim bar by hand. Stays until it is opened by hand. */
+  stage_folded: boolean;
 }
 
-const DEFAULTS: Prefs = { confirm_library_remove: true, library_swipe_right: "end", radio_source: "catalog" };
+const DEFAULTS: Prefs = {
+  confirm_library_remove: true,
+  library_swipe_right: "end",
+  radio_source: "catalog",
+  stage_folded: false,
+};
 
 export function getPrefs(): Prefs {
   try {
@@ -23,6 +30,7 @@ export function getPrefs(): Prefs {
     if (typeof stored?.confirm_library_remove === "boolean") prefs.confirm_library_remove = stored.confirm_library_remove;
     if (stored?.library_swipe_right === "next" || stored?.library_swipe_right === "end") prefs.library_swipe_right = stored.library_swipe_right;
     if (stored?.radio_source === "library" || stored?.radio_source === "catalog") prefs.radio_source = stored.radio_source;
+    if (typeof stored?.stage_folded === "boolean") prefs.stage_folded = stored.stage_folded;
     return prefs;
   } catch {
     return { ...DEFAULTS };
