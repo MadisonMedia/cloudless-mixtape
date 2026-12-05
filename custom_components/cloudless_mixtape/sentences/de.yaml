@@ -1,0 +1,45 @@
+# Sätze für Assist. Cloudless Mixtape legt diese Datei an und hält sie aktuell; Änderungen gehen verloren.
+language: "de"
+intents:
+  CloudlessMixtapeRate:
+    data:
+      - sentences:
+          - "bewerte (dieses|das) (lied|stück|song) mit {stars} (stern|sternen) [<wo>]"
+          - "gib (diesem|dem) (lied|stück|song) {stars} (stern|sterne) [<wo>]"
+          - "{stars} (stern|sterne) für (dieses|das) (lied|stück|song) [<wo>]"
+  CloudlessMixtapeFavorite:
+    data:
+      - sentences:
+          - "(dieses|das) (lied|stück|song) gefällt mir [<wo>]"
+          - "markiere (dieses|das) (lied|stück|song) als favorit [<wo>]"
+          - "(ich mag|ich liebe) (dieses|das) (lied|stück|song) [<wo>]"
+  CloudlessMixtapeStartRotation:
+    data:
+      - sentences:
+          - "(spiel|spiele) [meinen] mix {preset} [<wo>]"
+          - "(starte|spiel|spiele) [die] rotation [<wo>]"
+          - "(starte|spiel|spiele) meinen mix [<wo>]"
+  CloudlessMixtapeAdjustRotation:
+    data:
+      - sentences:
+          - "mehr (neue|neuere) (songs|lieder|musik) [<wo>]"
+        slots:
+          direction: "newer"
+      - sentences:
+          - "mehr (alte|ältere) (songs|lieder|musik) [<wo>]"
+        slots:
+          direction: "older"
+  CloudlessMixtapeStopRotation:
+    data:
+      - sentences:
+          - "(beende|stopp|stoppe) [die] rotation [<wo>]"
+          - "(beende|stopp|stoppe) [meinen|den] mix [<wo>]"
+lists:
+  stars:
+    range:
+      from: 0
+      to: 5
+  preset:
+    wildcard: true
+expansion_rules:
+  wo: "(im|in der|in dem|auf dem|auf der) {area}"

@@ -1,0 +1,506 @@
+"""The websocket API the player card and the apps talk to."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from functools import wraps
+from typing import Any
+
+from homeassistant.components import websocket_api
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+import voluptuous as vol
+
+from .const import DOMAIN
+from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
+from .manager import RADIO_MODES, RADIO_NEXT, SOURCE_CATALOG, SOURCE_LIBRARY, MixtapeError, MixtapeManager
+
+Handler = Callable[[HomeAssistant, websocket_api.ActiveConnection, dict[str, Any], MixtapeManager], Awaitable[Any]]
+
+_TARGET = {vol.Optional("song_id"): int, vol.Optional("uri"): str, vol.Optional("player_id"): str}
+
+
+def _command(schema: dict[Any, Any], *, admin: bool = False) -> Callable[[Handler], Any]:
+    """A command that gets the manager and answers with what the handler returns."""
+
+    def decorator(func: Handler) -> Any:
+        @websocket_api.websocket_command(schema)
+        @websocket_api.async_response
+        @wraps(func)
+        async def wrapper(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+            if admin and not connection.user.is_admin:
+                connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Admin only")
+                return
+            manager = _manager(hass)
+            if manager is None:
+                connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Mixtape is not set up")
+                return
+            try:
+                connection.send_result(msg["id"], await func(hass, connection, msg, manager))
+            except MixtapeError as err:
+                connection.send_error(msg["id"], err.key, str(err))
+
+        return wrapper
+
+    return decorator
+
+
+def _manager(hass: HomeAssistant) -> MixtapeManager | None:
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is ConfigEntryState.LOADED:
+            return entry.runtime_data
+    return None
+
+
+def _queue(manager: MixtapeManager, player_id: str) -> str:
+    """A queue from a Music Assistant player id or a media player entity id."""
+    queue_id = manager.queue_for_entity(player_id)
+    if queue_id is None:
+        raise MixtapeError("unknown_player")
+    return queue_id
+
+
+async def _song(manager: MixtapeManager, msg: dict[str, Any]) -> int:
+    if "song_id" in msg:
+        return msg["song_id"]
+    if "uri" in msg:
+        return await manager.async_song_for_uri(msg["uri"])
+    if "player_id" in msg:
+        return await manager.async_song_for_queue(_queue(manager, msg["player_id"]))
+    raise MixtapeError("no_target")
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/subscribe"})
+@callback
+def ws_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Send the whole state now and after every change."""
+    manager = _manager(hass)
+    if manager is None:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Mixtape is not set up")
+        return
+
+    @callback
+    def forward() -> None:
+        # The manager is looked up anew: after a reload of the integration it is another one
+        if (current := _manager(hass)) is not None:
+            connection.send_message(websocket_api.event_message(msg["id"], current.snapshot()))
+
+    connection.subscriptions[msg["id"]] = async_dispatcher_connect(hass, manager.signal, forward)
+    connection.send_result(msg["id"])
+    forward()
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/rate",
+        **_TARGET,
+        vol.Required("rating"): vol.Any(None, vol.All(int, vol.Range(0, 100))),
+    }
+)
+async def ws_rate(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_rate(await _song(manager, msg), msg["rating"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/favorite", **_TARGET, vol.Required("favorite"): bool})
+async def ws_favorite(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_set_favorite(await _song(manager, msg), msg["favorite"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lookup", vol.Required("uris"): [str]})
+async def ws_lookup(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_lookup(msg["uris"])
+
+
+_RATING_SETTINGS = {
+    vol.Required("rating_mode"): vol.In(["heart", "stars"]),
+    vol.Required("favorite_threshold"): vol.In([80, 100]),
+}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/settings/preview", **_RATING_SETTINGS})
+async def ws_settings_preview(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """How many favorites would change with these rating settings."""
+    return {"changes": await manager.async_rating_mode_changes(msg["rating_mode"], msg["favorite_threshold"])}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/settings/set",
+        **_RATING_SETTINGS,
+        vol.Optional("half_stars", default=False): bool,
+    },
+    admin=True,
+)
+async def ws_settings_set(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.async_set_rating_settings(msg["rating_mode"], msg["favorite_threshold"], msg["half_stars"])
+    return manager.settings
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/rotation/start",
+        vol.Required("player_id"): str,
+        vol.Optional("preset"): vol.Any(int, str),
+        vol.Optional("settings"): dict,
+        vol.Optional("upcoming", default=UPCOMING_AUTO): vol.In(UPCOMING_CHOICES),
+    }
+)
+async def ws_rotation_start(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Start Rotation or change it while it runs."""
+    queue_id = _queue(manager, msg["player_id"])
+    await manager.async_start_rotation(queue_id, msg.get("preset"), msg.get("settings"), msg["upcoming"])
+    return manager.player_state(queue_id)
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/rotation/stop", vol.Required("player_id"): str})
+async def ws_rotation_stop(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    queue_id = _queue(manager, msg["player_id"])
+    await manager.async_stop_rotation(queue_id)
+    return manager.player_state(queue_id)
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/rotation/preview", vol.Optional("settings", default=dict): dict})
+async def ws_rotation_preview(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    return await manager.async_preview(msg["settings"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/presets/save",
+        vol.Required("name"): vol.All(str, vol.Length(min=1, max=80)),
+        vol.Required("settings"): dict,
+        vol.Optional("preset_id"): int,
+    }
+)
+async def ws_preset_save(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return {"preset_id": await manager.async_save_preset(msg["name"], msg["settings"], msg.get("preset_id"))}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/presets/delete", vol.Required("preset_id"): int})
+async def ws_preset_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.async_delete_preset(msg["preset_id"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/queue", vol.Required("player_id"): str})
+async def ws_queue(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """What comes next on a player."""
+    return await manager.async_queue(_queue(manager, msg["player_id"]))
+
+
+_QUEUE_ITEM = {vol.Required("player_id"): str, vol.Required("item_id"): str}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/queue/remove", **_QUEUE_ITEM})
+async def ws_queue_remove(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.async_queue_remove(_queue(manager, msg["player_id"]), msg["item_id"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/queue/next", **_QUEUE_ITEM})
+async def ws_queue_next(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.async_queue_next(_queue(manager, msg["player_id"]), msg["item_id"])
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/queue/move",
+        **_QUEUE_ITEM,
+        vol.Required("position"): vol.All(int, vol.Range(min=0)),
+    }
+)
+async def ws_queue_move(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Drag and drop: move a waiting song to a place among the waiting ones, 0 = next."""
+    await manager.async_queue_move(_queue(manager, msg["player_id"]), msg["item_id"], msg["position"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/queue/play", **_QUEUE_ITEM})
+async def ws_queue_play(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.async_queue_play(_queue(manager, msg["player_id"]), msg["item_id"])
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/queue/add",
+        vol.Required("player_id"): str,
+        vol.Required("uris"): vol.All([str], vol.Length(min=1, max=500)),
+        vol.Optional("mode", default="end"): vol.In(["end", "next", "play"]),
+        vol.Optional("position"): vol.All(int, vol.Range(min=0)),
+    }
+)
+async def ws_queue_add(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Put tracks into a queue. The answer names the new items, to take them out again."""
+    queue_id = _queue(manager, msg["player_id"])
+    return {"item_ids": await manager.async_queue_add(queue_id, msg["uris"], msg["mode"], msg.get("position"))}
+
+
+@_command(
+    {vol.Required("type"): f"{DOMAIN}/transfer", vol.Required("source_player_id"): str, vol.Required("player_id"): str}
+)
+async def ws_transfer(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Bring the music of another player to this one."""
+    await manager.async_transfer(_queue(manager, msg["source_player_id"]), _queue(manager, msg["player_id"]))
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/rotation/explain",
+        vol.Required("song_id"): int,
+        vol.Optional("player_id"): str,
+        vol.Optional("settings"): dict,
+    }
+)
+async def ws_rotation_explain(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Why Rotation draws a song as often as it does."""
+    queue_id = _queue(manager, msg["player_id"]) if "player_id" in msg else None
+    return await manager.async_explain(queue_id, msg["song_id"], msg.get("settings"))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/recent",
+        vol.Optional("limit", default=8): vol.All(int, vol.Range(min=1, max=30)),
+    }
+)
+async def ws_library_recent(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Playlists and albums that were played lately."""
+    return await manager.async_recent(msg["limit"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/library/add", vol.Required("uri"): str})
+async def ws_library_add(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Take an item of a provider into the library. The answer has its library URI, to take it out again."""
+    return {"uri": await manager.async_add_to_library(msg["uri"])}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/library/remove", vol.Required("uri"): str})
+async def ws_library_remove(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Take a track or an album out of the library. The answer has the URI to take it in again."""
+    return {"restore_uri": await manager.async_remove_from_library(msg["uri"])}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/radio",
+        vol.Required("player_id"): str,
+        vol.Optional("uri"): str,
+        vol.Optional("mode", default=RADIO_NEXT): vol.In(RADIO_MODES),
+        vol.Optional("source", default=SOURCE_CATALOG): vol.In([SOURCE_CATALOG, SOURCE_LIBRARY]),
+    }
+)
+async def ws_radio(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """More music like the current song, or like a track given by its URI. The song that plays goes on."""
+    queue_id = _queue(manager, msg["player_id"])
+    item_ids = await manager.async_radio(queue_id, msg.get("uri"), msg["mode"], msg["source"])
+    return {"added": len(item_ids), "item_ids": item_ids}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/sleep",
+        vol.Required("player_id"): str,
+        vol.Required("minutes"): vol.All(int, vol.Range(min=0, max=24 * 60)),
+    }
+)
+async def ws_sleep(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Set the sleep timer of a player. Zero minutes clears it."""
+    return {"sleep_until": await manager.async_sleep(_queue(manager, msg["player_id"]), msg["minutes"])}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/lyrics",
+        vol.Required("player_id"): str,
+        vol.Optional("online", default=True): bool,
+    }
+)
+async def ws_lyrics(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The lyrics of the song a player plays."""
+    return await manager.async_lyrics(_queue(manager, msg["player_id"]), msg["online"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/lyrics/offset",
+        vol.Required("player_id"): str,
+        vol.Required("seconds"): vol.All(vol.Coerce(float), vol.Range(min=-10, max=10)),
+    }
+)
+async def ws_lyrics_offset(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Move the lyrics of a player in time, for speakers that play late."""
+    return {"seconds": await manager.async_set_lyrics_offset(_queue(manager, msg["player_id"]), msg["seconds"])}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/library/playlists"})
+async def ws_library_playlists(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Playlists that tracks can be added to."""
+    return await manager.async_playlists()
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/add_to_playlist",
+        vol.Required("playlist_id"): str,
+        vol.Required("uris"): vol.All([str], vol.Length(min=1, max=500)),
+    }
+)
+async def ws_add_to_playlist(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.async_add_to_playlist(msg["playlist_id"], msg["uris"])
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/remove_from_playlist",
+        vol.Required("playlist_id"): str,
+        vol.Required("uris"): vol.All([str], vol.Length(min=1, max=500)),
+    }
+)
+async def ws_remove_from_playlist(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Take tracks out of a playlist again, each where it comes last."""
+    return {"removed": await manager.async_remove_from_playlist(msg["playlist_id"], msg["uris"])}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/create_playlist",
+        vol.Required("name"): vol.All(str, vol.Length(min=1, max=200)),
+    }
+)
+async def ws_create_playlist(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """A new, empty playlist to add tracks to."""
+    return await manager.async_create_playlist(msg["name"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/link", vol.Required("song_id"): int, vol.Required("uri"): str})
+async def ws_link(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Join a song that left the library with a track of the library."""
+    return await manager.async_link(msg["song_id"], msg["uri"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/export", vol.Optional("format", default="json"): vol.In(["json", "csv"])})
+async def ws_export(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_export(msg["format"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/statistics"})
+async def ws_statistics(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_statistics()
+
+
+_MEDIA_TYPE = vol.In(["track", "album", "artist", "playlist"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/list",
+        vol.Required("media_type"): _MEDIA_TYPE,
+        vol.Optional("search"): str,
+        vol.Optional("favorite", default=False): bool,
+        vol.Optional("limit", default=50): vol.All(int, vol.Range(min=1, max=200)),
+        vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
+    }
+)
+async def ws_library_list(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """A page of the library by name."""
+    return await manager.async_browse(
+        msg["media_type"], msg.get("search"), msg["favorite"], msg["limit"], msg["offset"]
+    )
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/search",
+        vol.Required("query"): vol.All(str, vol.Length(max=200)),
+        vol.Optional("limit", default=8): vol.All(int, vol.Range(min=1, max=50)),
+    }
+)
+async def ws_library_search(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Search the library and the music providers."""
+    return await manager.async_search(msg["query"], msg["limit"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/open",
+        vol.Required("media_type"): vol.In(["album", "artist", "playlist"]),
+        vol.Required("item_id"): str,
+        vol.Required("provider"): str,
+    }
+)
+async def ws_library_open(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """What is inside an album, a playlist or an artist."""
+    return await manager.async_children(msg["media_type"], msg["item_id"], msg["provider"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/genres"})
+async def ws_genres(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_genres()
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/unlinked"})
+async def ws_unlinked(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Songs with a rating or a heart that are not in the library."""
+    songs = await hass.async_add_executor_job(manager.library.unlinked)
+    keys = ("id", "title", "artists", "album", "duration", "rating", "favorite", "added_at")
+    return [{key: song[key] for key in keys} for song in songs]
+
+
+@callback
+def async_register_websocket(hass: HomeAssistant) -> None:
+    for command in (
+        ws_subscribe,
+        ws_rate,
+        ws_favorite,
+        ws_lookup,
+        ws_settings_preview,
+        ws_settings_set,
+        ws_rotation_start,
+        ws_rotation_stop,
+        ws_rotation_preview,
+        ws_preset_save,
+        ws_preset_delete,
+        ws_queue,
+        ws_queue_remove,
+        ws_queue_next,
+        ws_queue_move,
+        ws_queue_play,
+        ws_queue_add,
+        ws_transfer,
+        ws_library_list,
+        ws_library_search,
+        ws_library_open,
+        ws_rotation_explain,
+        ws_statistics,
+        ws_library_recent,
+        ws_library_add,
+        ws_library_remove,
+        ws_radio,
+        ws_sleep,
+        ws_lyrics,
+        ws_lyrics_offset,
+        ws_library_playlists,
+        ws_remove_from_playlist,
+        ws_create_playlist,
+        ws_add_to_playlist,
+        ws_link,
+        ws_export,
+        ws_genres,
+        ws_unlinked,
+    ):
+        websocket_api.async_register_command(hass, command)

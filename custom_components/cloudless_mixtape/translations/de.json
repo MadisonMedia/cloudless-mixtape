@@ -1,0 +1,218 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Mit Music Assistant verbinden",
+        "description": "Mixtape führt eigene Bewertungen und Daten und spricht direkt mit Music Assistant. Lege in Music Assistant in deinem Benutzerprofil einen Token an und füge ihn hier ein.",
+        "data": {
+          "url": "Adresse von Music Assistant",
+          "token": "Token"
+        },
+        "data_description": {
+          "url": "Zum Beispiel http://localhost:8095",
+          "token": "Ein dauerhafter Token aus den Benutzer-Einstellungen von Music Assistant"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Neu anmelden",
+        "description": "Music Assistant nimmt den Token nicht mehr an. Lege in Music Assistant einen neuen an und füge ihn hier ein.",
+        "data": {
+          "token": "Token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Music Assistant ist unter dieser Adresse nicht erreichbar.",
+      "invalid_auth": "Music Assistant nimmt diesen Token nicht an."
+    },
+    "abort": {
+      "already_configured": "Mixtape ist mit diesem Music Assistant schon verbunden.",
+      "reauth_successful": "Neu angemeldet."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Mixtape",
+        "data": {
+          "sync_interval": "Ganze Mediathek abgleichen alle",
+          "voice_commands": "Sprachbefehle für Assist einrichten",
+          "preset_playlists": "Presets als Playlists in Music Assistant schreiben",
+          "sidebar": "Großen Player in der Seitenleiste zeigen"
+        },
+        "data_description": {
+          "sync_interval": "Änderungen in Music Assistant kommen sofort an. Der vollständige Abgleich ist das Sicherheitsnetz.",
+          "voice_commands": "Legt Sätze wie „Bewerte dieses Lied mit fünf Sternen“ oder „Mehr neue Songs“ unter /config/custom_sentences/ ab.",
+          "preset_playlists": "Schreibt stündlich pro Preset eine Playlist „Rotation · Name“ mit 200 gewichtet gezogenen Titeln. So läuft ein Mix auch in der App von Music Assistant.",
+          "sidebar": "Fügt „Mixtape“ zur Seitenleiste hinzu. Ohne Eintrag ist der Player unter /cloudless-mixtape erreichbar."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "library": {
+        "name": "Mediathek",
+        "unit_of_measurement": "Songs"
+      },
+      "player": {
+        "name": "{player} Bewertung",
+        "unit_of_measurement": "Sterne"
+      }
+    }
+  },
+  "services": {
+    "rate": {
+      "name": "Song bewerten",
+      "description": "Bewertet den Song, der auf einem Player läuft, oder einen Song über seine ID.",
+      "fields": {
+        "stars": {
+          "name": "Sterne",
+          "description": "0,5 bis 5, halbe Sterne sind möglich. 0 löscht die Bewertung."
+        },
+        "clear": {
+          "name": "Bewertung löschen",
+          "description": "Entfernt die Bewertung, statt eine zu setzen."
+        },
+        "song_id": {
+          "name": "Song-ID",
+          "description": "Mixtapes ID eines Songs, statt eines Players."
+        }
+      }
+    },
+    "set_favorite": {
+      "name": "Herz setzen",
+      "description": "Setzt oder entfernt das Herz des Songs, der auf einem Player läuft. Music Assistant zieht nach.",
+      "fields": {
+        "favorite": {
+          "name": "Favorit",
+          "description": "An setzt das Herz, aus entfernt es."
+        },
+        "song_id": {
+          "name": "Song-ID",
+          "description": "Mixtapes ID eines Songs, statt eines Players."
+        }
+      }
+    },
+    "start_rotation": {
+      "name": "Rotation starten",
+      "description": "Startet den gewichteten Mix auf einem Player. Der laufende Song spielt weiter. Ohne Preset nimmt der Player das zuletzt genutzte.",
+      "fields": {
+        "preset": {
+          "name": "Preset",
+          "description": "Name eines gespeicherten Mixes, zum Beispiel Neu & gut."
+        },
+        "settings": {
+          "name": "Einstellungen",
+          "description": "Einzelne Werte, die vom Preset abweichen, zum Beispiel steepness oder min_rating."
+        }
+      }
+    },
+    "set_rotation": {
+      "name": "Rotation ändern",
+      "description": "Ändert eine laufende Rotation. Ihr Teil der Warteschlange wird sofort neu gezogen, der laufende Song spielt weiter.",
+      "fields": {
+        "preset": {
+          "name": "Preset",
+          "description": "Name eines gespeicherten Mixes, auf den gewechselt wird."
+        },
+        "settings": {
+          "name": "Einstellungen",
+          "description": "Die Werte, die sich ändern, zum Beispiel ein Filter."
+        }
+      }
+    },
+    "adjust_rotation": {
+      "name": "Mehr neue oder mehr ältere Songs",
+      "description": "Verschiebt den Alters-Regler einer laufenden Rotation um eine Stufe.",
+      "fields": {
+        "direction": {
+          "name": "Richtung",
+          "description": "Mehr neue Songs oder mehr ältere Songs."
+        }
+      }
+    },
+    "stop_rotation": {
+      "name": "Rotation beenden",
+      "description": "Beendet den gewichteten Mix auf einem Player. Was in der Warteschlange steht, läuft aus."
+    },
+    "sync": {
+      "name": "Mediathek abgleichen",
+      "description": "Gleicht die ganze Mediathek jetzt mit Music Assistant ab."
+    },
+    "export": {
+      "name": "Exportieren",
+      "description": "Schreibt alle Songs mit Bewertung, Herz, Daten und Wiedergaben in eine Datei unter /config/cloudless_mixtape/export/. Die Antwort nennt den Pfad.",
+      "fields": {
+        "format": {
+          "name": "Format",
+          "description": "JSON für eine vollständige Sicherung, CSV für eine Tabelle."
+        }
+      }
+    }
+  },
+  "selector": {
+    "direction": {
+      "options": {
+        "newer": "Mehr neue Songs",
+        "older": "Mehr ältere Songs"
+      }
+    },
+    "export_format": {
+      "options": {
+        "json": "JSON",
+        "csv": "CSV (Tabelle)"
+      }
+    }
+  },
+  "exceptions": {
+    "not_loaded": {
+      "message": "Mixtape ist nicht eingerichtet oder läuft nicht."
+    },
+    "no_target": {
+      "message": "Wähle einen Player von Music Assistant."
+    },
+    "no_rating": {
+      "message": "Gib eine Zahl von Sternen an oder wähle, die Bewertung zu löschen."
+    },
+    "no_song": {
+      "message": "Auf diesem Player läuft gerade kein Song."
+    },
+    "unknown_song": {
+      "message": "Mixtape kennt diesen Song nicht."
+    },
+    "unknown_player": {
+      "message": "Das ist kein Player von Music Assistant: {detail}"
+    },
+    "unknown_preset": {
+      "message": "Es gibt kein Preset mit diesem Namen."
+    },
+    "rotation_not_running": {
+      "message": "Auf diesem Player läuft keine Rotation."
+    },
+    "rotation_failed": {
+      "message": "Rotation konnte nicht starten: {detail}"
+    },
+    "backend_failed": {
+      "message": "Music Assistant hat den Befehl nicht angenommen: {detail}"
+    },
+    "unknown_item": {
+      "message": "Dieser Titel steht nicht mehr in der Warteschlange."
+    },
+    "link_failed": {
+      "message": "Diese Songs lassen sich nicht verknüpfen: {detail}"
+    },
+    "unsupported": {
+      "message": "Das geht nur mit Songs und Alben."
+    },
+    "not_in_library": {
+      "message": "Das steht nicht in der Mediathek."
+    },
+    "no_similar": {
+      "message": "Music Assistant kennt keine ähnlichen Titel dazu."
+    },
+    "no_name": {
+      "message": "Gib einen Namen an."
+    }
+  }
+}

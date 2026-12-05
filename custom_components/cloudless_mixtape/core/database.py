@@ -1,0 +1,212 @@
+"""The SQLite file that holds everything Mixtape knows."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+import sqlite3
+import threading
+
+SCHEMA_VERSION = 3
+
+_SCHEMA_V1 = """
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE songs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    artists TEXT NOT NULL DEFAULT '[]',      -- JSON list of names
+    album TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '',
+    duration INTEGER NOT NULL DEFAULT 0,     -- seconds
+    genres TEXT NOT NULL DEFAULT '[]',       -- JSON list
+    title_key TEXT NOT NULL,
+    artist_key TEXT NOT NULL,
+    album_key TEXT NOT NULL DEFAULT '',
+    in_library INTEGER NOT NULL DEFAULT 0,
+    rating INTEGER,                          -- 10..100, NULL = not rated
+    rating_at INTEGER,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    favorite_at INTEGER,
+    added_at INTEGER,                        -- unix seconds
+    added_source TEXT,
+    released TEXT,                           -- YYYY, YYYY-MM or YYYY-MM-DD
+    released_source TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX songs_title_key ON songs (title_key);
+CREATE INDEX songs_in_library ON songs (in_library);
+
+-- Stable ways to recognise a song: ISRCs, MusicBrainz id, provider catalog ids
+CREATE TABLE identifiers (
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    PRIMARY KEY (kind, value)
+);
+CREATE INDEX identifiers_song ON identifiers (song_id);
+
+-- The backend's own library entries. Their ids change when the backend is rebuilt.
+CREATE TABLE backend_items (
+    backend TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    uri TEXT NOT NULL DEFAULT '',
+    favorite_seen INTEGER,                   -- the favorite the backend last reported
+    push_run INTEGER,                        -- sync run in which we told the backend our favorite
+    present INTEGER NOT NULL DEFAULT 1,
+    sync_run INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (backend, item_id)
+);
+CREATE INDEX backend_items_song ON backend_items (song_id);
+
+CREATE TABLE rating_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    rating INTEGER,
+    favorite INTEGER NOT NULL,
+    origin TEXT NOT NULL                     -- user, backend, import, sync
+);
+CREATE INDEX rating_history_song ON rating_history (song_id);
+
+CREATE TABLE albums (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL DEFAULT '',
+    album_key TEXT NOT NULL,
+    artist_key TEXT NOT NULL,
+    rating INTEGER,
+    rating_at INTEGER,
+    UNIQUE (album_key, artist_key)
+);
+
+CREATE TABLE plays (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    played_at INTEGER NOT NULL,
+    player TEXT NOT NULL DEFAULT '',
+    seconds INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL,              -- 0 = skipped
+    origin TEXT NOT NULL DEFAULT 'live'      -- live, import
+);
+CREATE INDEX plays_song ON plays (song_id);
+CREATE INDEX plays_at ON plays (played_at);
+"""
+
+_SCHEMA_V2 = """
+CREATE TABLE presets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    settings TEXT NOT NULL,                  -- JSON
+    position INTEGER NOT NULL DEFAULT 0
+);
+
+-- A running Rotation per queue
+CREATE TABLE sessions (
+    queue_id TEXT PRIMARY KEY,
+    settings TEXT NOT NULL,                  -- JSON
+    preset_id INTEGER,
+    auto_items TEXT NOT NULL DEFAULT '[]',   -- JSON list of queue item ids Mixtape put in, in order
+    autoplay_before INTEGER,
+    started_at INTEGER NOT NULL
+);
+"""
+
+# Zero stars are gone: the lowest rating is half a star, and zero means not rated.
+_SCHEMA_V3 = """
+UPDATE songs SET rating = NULL WHERE rating <= 0;
+UPDATE albums SET rating = NULL WHERE rating <= 0;
+"""
+
+_MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3}
+
+
+class DatabaseTooNew(Exception):
+    """The file was written by a newer version of Mixtape."""
+
+
+class Database:
+    """One connection, used from any thread, one caller at a time."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        self.lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._depth = 0
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not open")
+        return self._conn
+
+    def open(self) -> None:
+        """Open the file, create it if needed and bring it to the current schema."""
+        with self.lock:
+            if self._conn is not None:
+                return
+            if self.path != ":memory:":
+                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            if self.path != ":memory:":
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
+            self._conn = conn
+            self._migrate()
+
+    def close(self) -> None:
+        with self.lock:
+            if self._conn is not None:
+                self.checkpoint()
+                self._conn.close()
+                self._conn = None
+
+    def checkpoint(self) -> None:
+        """Write everything into the main file, so a copy of it is complete."""
+        with self.lock:
+            if self._conn is not None and self.path != ":memory:":
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    def _migrate(self) -> None:
+        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise DatabaseTooNew(f"Database has schema {version}, this version knows {SCHEMA_VERSION}")
+        for target in range(version + 1, SCHEMA_VERSION + 1):
+            with self.transaction():
+                for statement in _split(_MIGRATIONS[target]):
+                    self.conn.execute(statement)
+                self.conn.execute(f"PRAGMA user_version = {target}")
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """All or nothing. Nested use joins the outer transaction."""
+        with self.lock:
+            conn = self.conn
+            outer = self._depth == 0
+            if outer:
+                conn.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield conn
+            except BaseException:
+                self._depth -= 1
+                if outer:
+                    conn.execute("ROLLBACK")
+                raise
+            self._depth -= 1
+            if outer:
+                conn.execute("COMMIT")
+
+
+def _split(script: str) -> list[str]:
+    """Split a schema script into statements. Comments may hold semicolons, statements not."""
+    lines = [line.split("--", 1)[0] for line in script.splitlines()]
+    return [statement.strip() for statement in "\n".join(lines).split(";") if statement.strip()]

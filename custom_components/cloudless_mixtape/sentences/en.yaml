@@ -1,0 +1,44 @@
+# Sentences for Assist. Cloudless Mixtape creates this file and keeps it up to date; changes are lost.
+language: "en"
+intents:
+  CloudlessMixtapeRate:
+    data:
+      - sentences:
+          - "rate (this|the) (song|track) [with] {stars} (star|stars) [<where>]"
+          - "give (this|the) (song|track) {stars} (star|stars) [<where>]"
+          - "{stars} (star|stars) for (this|the) (song|track) [<where>]"
+  CloudlessMixtapeFavorite:
+    data:
+      - sentences:
+          - "I (like|love) (this|the) (song|track) [<where>]"
+          - "mark (this|the) (song|track) as [a] favorite [<where>]"
+  CloudlessMixtapeStartRotation:
+    data:
+      - sentences:
+          - "play my mix {preset} [<where>]"
+          - "(start|play) [the] rotation [<where>]"
+          - "(start|play) my mix [<where>]"
+  CloudlessMixtapeAdjustRotation:
+    data:
+      - sentences:
+          - "more (new|newer) (songs|music) [<where>]"
+        slots:
+          direction: "newer"
+      - sentences:
+          - "more (old|older) (songs|music) [<where>]"
+        slots:
+          direction: "older"
+  CloudlessMixtapeStopRotation:
+    data:
+      - sentences:
+          - "(end|stop) [the] rotation [<where>]"
+          - "(end|stop) (my|the) mix [<where>]"
+lists:
+  stars:
+    range:
+      from: 0
+      to: 5
+  preset:
+    wildcard: true
+expansion_rules:
+  where: "in [the] {area}"

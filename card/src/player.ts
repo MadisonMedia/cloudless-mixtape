@@ -1,0 +1,2061 @@
+// The player: one component that draws itself by the room it has.
+
+import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
+import { property, state } from "lit/decorators.js";
+import { keyed } from "lit/directives/keyed.js";
+import { repeat } from "lit/directives/repeat.js";
+
+import { intervalWords, translator, type Translate } from "./i18n";
+import { icon } from "./icons";
+import "./clock";
+import "./library";
+import "./lyrics";
+import "./stats";
+import "./mix";
+import "./rating";
+import type { RateDetail } from "./rating";
+import "./settings";
+import "./swipe";
+import type { LongPressDetail, MixtapeSwipe, SwipeAction, SwipeDetail } from "./swipe";
+import { startDrag } from "./reorder";
+import { bump, flash, flip, measure, motion, motionStyles } from "./motion";
+import { storeFor } from "./store";
+import { playerStyles } from "./player-styles";
+import { controls } from "./styles";
+import { recentItems } from "./recent";
+import type { CardConfig, Explain, Hass, HassEntity, MediaItem, PlayerState, QueueData, QueueItem, RatingItem, Sheet, Snapshot, Tab, Tier } from "./types";
+import { accentOf, ageWords, fmtTime, lsGet, lsSet } from "./util";
+import { getPrefs, setPref } from "./prefs";
+import { waitingToAsk, type Upcoming } from "./waiting";
+
+const TOAST_MS = 5000;
+/** How long a removed row stays in place, marked, with its undo. */
+const GHOST_MS = 5000;
+const QUESTION_MS = 15000;
+const LONG_PRESS_MS = 550;
+const SWIPE_PX = 60;
+const VOLUME_SEND_MS = 200;
+const GONE = ["off", "unavailable", "unknown"];
+const SLEEP_MINUTES = [15, 30, 45, 60, 90];
+const FEATURE_GROUPING = 524288;
+const FEATURE_SHUFFLE = 32768;
+const FEATURE_REPEAT = 262144;
+const STORE_LYRICS = "cloudless_mixtape_lyrics";
+const TABS: Tab[] = ["queue", "library", "devices", "mix", "stats", "settings"];
+/** From this width on, queue rows show their actions at once instead of opening on a tap. */
+const WIDE_PX = 520;
+
+/** The version in the address this copy of the card was loaded from, to notice when the integration has a newer one. */
+const OWN_VERSION = (() => {
+  try {
+    return new URL(import.meta.url).searchParams.get("v");
+  } catch {
+    return null;
+  }
+})();
+/** One hint per page, however many cards it has. */
+let updateHinted = false;
+
+interface Toast {
+  text: string;
+  undo?: () => void;
+  /** A question: its answers as buttons. It stays longer and ends with an answer. */
+  actions?: { label: string; run: () => void; primary?: boolean }[];
+}
+
+interface RateTarget {
+  song_id?: number | null;
+  uri?: string;
+  player_id?: string;
+}
+
+/** A removed queue row that still shows in its place for a moment. */
+interface QueueGhost {
+  item: QueueItem;
+  /** The row it came after, to keep its place when the queue no longer lists it. */
+  prev: string | null;
+  index: number;
+  /** Undo was asked for; the row shows normal again until the queue brings the item back. */
+  restoring: boolean;
+  undo?: () => Promise<boolean>;
+}
+
+interface QueueEntry {
+  item: QueueItem;
+  ghost?: QueueGhost;
+}
+
+export class MixtapePlayer extends LitElement {
+  @property({ attribute: false }) config: CardConfig = {};
+  @property({ type: Boolean, reflect: true }) dialog = false;
+  @property() tab: Tab = "queue";
+
+  @state() private _snapshot: Snapshot | null = null;
+  @state() private _error: string | null = null;
+  @state() private _tier: Tier = "compact";
+  @state() private _stacked = false;
+  @state() private _queue: QueueData | null = null;
+  /** Rows that were removed and still show for a moment, by queue item id. */
+  @state() private _ghosts: Map<string, QueueGhost> = new Map();
+  private _ghostTimers = new Map<string, number>();
+  /** A row that came back by undo keeps the element of the one it replaces: new item id to old one. */
+  private _aliases = new Map<string, string>();
+  @state() private _selected: string | null = null;
+  @state() private _toast: Toast | null = null;
+  @state() private _volumeOpen = false;
+  @state() private _accent: string | null = null;
+  @state() private _playOverride: boolean | null = null;
+  @state() private _songOverride: { uri: string; rating: number | null; favorite: boolean } | null = null;
+  @state() private _volumeOverride: number | null = null;
+
+  private _hass?: Hass;
+  private _unsubscribe: (() => void) | null = null;
+  private _observer?: ResizeObserver;
+  private _volumeTimer: number | undefined;
+  private _partsObserver?: ResizeObserver;
+  private _observedTop: Element | null = null;
+  private _observedBottom: Element | null = null;
+  private _recentAt = 0;
+  private _recentLoading = false;
+  private _toastTimer: number | undefined;
+  private _playTimer: number | undefined;
+  private _queueKey = "";
+  private _accentFor = "";
+  private _latched: string | null = null;
+  private _press: { timer: number; long: boolean } | null = null;
+  private _swipe: { x: number; y: number } | null = null;
+  private _volumeSentAt = 0;
+  private _dialogElement: (HTMLElement & { hass?: Hass }) | null = null;
+  private _queueLoading = false;
+  private _flipBefore: Map<string, number> | null = null;
+  private _artNow = "";
+  private _artPrev = "";
+  private _tabDir = 1;
+  private _scrollByTab: Partial<Record<Tab, number>> = {};
+  private _toastId = 0;
+  private _sheetTimer: number | undefined;
+  private _swipeCache: { language: string; start: SwipeAction[]; end: SwipeAction[] } | null = null;
+  @state() private _toastOut = false;
+  @state() private _sheetOut = false;
+  /** Queue rows have room for their actions. */
+  @state() private _wideList = false;
+  /** The name field for a new playlist in the playlist picker. */
+  @state() private _naming = false;
+  private _listObserver?: ResizeObserver;
+  private _observedList: Element | null = null;
+
+  /** Another player this card controls for now, chosen in the devices tab. */
+  @state() private _remote: string | null = null;
+  @state() private _sheet: Sheet | null = null;
+  @state() private _sheetData: unknown = null;
+  @state() private _lyricsOn = lsGet(STORE_LYRICS) === "1";
+  @state() private _recent: MediaItem[] | null = null;
+  @state() private _suggestHidden = false;
+
+  /** A page of its own, such as the sidebar entry: no closing, no opening of a dialog. */
+  @property({ type: Boolean }) page = false;
+
+  private _pausedAt: number | null = null;
+  private _pauseTimer: number | undefined;
+  private _pauseKey = "";
+
+  static override styles = [controls, motionStyles, playerStyles];
+
+  // ------------------------------------------------------------- lifecycle
+
+  set hass(hass: Hass) {
+    const old = this._hass;
+    this._hass = hass;
+    if (this._dialogElement) this._dialogElement.hass = hass;
+    if (this.isConnected) this._connectStore();
+    // Home Assistant hands over a new object on every change anywhere in the house
+    if (!old || this._relevant(old, hass)) this.requestUpdate();
+  }
+
+  get hass(): Hass | undefined {
+    return this._hass;
+  }
+
+  private _relevant(old: Hass, hass: Hass): boolean {
+    if (old.language !== hass.language || old.connection !== hass.connection) return true;
+    const sensor = this.config.view_assist_sensor || lsGet("view_assist_sensor");
+    if (sensor && old.states[sensor] !== hass.states[sensor]) return true;
+    const id = this._entityId;
+    if (id && old.states[id] !== hass.states[id]) return true;
+    if (this._tier === "large" && this.tab === "devices") {
+      return (this._snapshot?.players ?? []).some((player) => player.entity_id && old.states[player.entity_id] !== hass.states[player.entity_id]);
+    }
+    return false;
+  }
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    this._connectStore();
+    this._observer = new ResizeObserver((entries) => this._measure(entries[0].contentRect.width));
+    this._observer.observe(this);
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this._unsubscribe?.();
+    this._unsubscribe = null;
+    this._observer?.disconnect();
+    this._partsObserver?.disconnect();
+    this._listObserver?.disconnect();
+    this._observedList = null;
+    this._observedTop = this._observedBottom = null;
+    window.clearTimeout(this._volumeTimer);
+    window.clearTimeout(this._toastTimer);
+    window.clearTimeout(this._pauseTimer);
+    window.clearTimeout(this._sheetTimer);
+    this._closeDialog();
+  }
+
+  private _connectStore(): void {
+    if (this._unsubscribe || !this._hass) return;
+    const store = storeFor(this._hass);
+    const take = () => {
+      this._snapshot = store.snapshot;
+      this._error = store.error;
+    };
+    this._unsubscribe = store.subscribe(take);
+    take();
+  }
+
+  private _measure(width: number): void {
+    const size = this.dialog ? "large" : (this.config.size ?? "auto");
+    let tier: Tier;
+    if (size !== "auto") tier = size;
+    else if (width < 150) tier = "mini";
+    else if (width < 400) tier = "compact";
+    else if (width < 700) tier = "medium";
+    else tier = "large";
+    this._tier = tier;
+    this._stacked = tier === "large" && width < 700;
+  }
+
+  /** The library keeps its place while other tabs show, once it was opened. */
+  private _libraryUsed = false;
+
+  override willUpdate(changed: PropertyValues): void {
+    if (this.tab === "library") this._libraryUsed = true;
+    if (changed.has("config") || changed.has("dialog")) this._measure(this.getBoundingClientRect().width);
+    if (changed.has("tab")) {
+      const old = changed.get("tab") as Tab | undefined;
+      if (old) {
+        // The new tab slides in from the side it lies on; each tab keeps its own scroll position
+        this._tabDir = TABS.indexOf(this.tab) >= TABS.indexOf(old) ? 1 : -1;
+        const body = this.renderRoot?.querySelector<HTMLElement>(".panel-body");
+        if (body) this._scrollByTab[old] = body.scrollTop;
+      }
+    }
+    // Rows that move in the queue glide to their new place
+    if ((changed.has("_queue") || changed.has("_ghosts")) && !this._flipBefore)
+      this._flipBefore = measure(this.renderRoot?.querySelector(".queue, .below"));
+  }
+
+  override updated(changed: PropertyValues): void {
+    if (changed.has("tab") && changed.get("tab")) {
+      const body = this.renderRoot.querySelector<HTMLElement>(".panel-body");
+      if (body) body.scrollTop = this._scrollByTab[this.tab] ?? 0;
+    }
+    if (this._flipBefore) {
+      flip(this.renderRoot.querySelector(".queue, .below"), this._flipBefore, this);
+      this._flipBefore = null;
+    }
+    const entity = this._entity;
+    this._trackPause(entity);
+    this._loadQueue();
+    this._loadAccent(entity);
+    this._watchParts();
+    this._watchList();
+    this._hintUpdate();
+  }
+
+  /** Queue rows show their actions at once when the panel is wide enough. */
+  private _watchList(): void {
+    const body = this.renderRoot.querySelector(".panel-body");
+    if (body === this._observedList) return;
+    this._listObserver ??= new ResizeObserver((entries) => {
+      const wide = entries[0].contentRect.width >= WIDE_PX;
+      if (wide !== this._wideList) {
+        this._wideList = wide;
+        this._selected = null;
+      }
+    });
+    this._listObserver.disconnect();
+    this._observedList = body;
+    if (body) this._listObserver.observe(body);
+  }
+
+  /** A card that is older than the integration says so once, and offers to load the new one. */
+  private _hintUpdate(): void {
+    const served = this._snapshot?.frontend_version;
+    if (updateHinted || !served || !OWN_VERSION || served === OWN_VERSION || this._toast) return;
+    updateHinted = true;
+    const t = translator(this._hass);
+    this._showToast({
+      text: t("card_updated"),
+      actions: [
+        { label: t("reload"), run: () => window.location.reload(), primary: true },
+        { label: t("later"), run: () => undefined },
+      ],
+    });
+  }
+
+  /** The lyrics and the suggestions fill the room between title and controls, however tall these are. */
+  private _watchParts(): void {
+    const stage = this.renderRoot.querySelector<HTMLElement>(".stage");
+    const top = stage?.querySelector<HTMLElement>(":scope > .top") ?? null;
+    const bottom = stage?.querySelector<HTMLElement>(":scope > .bottom") ?? null;
+    if (top === this._observedTop && bottom === this._observedBottom) return;
+    this._partsObserver ??= new ResizeObserver(() => {
+      const box = this.renderRoot.querySelector<HTMLElement>(".stage");
+      if (!box) return;
+      if (this._observedTop) box.style.setProperty("--top-h", `${(this._observedTop as HTMLElement).offsetHeight}px`);
+      if (this._observedBottom) box.style.setProperty("--bot-h", `${(this._observedBottom as HTMLElement).offsetHeight}px`);
+    });
+    this._partsObserver.disconnect();
+    this._observedTop = top;
+    this._observedBottom = bottom;
+    if (top) this._partsObserver.observe(top);
+    if (bottom) this._partsObserver.observe(bottom);
+  }
+
+  // ----------------------------------------------------------------- state
+
+  /** The media player this card shows: a fixed one, the one of a View Assist display, or the one that plays. */
+  private get _entityId(): string | null {
+    return this._remote ?? this._ownEntityId;
+  }
+
+  private get _ownEntityId(): string | null {
+    const fixed = this.config.entity;
+    if (fixed && fixed !== "auto") return fixed;
+    const sensor = this.config.view_assist_sensor || lsGet("view_assist_sensor");
+    const device = sensor ? this._hass?.states[sensor]?.attributes?.musicplayer_device : null;
+    if (device) return device;
+    if (this.config.fallback_entity) return this.config.fallback_entity;
+    const players = (this._snapshot?.players ?? []).filter((player) => player.entity_id && player.available);
+    const latched = players.find((player) => player.entity_id === this._latched);
+    const playing = players.find((player) => player.state === "playing");
+    const chosen = latched && (latched.state === "playing" || !playing) ? latched : (playing ?? players[0]);
+    this._latched = chosen?.entity_id ?? null;
+    return this._latched;
+  }
+
+  private get _entity(): HassEntity | undefined {
+    const id = this._entityId;
+    return id ? this._hass?.states[id] : undefined;
+  }
+
+  private get _player(): PlayerState | undefined {
+    const id = this._entityId;
+    return id ? this._snapshot?.players.find((player) => player.entity_id === id) : undefined;
+  }
+
+  private _url(path: string | undefined | null): string {
+    if (!path) return "";
+    if (/^(https?:|data:|blob:)/.test(path)) return path;
+    return this._hass?.hassUrl ? this._hass.hassUrl(path) : path;
+  }
+
+
+  private async _loadQueue(): Promise<void> {
+    const player = this._player;
+    if (!player || !this._hass || this._tier === "icon" || this._tier === "mini") return;
+    if (this._tier === "compact" && this.config.show_next === false) return;
+    const key = [player.player_id, player.queue_revision, player.current_item_id, player.rotation?.auto_items.length].join("|");
+    if (key === this._queueKey) return;
+    this._queueKey = key;
+    this._queueLoading = true;
+    try {
+      const queue = await this._hass.callWS<QueueData>({ type: "cloudless_mixtape/queue", player_id: player.player_id });
+      if (key === this._queueKey) {
+        this._settleGhosts(this._queue, queue);
+        this._queue = queue;
+      }
+    } catch {
+      if (key === this._queueKey) this._queue = null;
+    } finally {
+      if (key === this._queueKey) {
+        this._queueLoading = false;
+        this.requestUpdate();
+      }
+    }
+  }
+
+  private async _loadAccent(entity: HassEntity | undefined): Promise<void> {
+    if (this.config.accent_from_cover === false) return;
+    const picture = this._url(entity?.attributes.entity_picture_local ?? entity?.attributes.entity_picture);
+    if (picture === this._accentFor) return;
+    this._accentFor = picture;
+    const accent = picture ? await accentOf(picture) : null;
+    if (picture === this._accentFor) this._accent = accent;
+  }
+
+  // ---------------------------------------------------------------- render
+
+  override render() {
+    const t = translator(this._hass);
+    const tier = this._tier;
+    if (tier === "icon") {
+      return html`<button class="icon-only" aria-label=${t("open_player")} @click=${() => this._open("queue")}>${icon("music")}</button>`;
+    }
+    const entity = this._entity;
+    const player = this._player;
+    // A player that stopped keeps its title: it shows, ready to go on
+    const hasTrack = !!entity && !GONE.includes(entity.state) && !!entity.attributes.media_title;
+    const playing = this._playOverride ?? entity?.state === "playing";
+    const picture = hasTrack ? this._url(entity!.attributes.entity_picture_local ?? entity!.attributes.entity_picture) : "";
+    const classes = [
+      "root",
+      `t-${tier}`,
+      this._stacked ? "stacked" : "",
+      playing ? "playing" : "paused",
+      hasTrack ? "has-track" : "idle",
+      picture ? "has-art" : "",
+      this.config.effects === "lite" ? "lite" : "",
+      this._lyricsOn && hasTrack && tier !== "mini" ? "lyrics-on" : "",
+      this._suggesting(entity, hasTrack, playing) ? "overlay-on" : "",
+    ].join(" ");
+    return html`<div
+      class=${classes}
+      style=${this._accent ? `--mx-accent:${this._accent}` : ""}
+      @mx-toast=${this._onToast}
+      @mx-sheet=${(event: CustomEvent<Sheet>) => this._openSheet(event.detail)}
+      @mx-queued=${() => this._bumpQueue()}
+    >
+      <div class="backdrop" style=${picture ? `background-image:url('${picture}')` : ""}></div>
+      <div class="stage-box">
+        <div class="stage">${this._renderStage(t, entity, player, hasTrack, playing, picture)}</div>
+      </div>
+      ${tier === "medium" ? this._renderBelow(t, player) : nothing} ${tier === "large" ? this._renderPanel(t, player) : nothing}
+      ${this._sheet ? this._renderSheet(t, player) : nothing}
+      ${this._toast
+        ? keyed(this._toastId, html`<div class="toast ${this._toastOut ? "out" : ""} ${this._toast.actions ? "question" : ""}" role=${this._toast.actions ? "alertdialog" : "status"}>
+            <span>${this._toast.text}</span>
+            ${this._toast.undo ? html`<button @click=${this._undo}>${t("undo")}</button>` : nothing}
+            ${this._toast.actions?.map(
+              (action) =>
+                html`<button class=${action.primary ? "primary" : ""} @click=${() => this._answer(action.run)}>${action.label}</button>`,
+            )}
+          </div>`)
+        : nothing}
+    </div>`;
+  }
+
+  private _renderStage(
+    t: Translate,
+    entity: HassEntity | undefined,
+    player: PlayerState | undefined,
+    hasTrack: boolean,
+    playing: boolean,
+    picture: string,
+  ): TemplateResult {
+    const tier = this._tier;
+    const expandable = !this.dialog && !this.page && tier !== "large";
+    const extras = hasTrack && tier !== "mini";
+    const topActions = html`<div class="top-actions">
+      ${extras
+        ? html`<button
+              class="btn ghost ${this._lyricsOn ? "on" : ""}"
+              aria-label=${t("lyrics")}
+              aria-pressed=${this._lyricsOn ? "true" : "false"}
+              title=${t("lyrics")}
+              @click=${this._toggleLyrics}
+            >
+              ${icon("quote")}
+            </button>
+            <button class="btn ghost" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._openSheet({ kind: "menu" })}>
+              ${icon("more")}
+            </button>`
+        : nothing}
+      ${expandable ? html`<button class="btn ghost" aria-label=${t("open_player")} @click=${() => this._open("queue")}>${icon("expand")}</button>` : nothing}
+      ${this.dialog && !this.page
+        ? html`<button class="btn ghost" aria-label=${t("close")} @click=${this._requestClose}>${icon("close")}</button>`
+        : nothing}
+    </div>`;
+
+    if (!entity || !hasTrack) {
+      const message = !this._entityId
+        ? this._error
+          ? t("not_ready")
+          : t("no_player")
+        : !entity
+          ? t("player_missing")
+          : this._snapshot && !this._snapshot.connected
+            ? t("not_connected")
+            : t("nothing_playing");
+      return html`
+        <div class="top"><div class="meta"><div class="artist">${entity?.attributes.friendly_name ?? ""}</div></div>${topActions}</div>
+        <div class="idle-box">
+          ${icon("music", "idle-icon")}
+          ${tier !== "mini" ? html`<div class="idle-text">${message}</div>` : nothing}
+          ${player && tier !== "mini"
+            ? html`<button class="pill primary" @click=${this._toggleRotation}>${icon("shuffle")}<span>${t("rotation_start")}</span></button>`
+            : nothing}
+          ${player && tier !== "mini" && this._snapshot?.presets.length
+            ? html`<div class="chips center">
+                ${this._snapshot.presets.slice(0, 4).map(
+                  (preset) => html`<button class="pill" @click=${() => this._startPreset(preset.id)}><span>${preset.name}</span></button>`,
+                )}
+              </div>`
+            : nothing}
+          ${player && tier !== "mini" ? this._renderTiles(4) : nothing}
+        </div>
+      `;
+    }
+
+    const attributes = entity.attributes;
+    if (picture !== this._artNow) {
+      this._artPrev = this._artNow;
+      this._artNow = picture;
+    }
+    // The old cover stays underneath until the new one has faded in
+    const art = picture
+      ? html`${this._artPrev ? html`<img class="art art-prev" src=${this._artPrev} alt="" draggable="false" />` : nothing}${keyed(
+          picture,
+          html`<img class="art art-new" src=${picture} alt="" draggable="false" @load=${this._artLoaded} @error=${this._artLoaded} />`,
+        )}`
+      : html`<div class="art-fallback mx-fade-in">${icon("music")}</div>`;
+    const playButton = html`<button class="btn play" aria-label=${t(playing ? "pause" : "play")} @click=${() => this._playPause(playing)}>
+      ${keyed(playing, icon(playing ? "pause" : "play"))}
+    </button>`;
+
+    if (tier === "mini") {
+      return html`${art}
+        <div class="scrim"></div>
+        <div class="mini-box">${playButton}</div>
+        <div class="top">${html`<div class="meta"></div>`}${topActions}</div>`;
+    }
+
+    const duration = Number(attributes.media_duration) || 0;
+    const position = Number(attributes.media_position) || 0;
+    const reported = Date.parse(attributes.media_position_updated_at ?? "");
+    const song = this._currentSong(player);
+    const rotation = player?.rotation;
+    const next = this._queue?.items[0];
+    const showNext = tier === "compact" && this.config.show_next !== false && next && this._queue?.player_id === player?.player_id;
+    const volume = this._volumeOverride ?? (Number(attributes.volume_level) || 0);
+    const showVolume = this.config.show_volume !== false && attributes.volume_level !== undefined;
+    const volumeRow = showVolume && (this._volumeOpen || (tier === "large" && !this._stacked));
+
+    return html`
+      ${art}
+      <div class="scrim"></div>
+      <div class="top">
+        <div class="meta">
+          ${keyed(
+            `${attributes.media_title}|${attributes.media_artist ?? ""}`,
+            html`<div class="title mx-meta-in">${attributes.media_title}</div>
+              <div class="artist mx-meta-in">${attributes.media_artist ?? ""}</div>`,
+          )}
+          <div class="chips-row">
+            ${rotation
+              ? html`<button class="chip" @click=${() => this._open("mix")}>
+                  ${icon(rotation.settings.only_unrated ? "star" : "shuffle")}<span>${rotation.settings.only_unrated
+                    ? t("rating_round")
+                    : (rotation.preset ?? t("rotation"))}</span>
+                </button>`
+              : nothing}
+            ${player?.sleep_until
+              ? html`<button class="chip" @click=${() => this._openSheet({ kind: "sleep" })}>
+                  ${icon("sleep")}<span><cloudless-mixtape-countdown .until=${player.sleep_until}></cloudless-mixtape-countdown></span>
+                </button>`
+              : nothing}
+          </div>
+        </div>
+        ${topActions}
+      </div>
+      <div
+        class="tap"
+        @pointerdown=${this._swipeStart}
+        @pointerup=${this._swipeEnd}
+        @pointercancel=${() => (this._swipe = null)}
+      ></div>
+      ${this._lyricsOn && player
+        ? html`<cloudless-mixtape-lyrics
+            class="lyrics mx-fade-in"
+            .hass=${this._hass}
+            .player=${player.player_id}
+            .song=${song?.uri ?? attributes.media_title ?? ""}
+            .position=${position}
+            .reportedAt=${reported}
+            .duration=${duration}
+            .playing=${entity.state === "playing"}
+            .online=${this.config.lyrics_online !== false}
+            .offset=${player.lyrics_offset ?? 0}
+          ></cloudless-mixtape-lyrics>`
+        : nothing}
+      ${this._suggesting(entity, true, playing) ? this._renderSuggestions(t) : nothing}
+      <div class="bottom">
+        <div class="rate-row">
+          ${song
+            ? html`<cloudless-mixtape-rating
+                class="rating"
+                .mode=${this._snapshot!.settings.rating_mode}
+                .rating=${song.rating}
+                .favorite=${song.favorite}
+                .halfStars=${this._snapshot!.settings.half_stars}
+                .label=${t(this._snapshot!.settings.rating_mode === "stars" ? "rate" : "favorite")}
+                @rate=${(event: CustomEvent<RateDetail>) =>
+                  this._rate(event.detail, song.song_id ? { song_id: song.song_id } : { player_id: player!.player_id }, song, true)}
+              ></cloudless-mixtape-rating>`
+            : html`<span></span>`}
+          ${showNext
+            ? html`<button class="next-up" @click=${() => this._open("queue")}>
+                ${icon("queue")}<span class="next-text">${next.title}</span>${this._queue!.total > 1
+                  ? html`<span class="count">${this._queue!.total}</span>`
+                  : nothing}
+              </button>`
+            : nothing}
+        </div>
+        <cloudless-mixtape-fold
+          .open=${!!volumeRow}
+          .content=${() => html`<div class="volume">
+            <button class="btn small" aria-label=${t("mute")} @click=${() => this._mute(!attributes.is_volume_muted)}>
+              ${icon(attributes.is_volume_muted ? "volumeOff" : "volume")}
+            </button>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              aria-label=${t("volume")}
+              .value=${String(Math.round(volume * 100))}
+              @input=${this._volumeInput}
+              @change=${this._volumeChange}
+            />
+          </div>`}
+        ></cloudless-mixtape-fold>
+        <cloudless-mixtape-progress
+          .position=${position}
+          .reportedAt=${reported}
+          .duration=${duration}
+          .playing=${entity.state === "playing"}
+          .label=${attributes.media_title ?? ""}
+          @mx-seek=${(event: CustomEvent<{ position: number }>) => this._media("media_seek", { seek_position: event.detail.position })}
+        ></cloudless-mixtape-progress>
+        <div class="controls">
+          ${player
+            ? html`<button
+                class="btn side ${rotation ? "on" : ""}"
+                aria-label=${t(rotation ? "rotation_stop" : "rotation_start")}
+                aria-pressed=${rotation ? "true" : "false"}
+                @pointerdown=${this._pressStart}
+                @pointerup=${this._pressEnd}
+                @pointerleave=${this._pressCancel}
+                @pointercancel=${this._pressCancel}
+                @contextmenu=${(event: Event) => event.preventDefault()}
+                @keydown=${(event: KeyboardEvent) => (event.key === "Enter" || event.key === " ") && this._toggleRotation()}
+              >
+                ${icon("shuffle")}
+              </button>`
+            : html`<span class="btn side"></span>`}
+          <button class="btn skip" aria-label=${t("previous")} @click=${() => this._media("media_previous_track")}>${icon("prev")}</button>
+          ${playButton}
+          <button class="btn skip" aria-label=${t("next")} @click=${() => this._media("media_next_track")}>${icon("next")}</button>
+          ${showVolume && !(tier === "large" && !this._stacked)
+            ? html`<button
+                class="btn side ${this._volumeOpen ? "on" : ""}"
+                aria-label=${t("volume")}
+                aria-pressed=${this._volumeOpen ? "true" : "false"}
+                @click=${() => (this._volumeOpen = !this._volumeOpen)}
+              >
+                ${icon(attributes.is_volume_muted ? "volumeOff" : "volume")}
+              </button>`
+            : html`<span class="btn side"></span>`}
+        </div>
+      </div>
+    `;
+  }
+
+  /** Medium size: the next titles under the cover. */
+  private _renderBelow(t: Translate, player: PlayerState | undefined): TemplateResult | typeof nothing {
+    const items = this._queue?.player_id === player?.player_id ? (this._queue?.items ?? []) : [];
+    if (!player || !items.length) return nothing;
+    return html`<div class="below">
+      <div class="below-head">
+        <h3>${t("up_next")}</h3>
+        <button class="pill quiet" @click=${() => this._open("mix")}>${icon("tune")}<span>${player.rotation?.preset ?? t("mix")}</span></button>
+      </div>
+      ${repeat(
+        items.slice(0, 3),
+        (item) => item.item_id,
+        (item, index) => this._renderRow(t, item, false, index),
+      )}
+      ${this._queue!.total > 3
+        ? html`<button class="more" @click=${() => this._open("queue")}>${t("queue_more", { n: this._queue!.total - 3 })}</button>`
+        : nothing}
+    </div>`;
+  }
+
+  private _renderPanel(t: Translate, player: PlayerState | undefined): TemplateResult {
+    const tabs = TABS;
+    return html`<div class="panel">
+      <div class="tabs" role="tablist">
+        ${tabs.map(
+          (tab) =>
+            html`<button
+              role="tab"
+              data-tab=${tab}
+              aria-selected=${this.tab === tab ? "true" : "false"}
+              class=${this.tab === tab ? "on" : ""}
+              @click=${() => (this.tab = tab)}
+            >
+              ${t(tab)}
+            </button>`,
+        )}
+      </div>
+      <div class="panel-body" style="--mx-dir:${this._tabDir}">
+        ${keyed(
+          this.tab,
+          html`<div class="pane ${this.tab === "library" ? "" : "mx-pane-in"}">
+            ${this.tab === "mix"
+          ? html`<cloudless-mixtape-mix .hass=${this._hass} .snapshot=${this._snapshot} .player=${player}></cloudless-mixtape-mix>`
+          : this.tab === "settings"
+            ? html`<cloudless-mixtape-settings .hass=${this._hass} .snapshot=${this._snapshot}></cloudless-mixtape-settings>`
+            : this.tab === "stats"
+              ? html`<cloudless-mixtape-stats .hass=${this._hass}></cloudless-mixtape-stats>`
+              : this.tab === "library"
+              ? nothing
+              : this.tab === "devices"
+                ? this._renderDevices(t, player)
+                : this._renderQueue(t, player)}
+          </div>`,
+        )}
+        ${this._libraryUsed
+          ? html`<cloudless-mixtape-library
+              ?hidden=${this.tab !== "library"}
+              .hass=${this._hass}
+              .snapshot=${this._snapshot}
+              .player=${player}
+              .playing=${this._entity?.state === "playing"}
+            ></cloudless-mixtape-library>`
+          : nothing}
+      </div>
+    </div>`;
+  }
+
+  private _renderQueue(t: Translate, player: PlayerState | undefined): TemplateResult {
+    const queue = this._queue?.player_id === player?.player_id ? this._queue : null;
+    if (!player) return html`<p class="sub">${t(this._error ? "not_ready" : "no_player")}</p>`;
+    if (!queue && this._queueLoading) return this._renderSkeleton();
+    const entries = queue ? this._withGhosts(queue.items) : [];
+    if (!queue || !entries.length) return html`<p class="sub mx-fade-in">${t("queue_empty")}</p>`;
+    const more = queue.total > queue.items.length ? html`<p class="sub">${t("queue_more", { n: queue.total - queue.items.length })}</p>` : nothing;
+    const rows = (list: QueueEntry[]) =>
+      repeat(
+        list,
+        (entry) => this._rowKey(entry),
+        (entry, index) => this._renderRow(t, entry.item, true, index, entry.ghost),
+      );
+    if (!player.rotation) return html`<div class="queue">${rows(entries)}${more}</div>`;
+    const yours = entries.filter((entry) => !entry.item.auto);
+    const auto = entries.filter((entry) => entry.item.auto);
+    return html`<div class="queue">
+      ${yours.length ? html`<h3 class="yours">${t("queue_yours")}</h3>${rows(yours)}` : nothing}
+      ${auto.length ? html`<h3>${t("queue_auto")}</h3>${rows(auto)}` : nothing} ${more}
+    </div>`;
+  }
+
+  /** The queue with the rows that were just removed, each in the place it had. */
+  private _withGhosts(items: QueueItem[]): QueueEntry[] {
+    if (!this._ghosts.size) return items.map((item) => ({ item }));
+    const entries: QueueEntry[] = items.map((item) => ({ item, ghost: this._ghosts.get(item.item_id) }));
+    const placed = new Set(entries.filter((entry) => entry.ghost).map((entry) => entry.item.item_id));
+    const waiting = [...this._ghosts.entries()].filter(([id]) => !placed.has(id)).sort((a, b) => a[1].index - b[1].index);
+    for (const [, ghost] of waiting) {
+      const after = ghost.prev === null ? -1 : entries.findIndex((entry) => entry.item.item_id === ghost.prev);
+      const at = after >= 0 || ghost.prev === null ? after + 1 : Math.min(ghost.index, entries.length);
+      entries.splice(at, 0, { item: ghost.item, ghost });
+    }
+    return entries;
+  }
+
+  private _rowKey(entry: QueueEntry): string {
+    return this._aliases.get(entry.item.item_id) ?? entry.item.item_id;
+  }
+
+  private _renderDevices(t: Translate, current: PlayerState | undefined): TemplateResult {
+    const order = { playing: 0, paused: 1 } as Record<string, number>;
+    const players = (this._snapshot?.players ?? [])
+      .filter((player) => player.entity_id && this._hass?.states[player.entity_id])
+      .sort(
+        (a, b) =>
+          Number(b === current) - Number(a === current) ||
+          Number(b.available) - Number(a.available) ||
+          (order[a.state] ?? 2) - (order[b.state] ?? 2) ||
+          a.name.localeCompare(b.name),
+      );
+    if (!players.length) return html`<p class="sub">${t("no_devices")}</p>`;
+    const mine = current?.entity_id ? this._hass?.states[current.entity_id] : undefined;
+    const members: string[] = Array.isArray(mine?.attributes.group_members) ? mine!.attributes.group_members : [];
+    const canGroup = !!mine && ((mine.attributes.supported_features ?? 0) & FEATURE_GROUPING) > 0;
+    const leader = members.length > 1 ? members[0] : null;
+    return html`<div class="devices">
+      ${players.map((player, index) => {
+        const entity = this._hass!.states[player.entity_id!];
+        const here = player === current;
+        const reachable = player.available && entity.state !== "unavailable";
+        const state = !reachable ? "off" : player.state === "playing" || player.state === "paused" ? player.state : "idle";
+        const volume = Number(entity.attributes.volume_level);
+        const song = player.song && player.state !== "idle" ? `${player.song.title} · ${player.song.artists.join(", ")}` : "";
+        const grouped = !here && members.includes(player.entity_id!);
+        return html`<div class="device mx-row-in ${here ? "here" : ""} ${reachable ? "" : "gone"}" style="--i:${index}">
+          <div class="device-head">
+            <div class="device-text">
+              <span class="device-name">${entity.attributes.friendly_name ?? player.name}</span>
+              <span class="sub"
+                >${here
+                  ? leader && leader !== player.entity_id
+                    ? t("grouped_with", { name: this._hass!.states[leader]?.attributes.friendly_name ?? leader })
+                    : t("controlling")
+                  : grouped
+                    ? t("in_group")
+                    : t(`state_${state}`)}${song ? ` · ${song}` : ""}</span
+              >
+            </div>
+            ${!reachable
+              ? nothing
+              : here
+                ? leader && leader !== player.entity_id
+                  ? html`<span class="device-actions">
+                      <button class="pill" @click=${() => this._unjoin(player.entity_id!)}><span>${t("leave_group")}</span></button>
+                    </span>`
+                  : nothing
+                : html`<span class="device-actions">
+                    ${canGroup && grouped
+                      ? html`<button class="pill" @click=${() => this._unjoin(player.entity_id!)}><span>${t("ungroup")}</span></button>`
+                      : nothing}
+                    ${canGroup && !grouped && current && player.state === "playing"
+                      ? html`<button class="pill" @click=${() => this._join(player.entity_id!, current.entity_id!)}><span>${t("listen_along")}</span></button>`
+                      : nothing}
+                    ${canGroup && !grouped && current && player.state !== "playing"
+                      ? html`<button class="pill" @click=${() => this._join(current.entity_id!, player.entity_id!)}><span>${t("group")}</span></button>`
+                      : nothing}
+                    ${current && !grouped && (player.state === "playing" || player.state === "paused")
+                      ? html`<button class="pill" @click=${() => this._bringHere(player, current)}><span>${t("bring_here")}</span></button>`
+                      : nothing}
+                    <button class="pill" @click=${() => this._control(player)}><span>${t("control")}</span></button>
+                  </span>`}
+          </div>
+          ${reachable && Number.isFinite(volume)
+            ? html`<div class="volume">
+                ${icon(entity.attributes.is_volume_muted ? "volumeOff" : "volume")}
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  aria-label="${t("volume")} ${player.name}"
+                  .value=${String(Math.round(volume * 100))}
+                  @change=${(event: Event) =>
+                    this._hass!
+                      .callService("media_player", "volume_set", {
+                        entity_id: player.entity_id,
+                        volume_level: Number((event.target as HTMLInputElement).value) / 100,
+                      })
+                      .catch((err) => this._fail(err))}
+                />
+              </div>`
+            : nothing}
+        </div>`;
+      })}
+    </div>`;
+  }
+
+  private _control(player: PlayerState): void {
+    this._remote = player.entity_id === this._ownEntityId ? null : player.entity_id;
+    this._queue = null;
+    this._queueKey = "";
+    this._selected = null;
+  }
+
+  /** Add a player to the group of another one. */
+  private _join(leader: string, member: string): void {
+    this._hass?.callService("media_player", "join", { entity_id: leader, group_members: [member] }).catch((err) => this._fail(err));
+  }
+
+  private _unjoin(member: string): void {
+    this._hass?.callService("media_player", "unjoin", { entity_id: member }).catch((err) => this._fail(err));
+  }
+
+  private async _bringHere(source: PlayerState, target: PlayerState): Promise<void> {
+    const done = await this._ws({ type: "cloudless_mixtape/transfer", source_player_id: source.player_id, player_id: target.player_id });
+    if (done) this._showToast({ text: translator(this._hass)("brought_here", { name: source.name }) });
+  }
+
+  private _renderRow(t: Translate, item: QueueItem, interactive: boolean, index = 0, ghost?: QueueGhost): TemplateResult {
+    const settings = this._snapshot?.settings;
+    const stars = settings?.rating_mode === "stars";
+    const wide = interactive && this._wideList;
+    const open = interactive && !wide && this._selected === item.item_id;
+    const mark = stars
+      ? item.rating !== null
+        ? html`<span class="mark">${icon("star")}${(item.rating / 20).toLocaleString(this._hass?.language)}</span>`
+        : nothing
+      : item.favorite
+        ? html`<span class="mark">${icon("heart")}</span>`
+        : nothing;
+    const main = html`<button
+      class="q-main"
+      ?disabled=${!!ghost}
+      aria-expanded=${interactive && !wide && !ghost ? (open ? "true" : "false") : nothing}
+      @click=${() => {
+        if (ghost) return;
+        if (!interactive) this._open("queue");
+        else if (wide) this._openSheet({ kind: "item", item: asMediaItem(item), queueItemId: item.item_id });
+        else this._selected = open ? null : item.item_id;
+      }}
+    >
+        ${item.image ? html`<img class="q-art" src=${item.image} alt="" loading="lazy" draggable="false" />` : html`<span class="q-art">${icon("music")}</span>`}
+        <span class="q-text">
+          <span class="q-title">${item.title}</span>
+          <span class="q-artist">${item.artists.join(", ")}</span>
+        </span>
+        ${mark}
+        <span class="q-time">${item.duration ? fmtTime(item.duration) : ""}</span>
+    </button>`;
+    if (!interactive) return html`<div class="q-row mx-row-in" style="--i:${index}" data-flip=${item.item_id}>${main}</div>`;
+    const swipe = this._queueSwipe(t);
+    const rateable = !!settings && !!(item.song_id || item.uri);
+    const removed = !!ghost && !ghost.restoring;
+    const more = html`<button
+      class="btn small"
+      aria-label=${t("more_actions")}
+      title=${t("more_actions")}
+      @click=${() => this._openSheet({ kind: "item", item: asMediaItem(item), queueItemId: item.item_id })}
+    >
+      ${icon("more")}
+    </button>`;
+    return html`<cloudless-mixtape-swipe
+      class="q-row mx-row-in ${open ? "open" : ""}"
+      style="--i:${index}"
+      data-flip=${this._aliases.get(item.item_id) ?? item.item_id}
+      data-item=${item.item_id}
+      ?disabled=${!!ghost}
+      .removed=${removed}
+      .removedText=${t("removed_mark")}
+      .undoText=${t("undo")}
+      .undoable=${!!ghost?.undo}
+      .longPress=${!ghost}
+      .start=${swipe.start}
+      .end=${swipe.end}
+      @mx-swipe=${(event: CustomEvent<SwipeDetail>) =>
+        void this._queueAction(event.detail.id as "play" | "next" | "remove", item, event.detail.row)}
+      @mx-undo=${() => void this._undoGhost(item.item_id)}
+      @mx-longpress=${(event: CustomEvent<LongPressDetail>) => this._dragFrom(event.detail.row, event.detail.pointerId, event.detail.y)}
+    >
+      <div class="q-line">
+        ${main}
+        ${wide && !ghost
+          ? html`<span class="q-inline">
+              <button class="btn small" aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._queueAction("next", item)}>
+                ${icon("playNext")}
+              </button>
+              <button class="btn small" aria-label=${t("remove")} title=${t("remove")} @click=${() => this._queueAction("remove", item)}>${icon("trash")}</button>
+              ${rateable ? this._rateButton(t, item, true) : nothing} ${more}
+            </span>`
+          : nothing}
+        ${ghost
+          ? nothing
+          : html`<span
+              class="q-grip"
+              data-noswipe
+              aria-hidden="true"
+              title=${t("drag_row")}
+              @pointerdown=${(event: PointerEvent) => this._grip(event)}
+              @click=${(event: Event) => event.stopPropagation()}
+            >
+              ${icon("drag")}
+            </span>`}
+      </div>
+      ${wide || ghost
+        ? nothing
+        : html`<cloudless-mixtape-fold
+            data-noswipe
+            .open=${open}
+            .content=${() => html`<div class="q-actions">
+              ${rateable ? this._rateButton(t, item, false) : html`<span></span>`}
+              <span class="q-buttons">
+                <button class="btn small" aria-label=${t("play_now")} title=${t("play_now")} @click=${() => this._queueAction("play", item)}>${icon("play")}</button>
+                <button class="btn small" aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._queueAction("next", item)}>
+                  ${icon("playNext")}
+                </button>
+                <button class="btn small" aria-label=${t("remove")} title=${t("remove")} @click=${() => this._queueAction("remove", item)}>${icon("trash")}</button>
+                ${more}
+              </span>
+            </div>`}
+          ></cloudless-mixtape-fold>`}
+    </cloudless-mixtape-swipe>`;
+  }
+
+  /** The way into the rating window from a queue row: a star or heart that shows the rating. */
+  private _rateButton(t: Translate, item: QueueItem, small: boolean): TemplateResult {
+    const stars = this._snapshot?.settings.rating_mode === "stars";
+    const rated = stars ? item.rating !== null : item.favorite;
+    const symbol = icon(stars ? (rated ? "star" : "starOutline") : rated ? "heart" : "heartOutline");
+    const target: RatingItem = {
+      song_id: item.song_id,
+      uri: item.uri,
+      title: item.title,
+      artists: item.artists,
+      image: item.image,
+      rating: item.rating,
+      favorite: item.favorite,
+    };
+    const label = t("rate_song", { title: item.title });
+    const open = () => this._openSheet({ kind: "rate", target });
+    if (small) return html`<button class="btn small ${rated ? "rated" : ""}" aria-label=${label} title=${t("rate")} @click=${open}>${symbol}</button>`;
+    return html`<button class="rate-btn ${rated ? "rated" : ""}" aria-label=${label} @click=${open}>
+      ${symbol}<span>${stars && rated ? (item.rating! / 20).toLocaleString(this._hass?.language) : t("rate")}</span>
+    </button>`;
+  }
+
+  /** What swiping a queue row offers: play next or now to the right, leave the queue to the left. */
+  private _queueSwipe(t: Translate): { start: SwipeAction[]; end: SwipeAction[] } {
+    const language = this._hass?.language ?? "";
+    if (this._swipeCache?.language !== language) {
+      this._swipeCache = {
+        language,
+        start: [
+          { id: "next", label: t("play_next"), icon: "playNext", tone: "accent" },
+          { id: "play", label: t("play_now"), icon: "play", tone: "muted" },
+        ],
+        end: [{ id: "remove", label: t("remove"), icon: "trash", tone: "danger", leaves: true }],
+      };
+    }
+    return this._swipeCache;
+  }
+
+  /** Grey rows in the shape of the real ones, so nothing jumps when they arrive. */
+  private _renderSkeleton(count = 6): TemplateResult {
+    return html`<div class="queue" aria-busy="true">
+      ${Array.from({ length: count }, () => html`<div class="skeleton"><i></i><span><b></b><b></b></span></div>`)}
+    </div>`;
+  }
+
+  private _rowOf(itemId: string): MixtapeSwipe | null {
+    return [...this.renderRoot.querySelectorAll<MixtapeSwipe>("cloudless-mixtape-swipe")].find((row) => row.dataset.item === itemId) ?? null;
+  }
+
+  // --------------------------------------------------------------- actions
+
+  private _currentSong(player: PlayerState | undefined) {
+    const song = player?.song;
+    if (!song || !this._snapshot) return null;
+    const override = this._songOverride;
+    return override && override.uri === song.uri ? { ...song, rating: override.rating, favorite: override.favorite } : song;
+  }
+
+  private _media(service: string, data: Record<string, unknown> = {}): void {
+    const entity_id = this._entityId;
+    if (!entity_id || !this._hass) return;
+    this._hass.callService("media_player", service, { entity_id, ...data }).catch((err) => this._fail(err));
+  }
+
+  private _playPause(playing: boolean): void {
+    // Show the answer at once; the real state follows within a moment
+    this._playOverride = !playing;
+    window.clearTimeout(this._playTimer);
+    this._playTimer = window.setTimeout(() => (this._playOverride = null), 2500);
+    this._media(playing ? "media_pause" : "media_play");
+  }
+
+  private _mute(muted: boolean): void {
+    this._media("volume_mute", { is_volume_muted: muted });
+  }
+
+  private _volumeInput(event: Event): void {
+    window.clearTimeout(this._volumeTimer);
+    const level = Number((event.target as HTMLInputElement).value) / 100;
+    this._volumeOverride = level;
+    if (Date.now() - this._volumeSentAt >= VOLUME_SEND_MS) {
+      this._volumeSentAt = Date.now();
+      this._media("volume_set", { volume_level: level });
+    }
+  }
+
+  private _volumeChange(event: Event): void {
+    const level = Number((event.target as HTMLInputElement).value) / 100;
+    this._media("volume_set", { volume_level: level });
+    // Hold the level until the player reports its own; a new drag starts a new hold
+    window.clearTimeout(this._volumeTimer);
+    this._volumeTimer = window.setTimeout(() => (this._volumeOverride = null), 1500);
+  }
+
+  private _swipeStart(event: PointerEvent): void {
+    this._swipe = { x: event.clientX, y: event.clientY };
+  }
+
+  private _swipeEnd(event: PointerEvent): void {
+    const start = this._swipe;
+    this._swipe = null;
+    if (!start) return;
+    const dx = event.clientX - start.x;
+    const dy = event.clientY - start.y;
+    if (Math.abs(dx) >= SWIPE_PX && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      if (this.config.swipe !== false) this._media(dx < 0 ? "media_next_track" : "media_previous_track");
+    } else if (Math.abs(dx) < 8 && Math.abs(dy) < 8 && !this.dialog && this._tier !== "large") {
+      this._open("queue");
+    }
+  }
+
+  private _pressStart(): void {
+    this._pressCancel();
+    const press = {
+      long: false,
+      timer: window.setTimeout(() => {
+        press.long = true;
+        this._open("mix");
+      }, LONG_PRESS_MS),
+    };
+    this._press = press;
+  }
+
+  private _pressEnd(): void {
+    const press = this._press;
+    this._pressCancel();
+    if (press && !press.long) void this._toggleRotation();
+  }
+
+  private _pressCancel(): void {
+    if (this._press) window.clearTimeout(this._press.timer);
+    this._press = null;
+  }
+
+  private async _toggleRotation(): Promise<void> {
+    const player = this._player;
+    if (!player) return;
+    if (player.rotation) await this._ws({ type: "cloudless_mixtape/rotation/stop", player_id: player.player_id });
+    else await this._startRotation(player, { type: "cloudless_mixtape/rotation/start", player_id: player.player_id });
+  }
+
+  private async _startPreset(preset: number): Promise<void> {
+    const player = this._player;
+    if (!player) return;
+    const message = { type: "cloudless_mixtape/rotation/start", player_id: player.player_id, preset };
+    if (player.rotation) await this._ws(message);
+    else await this._startRotation(player, message);
+  }
+
+  /** A fresh start. With a long list waiting after the current song, ask first what becomes of it. */
+  private async _startRotation(player: PlayerState, message: Record<string, unknown>): Promise<void> {
+    const count = this._hass ? await waitingToAsk(this._hass, player) : 0;
+    if (!count) {
+      await this._ws(message);
+      return;
+    }
+    const t = translator(this._hass);
+    const start = (upcoming: Upcoming) => void this._ws({ ...message, upcoming });
+    this._showToast({
+      text: t("waiting_question", { n: count }),
+      actions: [
+        { label: t("replace"), run: () => start("replace"), primary: true },
+        { label: t("start_after"), run: () => start("keep") },
+        { label: t("cancel"), run: () => undefined },
+      ],
+    });
+  }
+
+  private async _rate(
+    detail: RateDetail,
+    target: RateTarget,
+    before: { uri: string; rating: number | null; favorite: boolean },
+    current: boolean,
+    silent = false,
+  ): Promise<void> {
+    const t = translator(this._hass);
+    const stars = detail.rating !== undefined;
+    const message = stars
+      ? { type: "cloudless_mixtape/rate", ...target, rating: detail.rating }
+      : { type: "cloudless_mixtape/favorite", ...target, favorite: detail.favorite };
+    const hoped = { uri: before.uri, rating: stars ? detail.rating! : before.rating, favorite: stars ? before.favorite : detail.favorite! };
+    if (current) this._songOverride = hoped;
+    else this._patchQueue(before.uri, hoped);
+    this._patchRateSheet(before.uri, hoped);
+    const result = await this._ws<{ song_id: number; rating: number | null; favorite: boolean | number }>(message);
+    if (current) this._songOverride = null;
+    if (!result || result === true) {
+      if (!current) this._patchQueue(before.uri, before);
+      this._patchRateSheet(before.uri, before);
+      return;
+    }
+    const after = { rating: result.rating, favorite: !!result.favorite };
+    this._patchQueue(before.uri, { ...after, song_id: result.song_id });
+    this._patchRateSheet(before.uri, { ...after, song_id: result.song_id });
+    this._library()?.patchSong(before.uri, { ...after, song_id: result.song_id });
+    if (silent) return;
+    const undo = () =>
+      void this._rate(
+        stars ? { rating: before.rating } : { favorite: before.favorite },
+        { song_id: result.song_id },
+        { uri: before.uri, ...after },
+        current,
+        true,
+      );
+    let text: string;
+    if (!stars) text = t(detail.favorite ? "favorite_on" : "favorite_off");
+    else if (detail.rating === null) text = t("rated_none");
+    else if (detail.rating === 20) text = t("rated_star");
+    else text = t("rated_stars", { n: (detail.rating! / 20).toLocaleString(this._hass?.language) });
+    this._showToast({ text, undo });
+  }
+
+  /** The rating window shows what was just chosen. */
+  private _patchRateSheet(uri: string, change: Partial<RatingItem>): void {
+    const sheet = this._sheet;
+    if (sheet?.kind === "rate" && sheet.target.uri === uri) this._sheet = { kind: "rate", target: { ...sheet.target, ...change } };
+  }
+
+  private _library(): (HTMLElement & { patchSong(uri: string, change: Partial<MediaItem>): void; markInLibrary(uri: string, libraryUri?: string): void }) | null {
+    return this.renderRoot.querySelector("cloudless-mixtape-library");
+  }
+
+  /** The queue tab, or the "next" button, bounces when something went into the queue. */
+  private _bumpQueue(): void {
+    bump(this.renderRoot.querySelector('.tabs [data-tab="queue"]') ?? this.renderRoot.querySelector(".next-up"));
+  }
+
+  private _patchQueue(uri: string, change: Partial<QueueItem>): void {
+    if (!this._queue || !uri) return;
+    this._queue = {
+      ...this._queue,
+      items: this._queue.items.map((item) => (item.uri === uri ? { ...item, ...change } : item)),
+    };
+  }
+
+  private async _queueAction(action: "play" | "next" | "remove", item: QueueItem, swiped?: MixtapeSwipe): Promise<void> {
+    if (action === "remove") return this._removeQueued(item, swiped);
+    const player = this._player;
+    if (!player) return;
+    const t = translator(this._hass);
+    const done = await this._ws({ type: `cloudless_mixtape/queue/${action}`, player_id: player.player_id, item_id: item.item_id });
+    if (!done) return;
+    this._selected = null;
+    window.setTimeout(() => flash(this._rowOf(item.item_id)), 320 * motion(this));
+    if (action === "next") this._showToast({ text: t("moved_next", { title: item.title }) });
+  }
+
+  /**
+   * Take a row out of the queue. It flies out to the side and comes back marked as removed, with an undo,
+   * then folds away after a moment.
+   */
+  private async _removeQueued(item: QueueItem, swiped?: MixtapeSwipe): Promise<void> {
+    const player = this._player;
+    if (!player || this._ghosts.has(item.item_id)) return;
+    const items = this._queue?.items ?? [];
+    const position = items.findIndex((entry) => entry.item_id === item.item_id);
+    const prev = position > 0 ? items[position - 1].item_id : null;
+    if (!swiped) await this._rowOf(item.item_id)?.flyOut(-1);
+    this._selected = null;
+    this._setGhost(item.item_id, { item, prev, index: Math.max(position, 0), restoring: false });
+    const done = await this._ws({ type: "cloudless_mixtape/queue/remove", player_id: player.player_id, item_id: item.item_id });
+    if (!done) {
+      this._dropGhost(item.item_id);
+      return;
+    }
+    const undo =
+      item.uri && position >= 0
+        ? async () =>
+            !!(await this._ws({ type: "cloudless_mixtape/queue/add", player_id: player.player_id, uris: [item.uri], position }))
+        : undefined;
+    const ghost = this._ghosts.get(item.item_id);
+    if (ghost) this._setGhost(item.item_id, { ...ghost, undo });
+    this._ghostTimers.set(
+      item.item_id,
+      window.setTimeout(() => void this._vanishGhost(item.item_id), GHOST_MS),
+    );
+  }
+
+  private _setGhost(id: string, ghost: QueueGhost): void {
+    const ghosts = new Map(this._ghosts);
+    ghosts.set(id, ghost);
+    this._ghosts = ghosts;
+  }
+
+  private _dropGhost(id: string): void {
+    window.clearTimeout(this._ghostTimers.get(id));
+    this._ghostTimers.delete(id);
+    if (!this._ghosts.has(id)) return;
+    const ghosts = new Map(this._ghosts);
+    ghosts.delete(id);
+    this._ghosts = ghosts;
+  }
+
+  /** The moment is over: the marked row folds away. */
+  private async _vanishGhost(id: string): Promise<void> {
+    const ghost = this._ghosts.get(id);
+    if (!ghost || ghost.restoring) return;
+    const row = this._rowOf(id);
+    if (row?.isConnected) await row.vanish();
+    this._dropGhost(id);
+  }
+
+  /** Put a removed row back. It shows normal at once and keeps its place until the queue has it again. */
+  private async _undoGhost(id: string): Promise<void> {
+    const ghost = this._ghosts.get(id);
+    if (!ghost?.undo || ghost.restoring) return;
+    window.clearTimeout(this._ghostTimers.get(id));
+    this._setGhost(id, { ...ghost, restoring: true });
+    const done = await ghost.undo();
+    if (!done) {
+      const now = this._ghosts.get(id);
+      if (now) this._setGhost(id, { ...now, restoring: false });
+      this._ghostTimers.set(id, window.setTimeout(() => void this._vanishGhost(id), GHOST_MS));
+      return;
+    }
+    // Should the queue not bring it back, the placeholder does not stay forever
+    this._ghostTimers.set(id, window.setTimeout(() => this._dropGhost(id), 4000));
+  }
+
+  /** A new queue arrived: rows that came back by undo take over the element of their placeholder. */
+  private _settleGhosts(previous: QueueData | null, queue: QueueData): void {
+    const restoring = [...this._ghosts.entries()].filter(([, ghost]) => ghost.restoring);
+    if (!restoring.length) return;
+    const known = new Set(previous?.items.map((item) => item.item_id) ?? []);
+    const fresh = queue.items.filter((item) => !known.has(item.item_id));
+    for (const [id, ghost] of restoring) {
+      const back = fresh.find((item) => item.uri === ghost.item.uri && !this._aliases.has(item.item_id));
+      if (!back) continue;
+      this._aliases.set(back.item_id, this._aliases.get(id) ?? id);
+      this._dropGhost(id);
+    }
+  }
+
+  // ------------------------------------------------------------ reordering
+
+  /** The handle of a row: dragging starts at once. */
+  private _grip(event: PointerEvent): void {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const row = (event.currentTarget as HTMLElement).closest<HTMLElement>("cloudless-mixtape-swipe");
+    if (!row) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this._dragFrom(row, event.pointerId, event.clientY);
+  }
+
+  private _queueRows(): HTMLElement[] {
+    return [...this.renderRoot.querySelectorAll<HTMLElement>(".queue cloudless-mixtape-swipe.q-row:not([removed])")];
+  }
+
+  private _dragFrom(row: HTMLElement, pointerId: number, y: number): void {
+    if (!this._queue || !this._player) return;
+    this._selected = null;
+    startDrag(
+      {
+        scroller: () => this.renderRoot.querySelector<HTMLElement>(".panel-body"),
+        rows: () => this._queueRows(),
+        drop: (moved, from, to) => {
+          const ids = this._queueRows().map((element) => element.dataset.item!);
+          void this._moveQueued(moved.dataset.item!, ids, from, to);
+        },
+        hover: (moved, from, to) => {
+          // A song of Rotation pulled up becomes one of yours: show where it lands
+          const item = this._queue?.items.find((entry) => entry.item_id === moved.dataset.item);
+          const becomes = !!this._player?.rotation && !!item?.auto && to < from;
+          if (becomes) moved.dataset.becomes = translator(this._hass)("queue_yours");
+          else delete moved.dataset.becomes;
+          this.renderRoot.querySelector(".queue h3.yours")?.classList.toggle("drop-target", becomes);
+        },
+        end: () => {
+          delete row.dataset.becomes;
+          this.renderRoot.querySelector(".queue h3.yours")?.classList.remove("drop-target");
+        },
+      },
+      row,
+      pointerId,
+      y,
+    );
+  }
+
+  /** One step up or down, from the menu. */
+  private _moveBy(id: string, step: number): void {
+    const ids = this._queueRows().map((element) => element.dataset.item!);
+    const from = ids.indexOf(id);
+    const to = from + step;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    void this._moveQueued(id, ids, from, to);
+  }
+
+  /**
+   * Move a row to a new place: the list shows the new order at once, the rows glide from where they were
+   * drawn, and the queue follows. Should it refuse, the rows glide back.
+   */
+  private async _moveQueued(id: string, shown: string[], from: number, to: number): Promise<void> {
+    const queue = this._queue;
+    const player = this._player;
+    if (!queue || !player) return;
+    const order = [...shown];
+    order.splice(to, 0, ...order.splice(from, 1));
+    const byId = new Map(queue.items.map((item) => [item.item_id, item]));
+    const moved = byId.get(id);
+    if (!moved) return;
+    // A song of Rotation pulled up becomes one of yours and goes to the end of your part, as the queue does it
+    const promoted = !!player.rotation && moved.auto && to < from;
+    if (promoted) {
+      order.splice(order.indexOf(id), 1);
+      const yours = order.filter((other) => byId.get(other) && !byId.get(other)!.auto).length;
+      order.splice(yours, 0, id);
+    }
+    const landed: QueueItem = promoted ? { ...moved, auto: false } : moved;
+    const listed = order.map((other) => (other === id ? landed : byId.get(other))).filter((item): item is QueueItem => !!item);
+    const rest = queue.items.filter((item) => !order.includes(item.item_id));
+    const items = [...listed, ...rest];
+    const position = items.findIndex((item) => item.item_id === id);
+    this._flipBefore = measure(this.renderRoot.querySelector(".queue, .below"));
+    this._queue = { ...queue, items };
+    const done = await this._ws({ type: "cloudless_mixtape/queue/move", player_id: player.player_id, item_id: id, position });
+    if (!done && this._queue?.items === items) {
+      this._flipBefore = measure(this.renderRoot.querySelector(".queue, .below"));
+      this._queue = queue;
+    }
+  }
+
+  private async _ws<T = unknown>(message: Record<string, unknown>): Promise<T | true | undefined> {
+    if (!this._hass) return undefined;
+    try {
+      return ((await this._hass.callWS<T>(message)) ?? true) as T | true;
+    } catch (err) {
+      this._fail(err);
+      return undefined;
+    }
+  }
+
+  private _fail(err: any): void {
+    this._showToast({ text: translator(this._hass)("failed", { detail: err?.message ?? String(err) }) });
+  }
+
+  // ----------------------------------------------------------------- toast
+
+  private _onToast(event: CustomEvent<Toast>): void {
+    event.stopPropagation();
+    this._showToast(event.detail);
+  }
+
+  private _showToast(toast: Toast): void {
+    this._toast = toast;
+    this._toastOut = false;
+    this._toastId += 1;
+    window.clearTimeout(this._toastTimer);
+    this._toastTimer = window.setTimeout(() => this._hideToast(), toast.actions ? QUESTION_MS : TOAST_MS);
+  }
+
+  private _answer(run: () => void): void {
+    this._hideToast();
+    run();
+  }
+
+  /** Let the message slide away, then drop it. */
+  private _hideToast(): void {
+    const shown = this._toast;
+    if (!shown) return;
+    this._toastOut = true;
+    window.clearTimeout(this._toastTimer);
+    this._toastTimer = window.setTimeout(() => {
+      if (this._toast === shown) {
+        this._toast = null;
+        this._toastOut = false;
+      }
+    }, 200 * motion(this));
+  }
+
+  /** A new cover has arrived: it fades in over the old one, which then goes. */
+  private _artLoaded(event: Event): void {
+    (event.target as HTMLElement).classList.add("loaded");
+    const previous = this._artPrev;
+    if (!previous) return;
+    window.setTimeout(
+      () => {
+        if (this._artPrev !== previous) return;
+        this._artPrev = "";
+        this.requestUpdate();
+      },
+      600 * motion(this) + 20,
+    );
+  }
+
+  private _undo(): void {
+    const undo = this._toast?.undo;
+    this._hideToast();
+    undo?.();
+  }
+
+  // ------------------------------------------------------- lyrics, suggestions
+
+  private _toggleLyrics(): void {
+    this._lyricsOn = !this._lyricsOn;
+    lsSet(STORE_LYRICS, this._lyricsOn ? "1" : "0");
+  }
+
+  /** Remember when the music stopped, to offer something new after a moment. */
+  private _trackPause(entity: HassEntity | undefined): void {
+    const paused = !!entity && entity.state !== "playing" && !!entity.attributes.media_title;
+    const key = `${entity?.entity_id}|${entity?.attributes.media_title}`;
+    if (!paused) {
+      this._pausedAt = null;
+      this._suggestHidden = false;
+      window.clearTimeout(this._pauseTimer);
+      return;
+    }
+    if (this._pausedAt === null || key !== this._pauseKey) {
+      this._pausedAt = Date.now();
+      this._pauseKey = key;
+      window.clearTimeout(this._pauseTimer);
+      this._pauseTimer = window.setTimeout(() => this.requestUpdate(), this._pauseDelay + 50);
+    }
+  }
+
+  private get _pauseDelay(): number {
+    return Math.max(0, Number(this.config.pause_delay ?? 3)) * 1000;
+  }
+
+  private _suggesting(entity: HassEntity | undefined, hasTrack: boolean, playing: boolean): boolean {
+    if (!hasTrack || playing || !entity || this._suggestHidden || this.config.pause_view === "none") return false;
+    if (this._tier === "mini" || this._tier === "icon" || this._lyricsOn || this._pausedAt === null) return false;
+    if (Date.now() - this._pausedAt < this._pauseDelay) return false;
+    this._loadRecent();
+    return !!this._recent?.length;
+  }
+
+  /** Recently played, fetched again after a while; after an empty answer sooner. */
+  private _loadRecent(): void {
+    if (this._recentLoading || !this._hass) return;
+    const wait = this._recent?.length ? 5 * 60_000 : 30_000;
+    if (this._recentAt && Date.now() - this._recentAt < wait) return;
+    this._recentLoading = true;
+    void recentItems(this._hass).then((items) => {
+      this._recent = items;
+      this._recentAt = Date.now();
+      this._recentLoading = false;
+    });
+  }
+
+  private _renderTiles(count: number): TemplateResult | typeof nothing {
+    this._loadRecent();
+    const items = (this._recent ?? []).slice(0, count);
+    if (!items.length) return nothing;
+    return html`<div class="tiles">
+      ${items.map(
+        (item) =>
+          html`<button class="tile" title=${item.title} @click=${() => this._playItem(item)}>
+            ${item.image ? html`<img src=${item.image} alt="" loading="lazy" />` : html`<span class="tile-art">${icon("music")}</span>`}
+            <span class="tile-name">${item.title}</span>
+          </button>`,
+      )}
+    </div>`;
+  }
+
+  private _renderSuggestions(t: Translate): TemplateResult {
+    return html`<div class="suggest" role="dialog" aria-label=${t("suggestions")}>
+      <div class="suggest-head">
+        <span>${t("suggestions")}</span>
+        <button class="btn ghost" aria-label=${t("close")} @click=${() => (this._suggestHidden = true)}>${icon("close")}</button>
+      </div>
+      ${this._renderTiles(12)}
+    </div>`;
+  }
+
+  private async _playItem(item: MediaItem): Promise<void> {
+    const player = this._player;
+    if (!player) return;
+    this._suggestHidden = true;
+    const done = await this._ws({ type: "cloudless_mixtape/queue/add", player_id: player.player_id, uris: [item.uri], mode: "play" });
+    if (done) this._showToast({ text: translator(this._hass)("playing_now", { title: item.title }) });
+  }
+
+  // ------------------------------------------------------------------- sheet
+
+  private _openSheet(sheet: Sheet): void {
+    window.clearTimeout(this._sheetTimer);
+    this._sheetOut = false;
+    this._sheet = sheet;
+    this._sheetData = null;
+    this._naming = false;
+    if (sheet.kind === "playlists") {
+      this._ws<MediaItem[]>({ type: "cloudless_mixtape/library/playlists" }).then((found) => {
+        if (this._sheet === sheet) this._sheetData = Array.isArray(found) ? found : [];
+      });
+    }
+  }
+
+  /** The sheet slides down first, then it is gone. */
+  private _closeSheet(): void {
+    const sheet = this._sheet;
+    if (!sheet || this._sheetOut) return;
+    this._sheetOut = true;
+    window.clearTimeout(this._sheetTimer);
+    this._sheetTimer = window.setTimeout(() => {
+      if (this._sheet === sheet && this._sheetOut) {
+        this._sheet = null;
+        this._sheetData = null;
+      }
+      this._sheetOut = false;
+    }, 230 * motion(this));
+  }
+
+  private _renderSheet(t: Translate, player: PlayerState | undefined): TemplateResult {
+    const sheet = this._sheet!;
+    let title = "";
+    let body: TemplateResult | typeof nothing = nothing;
+    if (sheet.kind === "menu") {
+      title = this._entity?.attributes.media_title ?? t("more_actions");
+      body = this._renderMenu(t, player);
+    } else if (sheet.kind === "sleep") {
+      title = t("sleep_timer");
+      const left = player?.sleep_until ? Math.max(0, player.sleep_until - Date.now() / 1000) : 0;
+      body = html`${left ? html`<p class="sub">${t("sleep_left", { time: fmtTime(left) })}</p>` : nothing}
+        <div class="chips">
+          ${SLEEP_MINUTES.map(
+            (minutes) => html`<button class="pill" @click=${() => this._sleep(minutes)}><span>${t("sleep_minutes", { n: minutes })}</span></button>`,
+          )}
+          ${left ? html`<button class="pill quiet" @click=${() => this._sleep(0)}><span>${t("sleep_off")}</span></button>` : nothing}
+        </div>`;
+    } else if (sheet.kind === "playlists") {
+      title = t("add_playlist");
+      const playlists = this._sheetData as MediaItem[] | null;
+      body = html`<div class="sheet-list">
+          <button class="sheet-item ${this._naming ? "on" : ""}" @click=${() => (this._naming = !this._naming)}>
+            ${icon("playlistAdd")}<span>${t("new_playlist")}</span>
+          </button>
+          <cloudless-mixtape-fold
+            .open=${this._naming}
+            .content=${() => html`<form class="name-row" @submit=${(event: Event) => this._createPlaylist(event, sheet.uris, sheet.title)}>
+              <input type="text" name="name" maxlength="80" required placeholder=${t("playlist_name")} aria-label=${t("playlist_name")} />
+              <button class="pill primary">${t("create")}</button>
+            </form>`}
+          ></cloudless-mixtape-fold>
+          ${!playlists
+            ? html`<div class="skeleton"><i></i><span><b></b><b></b></span></div>`
+            : !playlists.length
+              ? html`<p class="sub">${t("no_playlists")}</p>`
+              : playlists.map(
+                  (playlist, index) =>
+                    html`<button class="sheet-item mx-row-in" style="--i:${index}" @click=${() => this._addToPlaylist(playlist, sheet.uris)}>
+                      ${icon("queue")}<span>${playlist.title}</span>
+                    </button>`,
+                )}
+        </div>`;
+    } else if (sheet.kind === "device") {
+      title = t("play_on");
+      const others = (this._snapshot?.players ?? []).filter(
+        (other) => other.entity_id && other.available && other.player_id !== player?.player_id,
+      );
+      body = html`<p class="sub">${sheet.title}</p>
+        <div class="sheet-list">
+          ${others.map(
+            (other) =>
+              html`<div class="sheet-device">
+                <span>${this._hass?.states[other.entity_id!]?.attributes.friendly_name ?? other.name}</span>
+                <span class="chips">
+                  <button class="pill primary" @click=${() => this._playOn(other, sheet.uri, sheet.title, "play")}><span>${t("play_now")}</span></button>
+                  <button class="pill" @click=${() => this._playOn(other, sheet.uri, sheet.title, "next")}><span>${t("play_next")}</span></button>
+                  <button class="pill" @click=${() => this._playOn(other, sheet.uri, sheet.title, "end")}><span>${t("add_end")}</span></button>
+                </span>
+              </div>`,
+          )}
+          ${others.length ? nothing : html`<p class="sub">${t("no_devices")}</p>`}
+        </div>`;
+    } else if (sheet.kind === "explain") {
+      title = t("why");
+      body = this._renderExplain(t, sheet.title, sheet.data);
+    } else if (sheet.kind === "radio") {
+      title = t("radio");
+      const source = getPrefs().radio_source;
+      body = html`<p class="sub">${t("radio_like", { title: sheet.title })}</p>
+        <div class="radio-source">
+          <span>${t("radio_source")}</span>
+          <div class="segmented">
+            ${(["library", "catalog"] as const).map(
+              (value) =>
+                html`<button class=${source === value ? "on" : ""} @click=${() => (setPref("radio_source", value), this.requestUpdate())}>
+                  ${t(value === "library" ? "radio_library" : "radio_catalog")}
+                </button>`,
+            )}
+          </div>
+        </div>
+        <div class="radio-when">
+          <button class="pill primary" @click=${() => this._startRadio(sheet.uri, sheet.title, "play")}>${icon("play")}<span>${t("radio_now")}</span></button>
+          <button class="pill" @click=${() => this._startRadio(sheet.uri, sheet.title, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
+          <button class="pill" @click=${() => this._startRadio(sheet.uri, sheet.title, "end")}>${icon("addEnd")}<span>${t("later")}</span></button>
+        </div>`;
+    } else if (sheet.kind === "rate") {
+      const target = sheet.target;
+      const settings = this._snapshot?.settings;
+      title = t("rate");
+      body = html`<div class="rate-sheet">
+        ${target.image ? html`<img class="rate-art" src=${target.image} alt="" draggable="false" />` : html`<span class="rate-art">${icon("music")}</span>`}
+        <div class="rate-text">
+          <b>${target.title}</b>
+          <span class="sub">${target.artists.join(", ")}</span>
+        </div>
+        ${settings
+          ? html`<cloudless-mixtape-rating
+              class="rate-big"
+              .mode=${settings.rating_mode}
+              .rating=${target.rating}
+              .favorite=${target.favorite}
+              .halfStars=${settings.half_stars}
+              .label=${t(settings.rating_mode === "stars" ? "rate" : "favorite")}
+              @rate=${(event: CustomEvent<RateDetail>) =>
+                this._rate(event.detail, target.song_id ? { song_id: target.song_id } : { uri: target.uri }, target, false)}
+            ></cloudless-mixtape-rating>`
+          : nothing}
+      </div>`;
+    } else if (sheet.kind === "item") {
+      const item = sheet.item;
+      const queued = this._queue?.items.find((entry) => entry.item_id === sheet.queueItemId);
+      title = item.title;
+      body = html`<div class="sheet-list">
+        ${player && queued
+          ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), this._queueAction("play", queued))}>${icon("play")}<span>${t("play_now")}</span></button>
+              <button class="sheet-item" @click=${() => (this._closeSheet(), this._queueAction("next", queued))}>${icon("playNext")}<span>${t("play_next")}</span></button>
+              <button class="sheet-item" @click=${() => (this._closeSheet(), this._queueAction("remove", queued))}>${icon("trash")}<span>${t("remove")}</span></button>
+              ${this._renderMoveItems(t, queued)}
+              ${player.rotation && queued.auto && queued.song_id
+                ? html`<button class="sheet-item" @click=${() => this._why(queued.song_id!, queued.title)}>${icon("help")}<span>${t("why")}</span></button>`
+                : nothing}`
+          : player
+            ? html`<button class="sheet-item" @click=${() => this._queueUri(item, "play")}>${icon("play")}<span>${t("play_now")}</span></button>
+                <button class="sheet-item" @click=${() => this._queueUri(item, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
+                <button class="sheet-item" @click=${() => this._queueUri(item, "end")}>${icon("addEnd")}<span>${t("add_end")}</span></button>`
+            : nothing}
+        ${!item.in_library
+          ? html`<button class="sheet-item" @click=${() => this._addToLibrary(item.uri, item.title)}>${icon("libAdd")}<span>${t("add_library")}</span></button>`
+          : nothing}
+        ${item.media_type === "track"
+          ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "playlists", uris: [item.uri], title: item.title })}>
+              ${icon("queue")}<span>${t("add_playlist")}</span>
+            </button>`
+          : nothing}
+        <button class="sheet-item" @click=${() => this._openSheet({ kind: "device", uri: item.uri, title: item.title })}>
+          ${icon("speakers")}<span>${t("play_on")}</span>
+        </button>
+        ${item.media_type === "track" && player
+          ? html`<button class="sheet-item" @click=${() => this._radio(item.uri, item.title)}>${icon("radio")}<span>${t("radio")}</span></button>`
+          : nothing}
+      </div>`;
+    }
+    return html`<div class="sheet-wrap ${this._sheetOut ? "out" : ""}" @click=${this._closeSheet}>
+      <div class="sheet" role="dialog" aria-label=${title} @click=${(event: Event) => event.stopPropagation()}>
+        <div class="sheet-head">
+          <b>${title}</b>
+          <button class="btn small" aria-label=${t("close")} @click=${this._closeSheet}>${icon("close")}</button>
+        </div>
+        ${keyed(sheet.kind, html`<div class="sheet-body mx-fade-in">${body}</div>`)}
+      </div>
+    </div>`;
+  }
+
+  /** Up and down in the queue: the way to reorder without dragging. */
+  private _renderMoveItems(t: Translate, queued: QueueItem): TemplateResult | typeof nothing {
+    const ids = this._queueRows().map((element) => element.dataset.item!);
+    const at = ids.indexOf(queued.item_id);
+    if (at < 0) return nothing;
+    return html`${at > 0
+      ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), this._moveBy(queued.item_id, -1))}>
+          ${icon("arrowUp")}<span>${t("move_up")}</span>
+        </button>`
+      : nothing}
+    ${at < ids.length - 1
+      ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), this._moveBy(queued.item_id, 1))}>
+          ${icon("arrowDown")}<span>${t("move_down")}</span>
+        </button>`
+      : nothing}`;
+  }
+
+  private _renderMenu(t: Translate, player: PlayerState | undefined): TemplateResult {
+    const entity = this._entity;
+    const song = this._currentSong(player);
+    const features = Number(entity?.attributes.supported_features ?? 0);
+    const repeat = String(entity?.attributes.repeat ?? "off");
+    const left = player?.sleep_until ? Math.max(0, player.sleep_until - Date.now() / 1000) : 0;
+    const title = entity?.attributes.media_title ?? "";
+    return html`<div class="sheet-list">
+      <button class="sheet-item ${this._lyricsOn ? "on" : ""}" @click=${() => (this._toggleLyrics(), this._closeSheet())}>
+        ${icon("quote")}<span>${t("lyrics")}</span>
+      </button>
+      ${player
+        ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "sleep" })}>
+            ${icon("sleep")}<span>${t("sleep_timer")}</span>${left ? html`<em>${fmtTime(left)}</em>` : nothing}
+          </button>`
+        : nothing}
+      ${player && song?.uri
+        ? html`<button class="sheet-item" @click=${() => this._radio(song.uri, title)}>${icon("radio")}<span>${t("radio")}</span></button>`
+        : nothing}
+      ${player?.rotation && song?.song_id
+        ? html`<button class="sheet-item" @click=${() => this._why(song.song_id!, title)}>${icon("help")}<span>${t("why")}</span></button>`
+        : nothing}
+      ${song && !song.in_library && song.uri
+        ? html`<button class="sheet-item" @click=${() => this._addToLibrary(song.uri, title)}>${icon("libAdd")}<span>${t("add_library")}</span></button>`
+        : nothing}
+      ${song?.uri
+        ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "playlists", uris: [song.uri], title })}>
+            ${icon("queue")}<span>${t("add_playlist")}</span>
+          </button>`
+        : nothing}
+      ${features & FEATURE_SHUFFLE && !player?.rotation
+        ? html`<button
+            class="sheet-item ${entity?.attributes.shuffle ? "on" : ""}"
+            @click=${() => this._media("shuffle_set", { shuffle: !entity?.attributes.shuffle })}
+          >
+            ${icon("shuffle")}<span>${t("ma_shuffle")}</span>
+          </button>`
+        : nothing}
+      ${features & FEATURE_REPEAT
+        ? html`<button
+            class="sheet-item ${repeat !== "off" ? "on" : ""}"
+            @click=${() => this._media("repeat_set", { repeat: repeat === "off" ? "all" : repeat === "all" ? "one" : "off" })}
+          >
+            ${icon(repeat === "one" ? "repeatOnce" : "repeat")}<span>${t(`repeat_${repeat === "one" ? "one" : repeat === "all" ? "all" : "off"}`)}</span>
+          </button>`
+        : nothing}
+      ${!this.dialog && !this.page && this._tier !== "large"
+        ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), this._open("queue"))}>${icon("expand")}<span>${t("open_player")}</span></button>`
+        : nothing}
+    </div>`;
+  }
+
+  private _renderExplain(t: Translate, title: string, data: Explain | null): TemplateResult {
+    if (!data) return html`<p class="sub">${t("loading")}</p>`;
+    if (data.excluded || !data.share) return html`<p class="sub">${title}</p><p>${t("why_excluded")}</p>`;
+    const language = this._hass?.language ?? "en";
+    const number = (value: number, digits = 2) => value.toLocaleString(language, { maximumFractionDigits: digits });
+    const when = intervalWords(t, data.interval_days);
+    const stars = this._snapshot?.settings.rating_mode === "stars";
+    const rating = stars
+      ? data.rating === null || data.rating === undefined
+        ? "–"
+        : `${number((data.rating ?? 0) / 20, 1)} ★`
+      : data.favorite
+        ? "♥"
+        : "–";
+    return html`<p class="sub">${title}</p>
+      <div class="why">
+        ${when ? html`<b class="why-big">${t("why_interval", { when })}</b>` : nothing}
+        <span>${t("why_relative", { n: number(data.relative ?? 1, 1) })}</span>
+        <span class="sub">${t("why_rank", { rank: (data.rank ?? 0).toLocaleString(language), songs: data.songs.toLocaleString(language) })}</span>
+        <div class="why-factors">
+          <span>${t("why_rating")}</span><span>${rating}</span><b>${t("why_factor", { n: number(data.rating_factor ?? 1) })}</b>
+          <span>${t("why_age")}</span><span>${t("why_age_days", { n: ageWords(data.age_days ?? 0, language) })}</span><b>${t("why_factor", { n: number(data.age_factor ?? 1) })}</b>
+          ${data.skip_factor !== null && data.skip_factor !== undefined
+            ? html`<span>${t("why_skips")}</span><span>${data.skipped_plays ?? 0}</span><b>${t("why_factor", { n: number(data.skip_factor) })}</b>`
+            : nothing}
+        </div>
+        <span class="sub">${t("why_plays", { done: data.completed_plays ?? 0, skipped: data.skipped_plays ?? 0 })}</span>
+      </div>`;
+  }
+
+  private async _why(songId: number, title: string): Promise<void> {
+    const player = this._player;
+    if (!player) return;
+    const sheet: Sheet = { kind: "explain", title, data: null };
+    this._openSheet(sheet);
+    const data = await this._ws<Explain>({ type: "cloudless_mixtape/rotation/explain", song_id: songId, player_id: player.player_id });
+    if (this._sheet === sheet && data && data !== true) this._sheet = { ...sheet, data };
+    else if (this._sheet === sheet) this._closeSheet();
+  }
+
+  private async _sleep(minutes: number): Promise<void> {
+    const player = this._player;
+    if (!player) return;
+    const t = translator(this._hass);
+    const done = await this._ws({ type: "cloudless_mixtape/sleep", player_id: player.player_id, minutes });
+    if (!done) return;
+    this._closeSheet();
+    this._showToast({ text: minutes ? t("sleep_set", { n: minutes }) : t("sleep_cleared") });
+  }
+
+  /** More like a song: a small window asks where the songs come from and when they play. */
+  private _radio(uri: string, title: string): void {
+    if (!this._player) return;
+    this._openSheet({ kind: "radio", uri, title });
+  }
+
+  private async _startRadio(uri: string, title: string, mode: "play" | "next" | "end"): Promise<void> {
+    const player = this._player;
+    if (!player) return;
+    const t = translator(this._hass);
+    this._closeSheet();
+    const source = getPrefs().radio_source;
+    const result = await this._ws<{ added?: number; item_ids?: string[] }>({
+      type: "cloudless_mixtape/radio",
+      player_id: player.player_id,
+      uri,
+      mode,
+      source,
+    });
+    if (!result) return;
+    const added = result === true ? undefined : result.added;
+    const ids = result === true ? [] : (result.item_ids ?? []);
+    if (added === 0) {
+      this._showToast({ text: t("radio_none") });
+      return;
+    }
+    this._bumpQueue();
+    const undo = ids.length
+      ? async () => {
+          for (const id of ids) {
+            if (!(await this._ws({ type: "cloudless_mixtape/queue/remove", player_id: player.player_id, item_id: id }))) return;
+          }
+          this._showToast({ text: t("radio_removed") });
+        }
+      : undefined;
+    const count = added ?? ids.length;
+    this._showToast({
+      text: count ? t(mode === "play" ? "radio_playing" : "radio_queued", { n: count }) : t("radio_started", { title }),
+      undo,
+    });
+  }
+
+  /** Put an item into this player's queue from the menu. Playing at once asks first while music runs. */
+  private async _queueUri(item: MediaItem, mode: "play" | "next" | "end", confirmed = false): Promise<void> {
+    const player = this._player;
+    if (!player) return;
+    const t = translator(this._hass);
+    this._closeSheet();
+    if (mode === "play" && !confirmed && this._entity?.state === "playing") {
+      this._showToast({
+        text: t("replace_question"),
+        actions: [
+          { label: t("replace"), run: () => void this._queueUri(item, "play", true), primary: true },
+          { label: t("rather_next"), run: () => void this._queueUri(item, "next") },
+          { label: t("cancel"), run: () => undefined },
+        ],
+      });
+      return;
+    }
+    await this._enqueue(player, item.uri, item.title, mode);
+  }
+
+  /** Into the queue of a player, with a message that can take it out again. */
+  private async _enqueue(target: PlayerState, uri: string, title: string, mode: "play" | "next" | "end", prefix = ""): Promise<void> {
+    const t = translator(this._hass);
+    const result = await this._ws<{ item_ids?: string[] }>({ type: "cloudless_mixtape/queue/add", player_id: target.player_id, uris: [uri], mode });
+    if (!result) return;
+    if (target.player_id === this._player?.player_id) this._bumpQueue();
+    const ids = result === true ? [] : (result.item_ids ?? []);
+    const undo =
+      mode !== "play" && ids.length
+        ? async () => {
+            for (const id of ids) {
+              if (!(await this._ws({ type: "cloudless_mixtape/queue/remove", player_id: target.player_id, item_id: id }))) return;
+            }
+            this._showToast({ text: t("removed", { title }) });
+          }
+        : undefined;
+    const text = t(mode === "play" ? "playing_now" : mode === "next" ? "moved_next" : "added_end", { title });
+    this._showToast({ text: prefix ? `${prefix}: ${text}` : text, undo });
+  }
+
+  private async _addToLibrary(uri: string, title: string): Promise<void> {
+    const t = translator(this._hass);
+    const result = await this._ws<{ uri?: string }>({ type: "cloudless_mixtape/library/add", uri });
+    this._closeSheet();
+    if (!result) return;
+    const libraryUri = result === true ? undefined : result.uri;
+    this._library()?.markInLibrary(uri, libraryUri);
+    const undo = libraryUri
+      ? async () => {
+          const removed = await this._ws({ type: "cloudless_mixtape/library/remove", uri: libraryUri });
+          if (!removed) return;
+          this._library()?.patchSong(libraryUri, { in_library: false, uri });
+          this._showToast({ text: t("removed_library", { title }) });
+        }
+      : undefined;
+    this._showToast({ text: t("added_library", { title }), undo });
+  }
+
+  private async _addToPlaylist(playlist: MediaItem, uris: string[]): Promise<void> {
+    const t = translator(this._hass);
+    const done = await this._ws({ type: "cloudless_mixtape/library/add_to_playlist", playlist_id: playlist.item_id, uris });
+    this._closeSheet();
+    if (!done) return;
+    this._showToast({ text: t("added_playlist", { name: playlist.title }), undo: () => void this._takeFromPlaylist(playlist, uris) });
+  }
+
+  private async _takeFromPlaylist(playlist: MediaItem, uris: string[]): Promise<void> {
+    const done = await this._ws({ type: "cloudless_mixtape/library/remove_from_playlist", playlist_id: playlist.item_id, uris });
+    if (done) this._showToast({ text: translator(this._hass)("removed", { title: playlist.title }) });
+  }
+
+  /** A new playlist, with the song in it at once. */
+  private async _createPlaylist(event: Event, uris: string[], title: string): Promise<void> {
+    event.preventDefault();
+    const form = event.target as HTMLFormElement;
+    const name = String(new FormData(form).get("name") ?? "").trim();
+    if (!name) return;
+    const t = translator(this._hass);
+    const playlist = await this._ws<MediaItem>({ type: "cloudless_mixtape/library/create_playlist", name });
+    if (!playlist || playlist === true) return;
+    const done = await this._ws({ type: "cloudless_mixtape/library/add_to_playlist", playlist_id: playlist.item_id, uris });
+    this._closeSheet();
+    if (!done) return;
+    this._showToast({
+      text: t("added_new_playlist", { title, name: playlist.title || name }),
+      undo: () => void this._takeFromPlaylist(playlist, uris),
+    });
+  }
+
+  private async _playOn(target: PlayerState, uri: string, title: string, mode: "play" | "next" | "end"): Promise<void> {
+    this._closeSheet();
+    await this._enqueue(target, uri, title, mode, target.name);
+  }
+
+  // ---------------------------------------------------------------- dialog
+
+  /** Show a tab of the large player: here if there is room, otherwise over the whole screen. */
+  private _open(tab: Tab): void {
+    if (this.dialog || this._tier === "large") {
+      this.tab = tab;
+      return;
+    }
+    this._closeDialog();
+    const dialog = document.createElement("cloudless-mixtape-dialog") as HTMLElement & {
+      hass?: Hass;
+      config?: CardConfig;
+      tab?: Tab;
+    };
+    dialog.hass = this._hass;
+    dialog.config = { ...this.config, size: "large", entity: this._entityId ?? this.config.entity };
+    dialog.tab = tab;
+    dialog.addEventListener("mx-closed", () => {
+      if (this._dialogElement === dialog) this._dialogElement = null;
+    });
+    document.body.appendChild(dialog);
+    this._dialogElement = dialog;
+  }
+
+  private _closeDialog(): void {
+    this._dialogElement?.remove();
+    this._dialogElement = null;
+  }
+
+  private _requestClose(): void {
+    this.dispatchEvent(new CustomEvent("mx-close", { bubbles: true, composed: true }));
+  }
+}
+
+/** A queue row as an item of the library, for the menu that rows of both share. */
+function asMediaItem(item: QueueItem): MediaItem {
+  return {
+    media_type: "track",
+    uri: item.uri,
+    item_id: item.item_id,
+    provider: "",
+    title: item.title,
+    version: "",
+    artists: item.artists,
+    album: item.album,
+    duration: item.duration,
+    year: null,
+    owner: "",
+    image: item.image,
+    favorite: item.favorite,
+    in_library: item.in_library,
+    song_id: item.song_id,
+    rating: item.rating,
+  };
+}
+
+if (!customElements.get("cloudless-mixtape-player")) customElements.define("cloudless-mixtape-player", MixtapePlayer);

@@ -1,0 +1,1293 @@
+"""Keeps the database and Music Assistant in step."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Coroutine
+import contextlib
+import csv
+from datetime import UTC, datetime, timedelta
+import json
+import logging
+from pathlib import Path
+import time
+from typing import Any
+
+from aiohttp import ClientError, ClientTimeout
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_TOKEN, CONF_URL
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
+
+from .const import (
+    CONF_PRESET_PLAYLISTS,
+    CONF_SYNC_INTERVAL,
+    DATABASE_DIR,
+    DATABASE_FILE,
+    DEFAULT_PRESETS,
+    DEFAULT_SYNC_INTERVAL,
+    PLAYLIST_INTERVAL,
+    PLAYLIST_PREFIX,
+    PLAYLIST_SIZE,
+    SIGNAL_PLAYERS,
+    SIGNAL_UPDATE,
+)
+from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
+from .core.database import Database, DatabaseTooNew
+from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
+from .core.library import SETTING_HALF_STARS, Library
+from .core.lyrics import parse_lrc, strip_lrc
+from .core.models import (
+    MEDIA_TYPES,
+    RATING_STEP,
+    BackendTrack,
+    Candidate,
+    FavoritePush,
+    LibraryStats,
+    MediaEntry,
+    QueueInfo,
+)
+from .core.plays import PlayTracker
+from .core.radio import (
+    RADIO_LIMIT,
+    SEED_ARTIST_TRACKS,
+    SIMILAR_ARTISTS,
+    TOP_PER_ARTIST,
+    by_artists,
+    library_picks,
+    spread,
+)
+from .core.rotation import normalize_settings
+from .frontend import DATA_CARD_URL, card_version
+from .ma.backend import (
+    EVENT_ADDED,
+    EVENT_DELETED,
+    EVENT_PLAYED,
+    EVENT_QUEUE_ADDED,
+    EVENT_QUEUE_ITEMS_UPDATED,
+    EVENT_QUEUE_UPDATED,
+    EVENT_SYNC_COMPLETED,
+    EVENT_UPDATED,
+    MusicAssistantBackend,
+    parse_queue,
+    parse_track,
+    split_uri,
+)
+from .ma.client import MAAuthError, MAClient, MAConnectionError, MAError
+
+_LOGGER = logging.getLogger(__name__)
+
+RECONNECT_MIN = 5
+RECONNECT_MAX = 300
+SYNC_DEBOUNCE = 20  # seconds after Music Assistant finished its own sync
+PROCESS_DELAY = 0.5  # seconds Rotation waits for a queue to settle
+QUEUE_LIMIT = 200  # upcoming items a player surface gets at most
+EXPORT_DIR = "export"
+LYRICS_KEPT = 30
+LYRICS_TIMEOUT = 8  # seconds
+LRCLIB_URL = "https://lrclib.net/api/get"
+LRCLIB_AGENT = "CloudlessMixtape (https://github.com/MadisonMedia/cloudless-mixtape)"
+CHILDREN_LIMIT = 1000  # tracks of a playlist a player surface gets at most
+SIMILAR_LIMIT = 25  # similar tracks "More like this" asks for
+RADIO_CALL_TIMEOUT = 8  # seconds one question of "More like this" may take
+SETTING_LYRICS_OFFSETS = "lyrics_offsets"  # seconds per queue, for speakers that play late
+LYRICS_OFFSET_MAX = 10.0
+SOURCE_CATALOG = "catalog"
+RADIO_PLAY = "play"
+RADIO_NEXT = "next"
+RADIO_END = "end"
+RADIO_MODES = (RADIO_PLAY, RADIO_NEXT, RADIO_END)
+SOURCE_LIBRARY = "library"
+
+
+class MixtapeManager:
+    """One Mixtape: a database and a connection to Music Assistant."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.db = Database(hass.config.path(DATABASE_DIR, DATABASE_FILE))
+        self.library = Library(self.db)
+        self.tracker = PlayTracker(self.library)
+        self.engine = RotationEngine(
+            self.library, lambda: self.backend, hass.async_add_executor_job, on_change=self._rotation_changed
+        )
+        self.queues: dict[str, QueueInfo] = {}
+        self.songs: dict[str, dict[str, Any] | None] = {}  # current song per queue
+        self.revisions: dict[str, int] = {}  # counts the changes to the items of a queue
+        self.sleep_until: dict[str, float] = {}  # when the sleep timer of a queue runs out
+        self.lyrics_offsets: dict[str, float] = {}  # seconds the lyrics of a queue move later
+        self.frontend_version: str | None = None  # the card the browsers get, as in its ?v=
+        self._lyrics: dict[tuple[str, bool], dict[str, Any]] = {}  # the last lyrics that were asked for
+        self.settings: dict[str, Any] = {}
+        self.presets: list[dict[str, Any]] = []
+        self._processing: set[str] = set()
+        self.client: MAClient | None = None
+        self.backend: MusicAssistantBackend | None = None
+        self.stats = LibraryStats()
+        self.last_sync: int | None = None
+        self.connected = False
+        self.syncing = False
+        self.last_error: str | None = None
+        self._sync_lock = asyncio.Lock()
+        self._sync_handle: asyncio.TimerHandle | None = None
+        self._unsub_interval: Any = None
+        self._unsub_playlists: Any = None
+        self._playlist_lock = asyncio.Lock()
+        self._stopping = False
+
+    @property
+    def signal(self) -> str:
+        return SIGNAL_UPDATE
+
+    # ---------------------------------------------------------------- lifecycle
+
+    async def async_start(self) -> None:
+        try:
+            await self.hass.async_add_executor_job(self.db.open)
+        except DatabaseTooNew as err:
+            raise ConfigEntryNotReady(str(err)) from err
+        self.stats, self.last_sync = await self.hass.async_add_executor_job(self._read_stats)
+        await self.hass.async_add_executor_job(self._seed_presets)
+        self.frontend_version = await self._async_frontend_version()
+        await self._async_refresh_settings()
+        await self.engine.load()
+        self.entry.async_create_background_task(self.hass, self._async_run(), "cloudless_mixtape_connection")
+        minutes = self.entry.options.get(CONF_SYNC_INTERVAL, DEFAULT_SYNC_INTERVAL)
+        self._unsub_interval = async_track_time_interval(
+            self.hass, self._async_interval, timedelta(minutes=max(5, int(minutes)))
+        )
+        if self.entry.options.get(CONF_PRESET_PLAYLISTS):
+            self._unsub_playlists = async_track_time_interval(
+                self.hass, self._async_playlist_interval, timedelta(minutes=PLAYLIST_INTERVAL)
+            )
+
+    async def async_stop(self) -> None:
+        self._stopping = True
+        if self._unsub_interval is not None:
+            self._unsub_interval()
+        if self._unsub_playlists is not None:
+            self._unsub_playlists()
+        if self._sync_handle is not None:
+            self._sync_handle.cancel()
+        if self.client is not None:
+            await self.client.disconnect()
+        async with self._sync_lock:
+            await self.hass.async_add_executor_job(self.tracker.flush)
+            await self.hass.async_add_executor_job(self.db.close)
+
+    async def async_checkpoint(self) -> None:
+        """Write the whole database into its file, before a backup copies it."""
+        await self.hass.async_add_executor_job(self.db.checkpoint)
+
+    # --------------------------------------------------------------- connection
+
+    async def _async_run(self) -> None:
+        """Stay connected: connect, compare the library, listen, and start over when it breaks."""
+        delay = RECONNECT_MIN
+        session = async_get_clientsession(self.hass)
+        while not self._stopping:
+            client = MAClient(session, self.entry.data[CONF_URL], self.entry.data[CONF_TOKEN])
+            try:
+                await client.connect()
+            except MAAuthError as err:
+                self._set_state(connected=False, error=str(err))
+                self.entry.async_start_reauth(self.hass)
+                return
+            except MAConnectionError as err:
+                self._set_state(connected=False, error=str(err))
+                _LOGGER.debug("Music Assistant is not reachable: %s", err)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, RECONNECT_MAX)
+                continue
+
+            delay = RECONNECT_MIN
+            self.client = client
+            self.backend = MusicAssistantBackend(client)
+            unsubscribe = client.subscribe(self._handle_event)
+            self._set_state(connected=True, error=None)
+            sync = self.entry.async_create_background_task(self.hass, self._async_connected(), "cloudless_mixtape_sync")
+            try:
+                await client.listen()
+            finally:
+                unsubscribe()
+                sync.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await sync
+                self.client = self.backend = None
+                self._set_state(connected=False, error=None if self._stopping else "Connection lost")
+            if not self._stopping:
+                await asyncio.sleep(RECONNECT_MIN)
+
+    @callback
+    def _set_state(self, *, connected: bool, error: str | None) -> None:
+        self.connected = connected
+        self.last_error = error
+        async_dispatcher_send(self.hass, self.signal)
+
+    # --------------------------------------------------------------------- sync
+
+    async def _async_interval(self, _now: Any) -> None:
+        await self.async_sync()
+
+    async def async_sync(self) -> bool:
+        """Compare the whole library with Music Assistant. Returns whether it ran through."""
+        backend = self.backend
+        if backend is None or self._stopping:
+            return False
+        async with self._sync_lock:
+            self.syncing = True
+            async_dispatcher_send(self.hass, self.signal)
+            try:
+                run = await self.hass.async_add_executor_job(self.library.begin_sync)
+                created = linked = 0
+                async for page in backend.library_tracks():
+                    results = await self.hass.async_add_executor_job(self.library.upsert_tracks, page, run)
+                    created += sum(result.created for result in results)
+                    linked += sum(result.linked for result in results)
+                    await self._async_push([push for result in results for push in result.pushes])
+                gone = await self.hass.async_add_executor_job(self.library.finish_sync, run)
+                _LOGGER.debug("Library compared: %s new, %s linked again, %s gone", created, linked, gone)
+                self.last_error = None
+                return True
+            except (BackendError, MAConnectionError, MAAuthError, MAError) as err:
+                # Nothing leaves the library after half a comparison
+                self.last_error = str(err)
+                _LOGGER.warning("Could not compare the library with Music Assistant: %s", err)
+                return False
+            except Exception as err:
+                self.last_error = str(err) or type(err).__name__
+                _LOGGER.exception("Unexpected error while comparing the library")
+                return False
+            finally:
+                self.syncing = False
+                await self._async_refresh_stats()
+
+    async def _async_push(self, pushes: list[FavoritePush]) -> None:
+        """Tell Music Assistant about favorites that changed on our side."""
+        backend = self.backend
+        for push in pushes:
+            try:
+                if backend is None:
+                    raise BackendError("Not connected")
+                await backend.set_favorite(push.item_id, push.favorite)
+            except (BackendError, MAConnectionError, MAAuthError, MAError) as err:
+                _LOGGER.debug("Favorite of %s not taken by Music Assistant: %s", push.item_id, err)
+                await self.hass.async_add_executor_job(self.library.favorite_push_failed, push)
+
+    async def _async_refresh_stats(self) -> None:
+        if self._stopping:
+            return
+        self.stats, self.last_sync = await self.hass.async_add_executor_job(self._read_stats)
+        async_dispatcher_send(self.hass, self.signal)
+
+    def _read_stats(self) -> tuple[LibraryStats, int | None]:
+        return self.library.stats(), self.library.last_sync
+
+    # ------------------------------------------------------------------- events
+
+    @callback
+    def _handle_event(self, event: str, object_id: str | None, data: Any) -> None:
+        if event in (EVENT_ADDED, EVENT_UPDATED):
+            if (track := parse_track(data)) is not None:
+                self._background(self._async_track_changed(track))
+        elif event == EVENT_DELETED:
+            if (track := parse_track(data)) is not None:
+                self._background(self._async_track_removed(track.item_id))
+        elif event == EVENT_SYNC_COMPLETED:
+            # Music Assistant holds back single events during its own sync
+            if self._sync_handle is not None:
+                self._sync_handle.cancel()
+            self._sync_handle = self.hass.loop.call_later(SYNC_DEBOUNCE, self._start_sync)
+        elif event in (EVENT_QUEUE_ADDED, EVENT_QUEUE_UPDATED):
+            if (queue := parse_queue(data)) is not None:
+                self._background(self._async_queue_changed(queue))
+        elif event == EVENT_QUEUE_ITEMS_UPDATED:
+            if object_id:
+                self.revisions[str(object_id)] = self.revisions.get(str(object_id), 0) + 1
+                async_dispatcher_send(self.hass, self.signal)
+                self._process_rotation(str(object_id))
+        elif event == EVENT_PLAYED and isinstance(data, dict) and data.get("media_type") == "track":
+            self._background(
+                self._async_played(
+                    str(data.get("player_id") or ""),
+                    str(data.get("uri") or object_id or ""),
+                    int(data.get("seconds_played") or 0),
+                    bool(data.get("fully_played")),
+                    bool(data.get("is_playing")),
+                )
+            )
+
+    @callback
+    def _start_sync(self) -> None:
+        self._sync_handle = None
+        self._background(self.async_sync())
+
+    @callback
+    def _background(self, coro: Coroutine[Any, Any, Any]) -> None:
+        """Run something beside the connection. It ends with the config entry."""
+        self.entry.async_create_background_task(self.hass, coro, "cloudless_mixtape_work")
+
+    async def _async_played(self, player: str, uri: str, seconds: int, fully_played: bool, is_playing: bool) -> None:
+        async with self._sync_lock:
+            if self._stopping:
+                return
+            await self.hass.async_add_executor_job(self.tracker.report, player, uri, seconds, fully_played, is_playing)
+
+    async def _async_track_changed(self, track: Any) -> None:
+        async with self._sync_lock:
+            if self._stopping:
+                return
+            result = await self.hass.async_add_executor_job(self.library.upsert_track, track)
+            await self._async_push(result.pushes)
+            await self._async_refresh_stats()
+        await self._async_refresh_songs()
+
+    async def _async_track_removed(self, item_id: str) -> None:
+        async with self._sync_lock:
+            if self._stopping:
+                return
+            await self.hass.async_add_executor_job(self.library.remove_item, item_id)
+            await self._async_refresh_stats()
+
+    # ------------------------------------------------------------------ players
+
+    async def _async_connected(self) -> None:
+        """Right after connecting: learn the players, look after running Rotations, compare the library."""
+        backend = self.backend
+        if backend is None:
+            return
+        try:
+            for queue in await backend.queues():
+                await self._async_queue_changed(queue, process=False)
+        except BackendError as err:
+            _LOGGER.debug("Could not read the queues: %s", err)
+        except Exception:
+            _LOGGER.exception("Unexpected error while reading the queues")
+        for queue_id in self.engine.active_queues:
+            self._process_rotation(queue_id)
+        for queue_id, queue in list(self.queues.items()):
+            if not queue.available:
+                continue
+            try:
+                self._set_sleep(queue_id, await backend.sleep_timer(queue_id))
+            except BackendError as err:
+                _LOGGER.debug("No sleep timer state for %s: %s", queue_id, err)
+        await self.async_sync()
+        await self._async_refresh_songs()
+        if self.entry.options.get(CONF_PRESET_PLAYLISTS):
+            await self.async_write_playlists()
+
+    async def _async_playlist_interval(self, _now: Any) -> None:
+        await self.async_write_playlists()
+
+    async def async_write_playlists(self) -> int:
+        """Write every preset into a playlist of the backend, freshly drawn. Returns how many were written.
+
+        That way a mix also plays where Mixtape is not: in the backend's own apps and by voice.
+        """
+        backend = self.backend
+        if backend is None or self._stopping:
+            return 0
+        written = 0
+        async with self._playlist_lock:
+            for preset in list(self.presets):
+                try:
+                    picks = await self.engine.pick(preset["settings"], PLAYLIST_SIZE)
+                    await backend.write_playlist(playlist_name(preset["name"]), [pick.uri for pick in picks])
+                    written += 1
+                except (BackendError, RotationError) as err:
+                    _LOGGER.warning("Could not write the playlist of the preset %s: %s", preset["name"], err)
+        return written
+
+    async def _async_queue_changed(self, queue: QueueInfo, process: bool = True) -> None:
+        known = self.queues.get(queue.queue_id)
+        self.queues[queue.queue_id] = queue
+        new_player = known is None
+        track_changed = known is None or _track_key(known.current_track) != _track_key(queue.current_track)
+        if track_changed:
+            self.songs[queue.queue_id] = await self._async_song_of(queue.current_track)
+        if new_player:
+            async_dispatcher_send(self.hass, SIGNAL_PLAYERS.format(self.entry.entry_id), queue.queue_id)
+        async_dispatcher_send(self.hass, self.signal)
+        if process and (known is None or known.current_item_id != queue.current_item_id or known.state != queue.state):
+            self._process_rotation(queue.queue_id)
+
+    async def _async_song_of(self, track: BackendTrack | None) -> dict[str, Any] | None:
+        if track is None or self._stopping:
+            return None
+        return await self.hass.async_add_executor_job(self._song_of, track)
+
+    def _song_of(self, track: BackendTrack) -> dict[str, Any]:
+        song_id = self.library.song_for_track(track)
+        song = self.library.get_song(song_id) if song_id is not None else None
+        return {
+            "song_id": song_id,
+            "uri": track.uri,
+            "title": track.title,
+            "artists": track.artists,
+            "album": track.album,
+            "rating": song["rating"] if song else None,
+            "favorite": bool(song["favorite"]) if song else track.favorite,
+            "in_library": bool(song["in_library"]) if song else False,
+        }
+
+    async def _async_refresh_songs(self) -> None:
+        """Read rating and heart of every player's current song again."""
+        for queue_id, queue in list(self.queues.items()):
+            self.songs[queue_id] = await self._async_song_of(queue.current_track)
+        async_dispatcher_send(self.hass, self.signal)
+
+    def queue_for_entity(self, entity_id: str) -> str | None:
+        """The queue of a media player entity of the Music Assistant integration."""
+        entity = er.async_get(self.hass).async_get(entity_id)
+        if entity is not None and entity.platform == "music_assistant" and entity.unique_id in self.queues:
+            return entity.unique_id
+        return entity_id if entity_id in self.queues else None
+
+    def entity_for_queue(self, queue_id: str) -> str | None:
+        return er.async_get(self.hass).async_get_entity_id("media_player", "music_assistant", queue_id)
+
+    # ------------------------------------------------------------------ ratings
+
+    async def async_song_for_queue(self, queue_id: str) -> int:
+        """The song playing on a queue. A song outside the library gets an entry so it can be rated."""
+        queue = self.queues.get(queue_id)
+        if queue is None or queue.current_track is None:
+            raise MixtapeError("no_song")
+        song_id = await self.hass.async_add_executor_job(self.library.song_for_track, queue.current_track, True)
+        if song_id is None:
+            raise MixtapeError("no_song")
+        return song_id
+
+    async def async_song_for_uri(self, uri: str) -> int:
+        song_id = await self.hass.async_add_executor_job(self.library.song_for_uri, uri)
+        if song_id is None:
+            raise MixtapeError("unknown_song")
+        return song_id
+
+    async def async_rate(self, song_id: int, rating: int | None) -> dict[str, Any]:
+        """Rate a song from 0 to 100, or clear the rating."""
+        try:
+            pushes = await self.hass.async_add_executor_job(self.library.set_rating, song_id, rating)
+        except KeyError as err:
+            raise MixtapeError("unknown_song") from err
+        return await self._async_after_rating(song_id, pushes)
+
+    async def async_set_favorite(self, song_id: int, favorite: bool) -> dict[str, Any]:
+        try:
+            pushes = await self.hass.async_add_executor_job(self.library.set_favorite, song_id, favorite)
+        except KeyError as err:
+            raise MixtapeError("unknown_song") from err
+        return await self._async_after_rating(song_id, pushes)
+
+    async def _async_after_rating(self, song_id: int, pushes: list[FavoritePush]) -> dict[str, Any]:
+        await self._async_push(pushes)
+        await self._async_refresh_songs()
+        await self._async_refresh_stats()
+        song = await self.hass.async_add_executor_job(self.library.get_song, song_id)
+        return {"song_id": song_id, "rating": song["rating"], "favorite": song["favorite"]}
+
+    async def async_lookup(self, uris: list[str]) -> dict[str, dict[str, Any]]:
+        return await self.hass.async_add_executor_job(self.library.lookup, uris)
+
+    # -------------------------------------------------------------------- queue
+
+    def _queue_backend(self, queue_id: str) -> MusicAssistantBackend:
+        if queue_id not in self.queues:
+            raise MixtapeError("unknown_player")
+        if self.backend is None:
+            raise MixtapeError("backend_failed", "Not connected")
+        return self.backend
+
+    async def async_queue(self, queue_id: str, limit: int = QUEUE_LIMIT) -> dict[str, Any]:
+        """What comes after the current song, with rating and heart and whether Rotation put it there."""
+        backend = self._queue_backend(queue_id)
+        try:
+            queue = await backend.queue(queue_id)
+            items = await backend.queue_items(queue_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        current = queue.current_index if queue is not None and queue.current_index is not None else -1
+        upcoming = items[current + 1 :]
+        shown = upcoming[:limit]
+        known = await self.async_lookup([entry.uri for entry in shown if entry.uri])
+        session = self.engine.session(queue_id)
+        auto = set(session.auto_items) if session else set()
+        return {
+            "player_id": queue_id,
+            "current_item_id": queue.current_item_id if queue else None,
+            "total": len(upcoming),
+            "items": [
+                {
+                    "item_id": entry.item_id,
+                    "uri": entry.uri,
+                    "title": entry.title or entry.name,
+                    "artists": entry.artists,
+                    "album": entry.album,
+                    "duration": entry.duration,
+                    "image": entry.image,
+                    "auto": entry.item_id in auto,
+                    **known.get(entry.uri, {"song_id": None, "rating": None, "favorite": False, "in_library": False}),
+                }
+                for entry in shown
+            ],
+        }
+
+    async def async_queue_remove(self, queue_id: str, item_id: str) -> None:
+        await self._async_queue_action(self._queue_backend(queue_id).delete_queue_item(queue_id, item_id))
+
+    async def async_queue_play(self, queue_id: str, item_id: str) -> None:
+        await self._async_queue_action(self._queue_backend(queue_id).play_queue_item(queue_id, item_id))
+
+    async def async_queue_next(self, queue_id: str, item_id: str) -> None:
+        """Move an item right behind the current song."""
+        backend = self._queue_backend(queue_id)
+        try:
+            queue = await backend.queue(queue_id)
+            items = await backend.queue_items(queue_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        index = next((i for i, entry in enumerate(items) if entry.item_id == item_id), None)
+        if index is None:
+            raise MixtapeError("unknown_item")
+        current = queue.current_index if queue is not None and queue.current_index is not None else -1
+        if index > current + 1:
+            await self._async_queue_action(backend.move_queue_item(queue_id, item_id, current + 1 - index))
+
+    async def async_queue_move(self, queue_id: str, item_id: str, position: int) -> None:
+        """Move a waiting item to a place among the waiting ones; 0 is right behind the current song.
+
+        A song of Rotation that is pulled in front of another one becomes the listener's.
+        """
+        backend = self._queue_backend(queue_id)
+        try:
+            queue = await backend.queue(queue_id)
+            items = await backend.queue_items(queue_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        current = queue.current_index if queue is not None and queue.current_index is not None else -1
+        waiting = [entry.item_id for entry in items[current + 1 :]]
+        if item_id not in waiting:
+            raise MixtapeError("unknown_item")
+        shift = min(max(position, 0), len(waiting) - 1) - waiting.index(item_id)
+        if shift:
+            await self._async_queue_action(backend.move_queue_item(queue_id, item_id, shift))
+
+    async def async_queue_add(
+        self, queue_id: str, uris: list[str], mode: str = "end", position: int | None = None
+    ) -> list[str]:
+        """Put tracks into a queue: at the end, next, or playing at once.
+
+        With a position, one track lands at that place of what comes next. That takes a removal back.
+        Returns the queue item ids of what came in, so it can be taken out again.
+        """
+        backend = self._queue_backend(queue_id)
+        if not uris:
+            return []
+        try:
+            before = {entry.item_id for entry in await backend.queue_items(queue_id)}
+            if position is None:
+                option = {"play": ENQUEUE_REPLACE, "next": ENQUEUE_NEXT}.get(mode, ENQUEUE_ADD)
+                await backend.enqueue(queue_id, uris, option)
+                return [entry.item_id for entry in await backend.queue_items(queue_id) if entry.item_id not in before]
+            await backend.enqueue(queue_id, uris[:1], ENQUEUE_NEXT)
+            queue = await backend.queue(queue_id)
+            items = await backend.queue_items(queue_id)
+            current = queue.current_index if queue is not None and queue.current_index is not None else -1
+            fresh = next((i for i, entry in enumerate(items) if entry.item_id not in before), None)
+            if fresh is None:
+                return []
+            shift = min(max(position, 0), len(items) - 1 - (current + 1)) - (fresh - (current + 1))
+            if shift:
+                await backend.move_queue_item(queue_id, items[fresh].item_id, shift)
+            return [items[fresh].item_id]
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+
+    async def async_transfer(self, source_id: str, target_id: str) -> None:
+        """Move the music from one player to another. A running Rotation moves along."""
+        backend = self._queue_backend(source_id)
+        self._queue_backend(target_id)
+        if source_id == target_id:
+            return
+        session = self.engine.session(source_id)
+        settings, preset_id = (dict(session.settings), session.preset_id) if session else (None, None)
+        if session is not None:
+            await self.engine.stop(source_id)
+        try:
+            await backend.transfer_queue(source_id, target_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        if settings is not None:
+            try:
+                # The whole queue came along, with the listener's part in front
+                await self.engine.start(target_id, settings, preset_id, UPCOMING_KEEP)
+            except (RotationError, BackendError) as err:
+                _LOGGER.debug("Rotation did not move along to %s: %s", target_id, err)
+
+    # ------------------------------------------------------------------- browse
+
+    def _browse_backend(self) -> MusicAssistantBackend:
+        if self.backend is None:
+            raise MixtapeError("backend_failed", "Not connected")
+        return self.backend
+
+    async def _async_entries(self, entries: list[MediaEntry]) -> list[dict[str, Any]]:
+        """Entries for a list. Tracks carry what Mixtape knows: rating, heart, and whether they are in the library."""
+        known = await self.async_lookup([entry.uri for entry in entries if entry.media_type == "track"])
+        result = []
+        for entry in entries:
+            row: dict[str, Any] = {
+                "media_type": entry.media_type,
+                "uri": entry.uri,
+                "item_id": entry.item_id,
+                "provider": entry.provider,
+                "title": entry.title,
+                "version": entry.version,
+                "artists": entry.artists,
+                "album": entry.album,
+                "duration": entry.duration,
+                "year": entry.year,
+                "owner": entry.owner,
+                "image": entry.image,
+                "favorite": entry.favorite,
+                "in_library": entry.in_library,
+            }
+            if entry.media_type == "track":
+                song = known.get(entry.uri)
+                row["song_id"] = song["song_id"] if song else None
+                row["rating"] = song["rating"] if song else None
+                if song:
+                    row["favorite"] = song["favorite"]
+                    row["in_library"] = song["in_library"]
+            result.append(row)
+        return result
+
+    async def async_browse(
+        self, media_type: str, search: str | None, favorite: bool, limit: int, offset: int
+    ) -> dict[str, Any]:
+        """A page of the library."""
+        if media_type not in MEDIA_TYPES:
+            raise MixtapeError("unknown_media_type")
+        try:
+            entries = await self._browse_backend().browse(
+                media_type, search=(search or "").strip() or None, favorite=favorite or None, limit=limit, offset=offset
+            )
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        return {"items": await self._async_entries(entries), "offset": offset, "more": len(entries) >= limit}
+
+    async def async_search(self, query: str, limit: int) -> dict[str, Any]:
+        """Search the library and the providers."""
+        if not query.strip():
+            return {media_type: [] for media_type in MEDIA_TYPES}
+        try:
+            found = await self._browse_backend().search(query.strip(), limit)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        return {media_type: await self._async_entries(entries) for media_type, entries in found.items()}
+
+    async def async_children(self, media_type: str, item_id: str, provider: str) -> dict[str, Any]:
+        """The tracks of an album or a playlist, or the albums and tracks of an artist."""
+        if media_type not in ("album", "playlist", "artist"):
+            raise MixtapeError("unknown_media_type")
+        try:
+            found = await self._browse_backend().children(media_type, item_id, provider)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        return {key: await self._async_entries(entries[:CHILDREN_LIMIT]) for key, entries in found.items()}
+
+    async def async_playlists(self) -> list[dict[str, Any]]:
+        """Playlists of the library that tracks can be added to."""
+        try:
+            found = await self._browse_backend().browse("playlist", search=None, favorite=None, limit=500, offset=0)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        return await self._async_entries([entry for entry in found if entry.editable])
+
+    async def async_add_to_playlist(self, playlist_id: str, uris: list[str]) -> None:
+        try:
+            await self._browse_backend().add_to_playlist(playlist_id, uris)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+
+    async def async_create_playlist(self, name: str) -> dict[str, Any]:
+        """A new playlist with Music Assistant's own provider, the one that can create them."""
+        # Music Assistant refuses names with path separators
+        name = " ".join(name.replace("/", "-").replace("\\", "-").split())
+        if not name:
+            raise MixtapeError("no_name")
+        try:
+            entry = await self._browse_backend().create_playlist(name)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        return (await self._async_entries([entry]))[0]
+
+    async def async_remove_from_playlist(self, playlist_id: str, uris: list[str]) -> int:
+        """Take each track out of a playlist once, where it comes last. That takes an addition back."""
+        backend = self._browse_backend()
+        try:
+            tracks = await backend.playlist_positions(playlist_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        # A playlist may hold a track under another URI than the one it was added with
+        known = await self.async_lookup([*uris, *(uri for _, uri in tracks)])
+
+        def same(first: str, second: str) -> bool:
+            if first == second:
+                return True
+            one, other = known.get(first), known.get(second)
+            return bool(one and other and one["song_id"] == other["song_id"])
+
+        positions: list[int] = []
+        for uri in uris:
+            position = next(
+                (pos for pos, track_uri in reversed(tracks) if pos not in positions and same(uri, track_uri)), None
+            )
+            if position is not None:
+                positions.append(position)
+        if positions:
+            try:
+                await backend.remove_playlist_positions(playlist_id, sorted(positions))
+            except BackendError as err:
+                raise MixtapeError("backend_failed", str(err)) from err
+        return len(positions)
+
+    async def async_link(self, song_id: int, uri: str) -> dict[str, Any]:
+        """Join a song that left the library with the library track behind a URI."""
+        target = await self.hass.async_add_executor_job(self.library.song_for_uri, uri)
+        if target is None:
+            raise MixtapeError("unknown_song")
+        try:
+            pushes = await self.hass.async_add_executor_job(self.library.link, song_id, target)
+        except KeyError as err:
+            raise MixtapeError("unknown_song") from err
+        except ValueError as err:
+            raise MixtapeError("link_failed", str(err)) from err
+        return await self._async_after_rating(target, pushes)
+
+    async def async_recent(self, limit: int) -> list[dict[str, Any]]:
+        """Playlists and albums that were played lately, for a start view."""
+        try:
+            return await self._async_entries(await self._browse_backend().recently_played(limit))
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+
+    async def async_add_to_library(self, uri: str) -> str | None:
+        """Take an item of a provider into the library. Returns its library URI, if the backend tells it."""
+        try:
+            return await self._browse_backend().add_to_library(uri)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+
+    async def async_remove_from_library(self, uri: str) -> str | None:
+        """Take a track or an album out of the library, at the provider too.
+
+        Mixtape keeps the songs with their ratings, as with everything that leaves the library.
+        Returns the provider's URI, to take it into the library again.
+        """
+        backend = self._browse_backend()
+        provider, media_type, item_id = split_uri(uri)
+        if media_type not in ("track", "album"):
+            raise MixtapeError("unsupported")
+        if provider != "library":
+            item_id = ""
+            if media_type == "track":
+                song = (await self.async_lookup([uri])).get(uri)
+                if song and song["in_library"]:
+                    ids = await self.hass.async_add_executor_job(self.library.library_item_ids, song["song_id"])
+                    item_id = ids[0] if ids else ""
+            if not item_id:
+                raise MixtapeError("not_in_library")
+        library_uri = f"library://{media_type}/{item_id}"
+        try:
+            restore = await backend.provider_uri(library_uri)
+            await backend.remove_from_library(media_type, item_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        return restore
+
+    # ------------------------------------------------------------- player extras
+
+    async def async_radio(
+        self,
+        queue_id: str,
+        uri: str | None = None,
+        mode: str = RADIO_NEXT,
+        source: str = SOURCE_CATALOG,
+    ) -> list[str]:
+        """More music like a track, by default like the one that plays.
+
+        From the catalog come similar tracks and the best-known tracks of similar artists; from the
+        library, the listener's songs of those artists. Artists take turns. The tracks play at once,
+        next or at the end; nothing that waits is taken away, and a running Rotation goes on behind
+        them. Returns the queue item ids of what came in, so it can be taken out again.
+        """
+        backend = self._queue_backend(queue_id)
+        if uri is None:
+            track = self.queues[queue_id].current_track
+            if track is None or not track.uri:
+                raise MixtapeError("no_song")
+            uri = track.uri
+        try:
+            queue = await backend.queue(queue_id)
+            items = await backend.queue_items(queue_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+
+        # Each question may go unanswered; what does come in is enough
+        similar: list[MediaEntry] = await _soft(backend.similar_tracks(uri, SIMILAR_LIMIT), [])
+        artists: list[MediaEntry] = await _soft(backend.track_artists(uri), [])
+        related: list[MediaEntry] = []
+        if artists:
+            related = await _soft(backend.similar_artists(artists[0].uri, SIMILAR_ARTISTS + 2), [])
+        related = [artist for artist in related if artist.uri not in {seed.uri for seed in artists}]
+        if source == SOURCE_LIBRARY:
+            picks = await self._radio_from_library(uri, similar, [*artists, *related])
+        else:
+            picks = await self._radio_from_catalog(backend, uri, similar, artists, related)
+        if not picks:
+            raise MixtapeError("no_similar")
+
+        playing = queue is not None and queue.state in ("playing", "paused") and queue.current_index is not None
+        if not playing:
+            option = ENQUEUE_REPLACE
+        else:
+            option = {RADIO_PLAY: ENQUEUE_PLAY, RADIO_NEXT: ENQUEUE_NEXT}.get(mode, ENQUEUE_ADD)
+        before = {entry.item_id for entry in items}
+        try:
+            await backend.enqueue(queue_id, picks, option)
+            after = await backend.queue_items(queue_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        return [entry.item_id for entry in after if entry.item_id not in before]
+
+    async def _radio_from_catalog(
+        self,
+        backend: MusicBackend,
+        uri: str,
+        similar: list[MediaEntry],
+        artists: list[MediaEntry],
+        related: list[MediaEntry],
+    ) -> list[str]:
+        """Similar tracks, then the hits of similar artists and a few more of the song's own artist."""
+        asks = [
+            _soft(backend.artist_top_tracks(artist.uri, TOP_PER_ARTIST), []) for artist in related[:SIMILAR_ARTISTS]
+        ]
+        if artists:
+            asks.append(_soft(backend.artist_top_tracks(artists[0].uri, SEED_ARTIST_TRACKS + 1), []))
+        answers = await asyncio.gather(*asks)
+        pool = list(similar)
+        for index, tracks in enumerate(answers):
+            own = artists and index == len(answers) - 1
+            pool.extend(tracks[: SEED_ARTIST_TRACKS + 1] if own else tracks[:TOP_PER_ARTIST])
+        known = await self.async_lookup([uri, *(entry.uri for entry in pool)])
+        seed = known.get(uri, {}).get("song_id")
+        chosen: list[MediaEntry] = []
+        uris: set[str] = set()
+        songs: set[int] = set()
+        own_left = SEED_ARTIST_TRACKS
+        own_name = artists[0].title.casefold() if artists else None
+        for entry in pool:
+            song = known.get(entry.uri)
+            if entry.uri == uri or entry.uri in uris or (song and song["song_id"] == seed):
+                continue
+            if song:
+                if song["song_id"] in songs:
+                    continue
+                songs.add(song["song_id"])
+            if own_name and entry.artists and entry.artists[0].casefold() == own_name:
+                if own_left <= 0:
+                    continue
+                own_left -= 1
+            uris.add(entry.uri)
+            chosen.append(entry)
+        ordered = spread(chosen, lambda entry: entry.artists[0].casefold() if entry.artists else entry.uri)
+        return [entry.uri for entry in ordered[:RADIO_LIMIT]]
+
+    async def _radio_from_library(self, uri: str, similar: list[MediaEntry], artists: list[MediaEntry]) -> list[str]:
+        """The listener's own songs: similar tracks they have, and songs of the artists around the song."""
+        known = await self.async_lookup([uri, *(entry.uri for entry in similar)])
+        seed = known.get(uri, {}).get("song_id")
+        candidates = await self.hass.async_add_executor_job(self.library.candidates)
+        by_id = {candidate.song_id: candidate for candidate in candidates}
+        chosen: list[Candidate] = []
+        for entry in similar:
+            song = known.get(entry.uri)
+            if not song or not song["in_library"] or song["song_id"] == seed or song["song_id"] not in by_id:
+                continue
+            if by_id[song["song_id"]] not in chosen:
+                chosen.append(by_id[song["song_id"]])
+        exclude = {candidate.song_id for candidate in chosen} | ({seed} if seed is not None else set())
+        names = [artist.title for artist in artists]
+        chosen += library_picks(by_artists(candidates, names), RADIO_LIMIT - len(chosen), exclude=exclude)
+        ordered = spread(chosen, lambda candidate: candidate.artist_key)
+        return [candidate.uri for candidate in ordered[:RADIO_LIMIT]]
+
+    async def async_sleep(self, queue_id: str, minutes: int) -> float | None:
+        """Stop a player after some minutes. Zero clears the timer."""
+        backend = self._queue_backend(queue_id)
+        try:
+            expires = await backend.set_sleep_timer(queue_id, minutes * 60)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        self._set_sleep(queue_id, expires)
+        return expires
+
+    @callback
+    def _set_sleep(self, queue_id: str, expires: float | None) -> None:
+        if expires is None or expires <= time.time():
+            self.sleep_until.pop(queue_id, None)
+        else:
+            self.sleep_until[queue_id] = expires
+        async_dispatcher_send(self.hass, self.signal)
+
+    async def async_set_lyrics_offset(self, queue_id: str, seconds: float) -> float:
+        """Move the lyrics of a player later (positive) or earlier, for speakers that play late."""
+        self._queue_backend(queue_id)
+        seconds = round(max(-LYRICS_OFFSET_MAX, min(LYRICS_OFFSET_MAX, float(seconds))), 1)
+        offsets = {**self.lyrics_offsets, queue_id: seconds}
+        if not seconds:
+            offsets.pop(queue_id)
+        await self.hass.async_add_executor_job(self.library.set_setting, SETTING_LYRICS_OFFSETS, offsets)
+        self.lyrics_offsets = offsets
+        async_dispatcher_send(self.hass, self.signal)
+        return seconds
+
+    async def async_lyrics(self, queue_id: str, online: bool) -> dict[str, Any]:
+        """The lyrics of the song on a queue: from the backend, otherwise from LRCLIB if that is allowed."""
+        backend = self._queue_backend(queue_id)
+        track = self.queues[queue_id].current_track
+        if track is None:
+            raise MixtapeError("no_song")
+        key = (track.uri or track.title, online)
+        if key in self._lyrics:
+            return self._lyrics[key]
+        plain: str | None = None
+        timed: str | None = None
+        source: str | None = None
+        slow = False
+        if track.uri:
+            try:
+                # the backend may search its own sources for a long time
+                async with asyncio.timeout(LYRICS_TIMEOUT):
+                    plain, timed = await backend.track_lyrics(track.uri)
+            except TimeoutError:
+                slow = True
+            except BackendError as err:
+                _LOGGER.debug("No lyrics from the backend: %s", err)
+        if plain or timed:
+            source = "backend"
+        elif online:
+            plain, timed = await self._async_lrclib(track)
+            source = "lrclib" if plain or timed else None
+        lines = parse_lrc(timed) or parse_lrc(plain)
+        result = {
+            "uri": track.uri,
+            "title": track.title,
+            "synced": [[seconds, words] for seconds, words in lines] or None,
+            "plain": strip_lrc(plain or timed) or None,
+            "source": source,
+        }
+        if slow and source is None:
+            return result  # the backend may still find something: ask again next time
+        if len(self._lyrics) >= LYRICS_KEPT:
+            self._lyrics.pop(next(iter(self._lyrics)))
+        self._lyrics[key] = result
+        return result
+
+    async def _async_lrclib(self, track: BackendTrack) -> tuple[str | None, str | None]:
+        """Ask LRCLIB, a free lyrics service. It gets title, artist, album and duration, nothing else."""
+        if not track.title or not track.artists:
+            return None, None
+        params = {"track_name": track.title, "artist_name": track.artists[0]}
+        if track.album:
+            params["album_name"] = track.album
+        if track.duration:
+            params["duration"] = str(track.duration)
+        try:
+            async with async_get_clientsession(self.hass).get(
+                LRCLIB_URL, params=params, headers={"User-Agent": LRCLIB_AGENT}, timeout=ClientTimeout(total=10)
+            ) as response:
+                if response.status != 200:
+                    return None, None
+                data = await response.json()
+        except (ClientError, TimeoutError, ValueError) as err:
+            _LOGGER.debug("LRCLIB did not answer: %s", err)
+            return None, None
+        if not isinstance(data, dict):
+            return None, None
+        return data.get("plainLyrics") or None, data.get("syncedLyrics") or None
+
+    # ------------------------------------------------------------------- export
+
+    async def async_export(self, file_format: str) -> dict[str, Any]:
+        """Write all songs with their ratings into a file beside the database."""
+        return await self.hass.async_add_executor_job(self._export, file_format)
+
+    def _export(self, file_format: str) -> dict[str, Any]:
+        songs = self.library.export_songs()
+        folder = Path(self.db.path).parent / EXPORT_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        path = folder / f"mixtape_{stamp}.{file_format}"
+        if file_format == "csv":
+            columns = [key for key in songs[0] if key != "identifiers"] if songs else ["id"]
+            columns += ["isrc", "musicbrainz"]
+            with path.open("w", newline="", encoding="utf-8-sig") as file:
+                writer = csv.writer(file, delimiter=";")
+                writer.writerow(columns)
+                for song in songs:
+                    row = {
+                        **song,
+                        "isrc": song["identifiers"].get("isrc", []),
+                        "musicbrainz": song["identifiers"].get("mbid", []),
+                    }
+                    writer.writerow(
+                        [
+                            ", ".join(map(str, row[key])) if isinstance(row[key], list) else _cell(key, row[key])
+                            for key in columns
+                        ]
+                    )
+        else:
+            document = {"format": "cloudless_mixtape", "version": 1, "exported_at": int(time.time()), "songs": songs}
+            path.write_text(json.dumps(document, ensure_ascii=False, indent=1), encoding="utf-8")
+        return {"path": str(path), "songs": len(songs)}
+
+    async def _async_queue_action(self, action: Coroutine[Any, Any, None]) -> None:
+        try:
+            await action
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+
+    # ----------------------------------------------------------------- settings
+
+    async def _async_refresh_settings(self) -> None:
+        self.settings, self.presets = await self.hass.async_add_executor_job(self._read_settings)
+        offsets = await self.hass.async_add_executor_job(self.library.get_setting, SETTING_LYRICS_OFFSETS, {})
+        self.lyrics_offsets = {
+            str(key): float(value) for key, value in (offsets or {}).items() if isinstance(value, (int, float))
+        }
+        async_dispatcher_send(self.hass, self.signal)
+
+    async def _async_frontend_version(self) -> str:
+        """The hash in the address of the card that Home Assistant hands out, so a card can tell it is old."""
+        url = self.hass.data.get(DATA_CARD_URL)
+        if isinstance(url, str) and "?v=" in url:
+            return url.rsplit("?v=", 1)[1]
+        return await self.hass.async_add_executor_job(card_version)
+
+    def _read_settings(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        settings = {
+            "rating_mode": self.library.rating_mode,
+            "favorite_threshold": self.library.favorite_threshold,
+            "half_stars": bool(self.library.get_setting(SETTING_HALF_STARS, False)),
+        }
+        return settings, self.library.presets()
+
+    def _seed_presets(self) -> None:
+        if self.library.get_setting("presets_seeded"):
+            return
+        language = "de" if (self.hass.config.language or "en").startswith("de") else "en"
+        if not self.library.presets():
+            for names, settings in DEFAULT_PRESETS:
+                self.library.save_preset(names[language], normalize_settings(settings))
+        self.library.set_setting("presets_seeded", True)
+
+    async def async_rating_mode_changes(self, mode: str, threshold: int) -> int:
+        return await self.hass.async_add_executor_job(self.library.rating_mode_changes, mode, threshold)
+
+    async def async_set_rating_settings(self, mode: str, threshold: int, half_stars: bool) -> None:
+        pushes = await self.hass.async_add_executor_job(self.library.set_rating_mode, mode, threshold)
+        await self.hass.async_add_executor_job(self.library.set_setting, SETTING_HALF_STARS, bool(half_stars))
+        await self._async_push(pushes)
+        await self._async_refresh_settings()
+        await self._async_refresh_songs()
+        await self._async_refresh_stats()
+
+    async def async_save_preset(self, name: str, settings: dict[str, Any], preset_id: int | None = None) -> int:
+        saved = await self.hass.async_add_executor_job(
+            self.library.save_preset, name.strip(), normalize_settings(settings), preset_id
+        )
+        await self._async_refresh_settings()
+        return saved
+
+    async def async_delete_preset(self, preset_id: int) -> None:
+        await self.hass.async_add_executor_job(self.library.delete_preset, preset_id)
+        await self._async_refresh_settings()
+
+    # ----------------------------------------------------------------- rotation
+
+    @callback
+    def _rotation_changed(self, _queue_id: str) -> None:
+        async_dispatcher_send(self.hass, self.signal)
+
+    @callback
+    def _process_rotation(self, queue_id: str) -> None:
+        """Let Rotation look at a queue. Several changes in a row become one look."""
+        if self.engine.session(queue_id) is None or queue_id in self._processing or self._stopping:
+            return
+        self._processing.add(queue_id)
+        self._background(self._async_process_rotation(queue_id))
+
+    async def _async_process_rotation(self, queue_id: str) -> None:
+        await asyncio.sleep(PROCESS_DELAY)
+        self._processing.discard(queue_id)
+        await self.engine.process(queue_id)
+
+    async def async_start_rotation(
+        self,
+        queue_id: str,
+        preset: int | str | None = None,
+        settings: dict[str, Any] | None = None,
+        upcoming: str = UPCOMING_AUTO,
+    ) -> None:
+        """Start Rotation, or change it while it runs.
+
+        Without a preset and without settings, the queue takes what it used last, or the first preset.
+        Settings given on top of a preset change single values of it. `upcoming` decides on a fresh start
+        what happens to songs that already wait: auto, replace or keep.
+        """
+        if queue_id not in self.queues:
+            raise MixtapeError("unknown_player")
+        base: dict[str, Any] | None = None
+        preset_id: int | None = None
+        if preset is not None:
+            found = await self.hass.async_add_executor_job(self.library.get_preset, preset)
+            if found is None:
+                raise MixtapeError("unknown_preset")
+            base, preset_id = found["settings"], found["id"]
+        elif (session := self.engine.session(queue_id)) is not None:
+            base, preset_id = session.settings, session.preset_id
+        elif settings is None:
+            last = await self.engine.last_used(queue_id)
+            if last:
+                base, preset_id = last.get("settings"), last.get("preset_id")
+            elif self.presets:
+                base, preset_id = self.presets[0]["settings"], self.presets[0]["id"]
+        if settings and preset is None:
+            preset_id = None  # changed by hand: no longer the preset
+        try:
+            await self.engine.start(queue_id, normalize_settings(settings, base), preset_id, upcoming)
+        except RotationError as err:
+            raise MixtapeError("rotation_failed", str(err)) from err
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+
+    async def async_stop_rotation(self, queue_id: str) -> None:
+        await self.engine.stop(queue_id)
+
+    async def async_preview(self, settings: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await self.engine.preview(settings)
+        except RotationError as err:
+            raise MixtapeError("rotation_failed", str(err)) from err
+
+    async def async_explain(
+        self, queue_id: str | None, song_id: int, settings: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Why a song comes up as often as it does, with the settings given or those running on a queue."""
+        session = self.engine.session(queue_id) if queue_id else None
+        base = session.settings if session else None
+        if settings is None and base is None:
+            raise MixtapeError("rotation_not_running")
+        try:
+            found = await self.engine.explain(normalize_settings(settings, base), song_id)
+        except RotationError as err:
+            raise MixtapeError("rotation_failed", str(err)) from err
+        return found or {"song_id": song_id, "songs": 0, "excluded": True}
+
+    async def async_statistics(self) -> dict[str, Any]:
+        return await self.hass.async_add_executor_job(self.library.statistics)
+
+    async def async_genres(self) -> list[str]:
+        return await self.hass.async_add_executor_job(self.library.genres)
+
+    # ----------------------------------------------------------------- snapshot
+
+    def player_state(self, queue_id: str) -> dict[str, Any] | None:
+        queue = self.queues.get(queue_id)
+        if queue is None:
+            return None
+        session = self.engine.session(queue_id)
+        preset = next((p for p in self.presets if session and p["id"] == session.preset_id), None)
+        return {
+            "player_id": queue_id,
+            "entity_id": self.entity_for_queue(queue_id),
+            "name": queue.name,
+            "available": queue.available,
+            "state": queue.state,
+            "shuffle": queue.shuffle,
+            "current_item_id": queue.current_item_id,
+            "queue_revision": self.revisions.get(queue_id, 0),
+            "sleep_until": expires if (expires := self.sleep_until.get(queue_id)) and expires > time.time() else None,
+            "lyrics_offset": self.lyrics_offsets.get(queue_id, 0),
+            "song": self.songs.get(queue_id),
+            "rotation": None
+            if session is None
+            else {
+                "preset_id": session.preset_id,
+                "preset": preset["name"] if preset else None,
+                "settings": session.settings,
+                "auto_items": list(session.auto_items),
+            },
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        """Everything a player surface needs to draw itself."""
+        return {
+            "connected": self.connected,
+            "frontend_version": self.frontend_version,
+            "settings": self.settings,
+            "presets": self.presets,
+            "players": [state for queue_id in self.queues if (state := self.player_state(queue_id)) is not None],
+        }
+
+
+class MixtapeError(Exception):
+    """Something the caller asked for cannot be done. `key` names the reason."""
+
+    def __init__(self, key: str, detail: str | None = None) -> None:
+        super().__init__(detail or key)
+        self.key = key
+
+
+async def _soft[T](action: Coroutine[Any, Any, T], fallback: T) -> T:
+    """The answer of a question that may go unanswered, or the fallback."""
+    try:
+        async with asyncio.timeout(RADIO_CALL_TIMEOUT):
+            return await action
+    except (BackendError, TimeoutError) as err:
+        _LOGGER.debug("No answer for More like this: %s", err)
+        return fallback
+
+
+def stars_to_rating(stars: float) -> int | None:
+    """Stars up to 5, also halves, as a rating up to 100. Zero stars mean no rating."""
+    rating = min(100, round(float(stars) * 2) * RATING_STEP // 2)
+    return rating if rating > 0 else None
+
+
+def playlist_name(preset: str) -> str:
+    """The playlist of a preset. Music Assistant refuses names with path separators."""
+    return PLAYLIST_PREFIX + preset.replace("/", "-").replace("\\", "-").replace("..", ".")
+
+
+def _cell(key: str, value: Any) -> Any:
+    """A value for a spreadsheet: times as dates, yes and no as 1 and 0."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return int(value)
+    if key.endswith("_at") or key == "last_played":
+        return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S")
+    return value
+
+
+def _track_key(track: BackendTrack | None) -> tuple[str, str] | None:
+    return None if track is None else (track.uri, track.title)

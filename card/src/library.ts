@@ -1,0 +1,1122 @@
+// The Library tab: browse playlists, albums, artists and tracks, search, and put music into the queue.
+
+import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from "lit";
+import { property, state } from "lit/decorators.js";
+import { keyed } from "lit/directives/keyed.js";
+import { repeat } from "lit/directives/repeat.js";
+
+import { translator, type Translate } from "./i18n";
+import { icon } from "./icons";
+import { controls } from "./styles";
+import { flash, flip, measure, motionStyles } from "./motion";
+import { getPrefs, onPrefs, type Prefs } from "./prefs";
+import "./swipe";
+import type { MixtapeSwipe, SwipeAction, SwipeDetail } from "./swipe";
+import type { Hass, MediaItem, MediaPage, MediaType, PlayerState, RatingItem, SearchResult, Snapshot } from "./types";
+import { recentItems } from "./recent";
+import { fmtTime, lsGet, lsSet } from "./util";
+
+type Category = MediaType | "recent";
+
+const CATEGORIES: Category[] = ["recent", "playlist", "album", "artist", "track"];
+const SEARCH_ORDER: MediaType[] = ["track", "album", "artist", "playlist"];
+const PAGE = 60;
+const SEARCH_DELAY = 350;
+const STORE_CATEGORY = "cloudless_mixtape_library_category";
+/** From this width on, rows show their actions at once instead of opening on a tap. */
+const WIDE_PX = 520;
+/** How long a removed row stays in place, marked, with its undo. */
+const GHOST_MS = 5000;
+/** Names of music services, for the heading over their catalog. */
+const PROVIDERS: Record<string, string> = {
+  apple_music: "Apple Music",
+  spotify: "Spotify",
+  tidal: "Tidal",
+  deezer: "Deezer",
+  qobuz: "Qobuz",
+  ytmusic: "YouTube Music",
+  soundcloud: "SoundCloud",
+  plex: "Plex",
+  jellyfin: "Jellyfin",
+  subsonic: "Subsonic",
+  opensubsonic: "Subsonic",
+  tunein: "TuneIn",
+};
+
+type Mode = "play" | "next" | "end";
+
+interface Detail {
+  item: MediaItem;
+  tracks: MediaItem[] | null;
+  albums: MediaItem[];
+  failed?: boolean;
+}
+
+export class MixtapeLibrary extends LitElement {
+  @property({ attribute: false }) hass?: Hass;
+  @property({ attribute: false }) snapshot: Snapshot | null = null;
+  @property({ attribute: false }) player?: PlayerState;
+  @property({ type: Boolean }) playing = false;
+
+  @state() private _category: Category = CATEGORIES.includes(lsGet(STORE_CATEGORY) as Category)
+    ? (lsGet(STORE_CATEGORY) as Category)
+    : "recent";
+  @state() private _favorites = false;
+  @state() private _query = "";
+  @state() private _items: MediaItem[] | null = null;
+  @state() private _more = false;
+  @state() private _loading = false;
+  @state() private _found: SearchResult | null = null;
+  @state() private _stack: Detail[] = [];
+  @state() private _open: string | null = null;
+  @state() private _confirm: MediaItem | null = null;
+  @state() private _removing: { item: MediaItem; row: MixtapeSwipe | null } | null = null;
+  /** Items just taken out of the library, still shown in place with an undo, by URI. */
+  @state() private _ghosts: Map<string, LibraryGhost> = new Map();
+  private _ghostTimers = new Map<string, number>();
+  @state() private _wide = false;
+  @state() private _prefs: Prefs = getPrefs();
+
+  private _listKey = "";
+  private _searchTimer: number | undefined;
+  /** 1 after opening an item, -1 after going back, 0 before either: the page slides that way. */
+  private _navDir = 0;
+  /** Scroll positions of the pages under the open one, and where to scroll after the next render. */
+  private _scrolls: number[] = [];
+  private _scrollTo: number | null = null;
+  private _swipeCache = new Map<string, { start: SwipeAction[]; end: SwipeAction[] }>();
+  /** What the questions showed last, so they can fold away with their words still in place. */
+  private _lastConfirm: MediaItem | null = null;
+  private _lastRemoving: MediaItem | null = null;
+  private _observer?: ResizeObserver;
+  private _stopPrefs?: () => void;
+  private _flipBefore: Map<string, number> | null = null;
+
+  static override styles = [
+    controls,
+    motionStyles,
+    css`
+      :host {
+        display: block;
+        color: var(--mx-text);
+        /* Coming back to the tab slides it in like any other */
+        animation: mx-pane-in calc(var(--mx-t) * 0.28s) var(--mx-ease) both;
+      }
+      :host([hidden]) {
+        display: none;
+      }
+      .bar {
+        display: grid;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      .search {
+        position: relative;
+        display: flex;
+      }
+      .search .ic {
+        position: absolute;
+        left: 12px;
+        top: 50%;
+        width: 20px;
+        height: 20px;
+        transform: translateY(-50%);
+        color: var(--mx-sub);
+        pointer-events: none;
+      }
+      .search input {
+        width: 100%;
+        height: 42px;
+        padding: 0 40px;
+        border-radius: 999px;
+        font-size: 15px;
+      }
+      .search button {
+        position: absolute;
+        right: 4px;
+        top: 4px;
+        width: 34px;
+        height: 34px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+      }
+      .search button .ic {
+        position: static;
+        transform: none;
+      }
+      .chips {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: none;
+        margin: 0 -18px;
+        padding: 0 18px;
+      }
+      .chips .pill {
+        flex: none;
+      }
+      .list {
+        display: grid;
+        gap: 2px;
+        margin: 0 -8px;
+      }
+      .list h3 {
+        padding: 14px 8px 6px;
+      }
+      .list h3:first-child {
+        padding-top: 2px;
+      }
+      .row {
+        display: block;
+        min-height: 0;
+        border-radius: 12px;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      cloudless-mixtape-swipe[removed] .name,
+      cloudless-mixtape-swipe[removed] .by {
+        text-decoration: line-through;
+        text-decoration-color: rgba(255, 255, 255, 0.5);
+      }
+      .row.open {
+        --mx-swipe-bg: rgba(255, 255, 255, 0.08);
+      }
+      .line {
+        display: flex;
+        align-items: center;
+      }
+      .main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        padding: 6px 8px;
+        text-align: left;
+        border-radius: 12px;
+        touch-action: pan-y;
+      }
+      .inline {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 0;
+        padding-right: 4px;
+      }
+      .inline .icon-btn {
+        width: 36px;
+        height: 36px;
+        color: var(--mx-sub);
+        transition:
+          color 0.15s,
+          background-color 0.15s;
+      }
+      .inline .icon-btn:hover,
+      .inline .icon-btn:focus-visible {
+        color: var(--mx-text);
+        background: rgba(255, 255, 255, 0.08);
+      }
+      .inline .icon-btn .ic {
+        width: 20px;
+        height: 20px;
+      }
+      .icon-btn.rated {
+        color: var(--mx-accent);
+      }
+      .art {
+        flex: none;
+        width: 46px;
+        height: 46px;
+        border-radius: 8px;
+        object-fit: cover;
+        background: rgba(255, 255, 255, 0.08);
+        display: grid;
+        place-items: center;
+      }
+      .art.round {
+        border-radius: 50%;
+      }
+      .art .ic {
+        width: 20px;
+        height: 20px;
+        opacity: 0.5;
+      }
+      .text {
+        flex: 1;
+        min-width: 0;
+        display: grid;
+      }
+      .name,
+      .by {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .name {
+        font-size: 14.5px;
+        font-weight: 550;
+      }
+      .by {
+        font-size: 13px;
+        color: var(--mx-sub);
+      }
+      .mark {
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        font-size: 12.5px;
+        font-variant-numeric: tabular-nums;
+        color: var(--mx-sub);
+      }
+      .mark .ic {
+        width: 14px;
+        height: 14px;
+        color: var(--mx-accent);
+      }
+      .mark.lib .ic {
+        color: var(--mx-sub);
+      }
+      .time {
+        flex: none;
+        min-width: 32px;
+        text-align: right;
+        font-size: 12.5px;
+        font-variant-numeric: tabular-nums;
+        color: var(--mx-sub);
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 0 6px 6px 8px;
+      }
+      .rate-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 36px;
+        padding: 0 12px 0 8px;
+        border-radius: 999px;
+        font-size: 13.5px;
+        font-weight: 600;
+        color: var(--mx-sub);
+        background: rgba(255, 255, 255, 0.06);
+      }
+      .rate-btn .ic {
+        width: 20px;
+        height: 20px;
+      }
+      .rate-btn.rated {
+        color: var(--mx-text);
+      }
+      .rate-btn.rated .ic {
+        color: var(--mx-accent);
+      }
+      .buttons {
+        display: flex;
+        gap: 2px;
+      }
+      .icon-btn {
+        width: 40px;
+        height: 40px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+      }
+      .icon-btn .ic {
+        width: 22px;
+        height: 22px;
+      }
+      .head {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        gap: 14px;
+        align-items: center;
+        margin: 4px 0 12px;
+      }
+      .head .art {
+        width: 84px;
+        height: 84px;
+        border-radius: 12px;
+      }
+      .head .art.round {
+        border-radius: 50%;
+      }
+      .head .name {
+        font-size: 18px;
+        font-weight: 650;
+        white-space: normal;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+      }
+      .back {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        min-height: 36px;
+        margin-left: -8px;
+        padding-right: 10px;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--mx-sub);
+      }
+      .head-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .more {
+        justify-self: center;
+        margin-top: 10px;
+      }
+      .confirm-fold {
+        position: sticky;
+        bottom: 0;
+        z-index: 2;
+      }
+      .confirm {
+        display: grid;
+        gap: 8px;
+        margin: 12px -6px 0;
+        padding: 12px 14px;
+        border-radius: 14px;
+        background: rgba(34, 34, 42, 0.98);
+        border: 1px solid var(--mx-line);
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+        font-size: 14px;
+      }
+      .confirm .buttons {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .list h3.section {
+        padding-top: 18px;
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: 0;
+        text-transform: none;
+        color: var(--mx-text);
+      }
+      .list h3.section:first-child {
+        padding-top: 2px;
+      }
+      .list h4 {
+        margin: 0;
+        padding: 10px 8px 4px;
+        font-size: 12px;
+        font-weight: 650;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--mx-sub);
+      }
+      p {
+        margin: 0;
+      }
+    `,
+  ];
+
+  override connectedCallback(): void {
+    super.connectedCallback();
+    this._observer = new ResizeObserver((entries) => {
+      const wide = entries[0].contentRect.width >= WIDE_PX;
+      if (wide !== this._wide) {
+        this._wide = wide;
+        this._open = null;
+      }
+    });
+    this._observer.observe(this);
+    this._stopPrefs = onPrefs(() => (this._prefs = getPrefs()));
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    window.clearTimeout(this._searchTimer);
+    this._observer?.disconnect();
+    this._stopPrefs?.();
+  }
+
+  override willUpdate(changed: PropertyValues): void {
+    // Rows that move when another one leaves or comes back glide to their new place
+    if (changed.has("_items") || changed.has("_found") || changed.has("_stack")) this._flipBefore = measure(this.renderRoot);
+    if (this._confirm) this._lastConfirm = this._confirm;
+    if (this._removing) this._lastRemoving = this._removing.item;
+  }
+
+  override updated(changed: PropertyValues): void {
+    if (this._flipBefore) {
+      // A page that slides in does not glide its rows as well
+      if (!changed.has("_stack") || (changed.get("_stack") as Detail[] | undefined)?.length === this._stack.length) flip(this.renderRoot, this._flipBefore, this);
+      this._flipBefore = null;
+    }
+    if (this.hass && !this._stack.length) this._load();
+    if (this._scrollTo !== null && changed.has("_stack")) {
+      // The list scrolls inside the player's panel
+      const scroller = this.parentElement;
+      if (scroller) scroller.scrollTop = this._scrollTo;
+      this._scrollTo = null;
+    }
+  }
+
+  // ---------------------------------------------------------------- loading
+
+  private get _searching(): boolean {
+    return this._query.trim().length >= 2;
+  }
+
+  /** Fetch what the bar asks for, once per combination. */
+  private _load(): void {
+    const query = this._query.trim();
+    const key = this._searching ? `search|${query}` : `${this._category}|${this._favorites}`;
+    if (key === this._listKey) return;
+    this._listKey = key;
+    window.clearTimeout(this._searchTimer);
+    if (this._searching) {
+      this._loading = true;
+      this._searchTimer = window.setTimeout(async () => {
+        try {
+          const found = await this.hass!.callWS<SearchResult>({ type: "cloudless_mixtape/library/search", query, limit: 8 });
+          if (key === this._listKey) this._found = found;
+        } catch (err) {
+          if (key === this._listKey) this._found = { track: [], album: [], artist: [], playlist: [] };
+          this._fail(err);
+        } finally {
+          if (key === this._listKey) this._loading = false;
+        }
+      }, SEARCH_DELAY);
+      return;
+    }
+    this._found = null;
+    this._items = null;
+    if (this._category === "recent") {
+      this._more = false;
+      void recentItems(this.hass!, true).then((items) => {
+        if (key === this._listKey) this._items = this._favorites ? items.filter((item) => item.favorite) : items;
+      });
+      return;
+    }
+    void this._page(key, 0);
+  }
+
+  private async _page(key: string, offset: number): Promise<void> {
+    this._loading = true;
+    try {
+      const page = await this.hass!.callWS<MediaPage>({
+        type: "cloudless_mixtape/library/list",
+        media_type: this._category,
+        favorite: this._favorites,
+        limit: PAGE,
+        offset,
+      });
+      if (key !== this._listKey) return;
+      this._items = offset ? [...(this._items ?? []), ...page.items] : page.items;
+      this._more = page.more;
+    } catch (err) {
+      if (key === this._listKey) this._items = this._items ?? [];
+      this._fail(err);
+    } finally {
+      if (key === this._listKey) this._loading = false;
+    }
+  }
+
+  private async _enter(item: MediaItem): Promise<void> {
+    const detail: Detail = { item, tracks: null, albums: [] };
+    this._scrolls.push(this.parentElement?.scrollTop ?? 0);
+    this._scrollTo = 0;
+    this._navDir = 1;
+    this._stack = [...this._stack, detail];
+    this._open = null;
+    try {
+      const found = await this.hass!.callWS<{ tracks?: MediaItem[]; albums?: MediaItem[] }>({
+        type: "cloudless_mixtape/library/open",
+        media_type: item.media_type,
+        item_id: item.item_id,
+        provider: item.provider,
+      });
+      detail.tracks = found.tracks ?? [];
+      detail.albums = found.albums ?? [];
+    } catch (err) {
+      detail.tracks = [];
+      detail.failed = true;
+      this._fail(err);
+    }
+    this._stack = [...this._stack];
+  }
+
+  // ----------------------------------------------------------------- render
+
+  override render() {
+    const t = translator(this.hass);
+    const detail = this._stack[this._stack.length - 1];
+    return html`${keyed(
+        this._stack.length,
+        html`<div class="pane ${this._navDir ? "mx-pane-in" : ""}" style="--mx-dir:${this._navDir || 1}">
+          ${detail ? this._renderDetail(t, detail) : this._renderBrowse(t)}
+        </div>`,
+      )}
+      <cloudless-mixtape-fold class="confirm-fold" .open=${!!this._confirm} .content=${() => this._renderConfirm(t)}></cloudless-mixtape-fold>
+      <cloudless-mixtape-fold class="confirm-fold" .open=${!!this._removing} .content=${() => this._renderRemoving(t)}></cloudless-mixtape-fold>`;
+  }
+
+  private _renderBrowse(t: Translate): TemplateResult {
+    return html`
+      <div class="bar">
+        <div class="search">
+          ${icon("search")}
+          <input
+            type="text"
+            inputmode="search"
+            enterkeyhint="search"
+            autocomplete="off"
+            placeholder=${t("search_placeholder")}
+            aria-label=${t("search_placeholder")}
+            .value=${this._query}
+            @input=${(event: Event) => (this._query = (event.target as HTMLInputElement).value)}
+          />
+          ${this._query ? html`<button aria-label=${t("clear")} @click=${() => (this._query = "")}>${icon("close")}</button>` : nothing}
+        </div>
+        ${this._searching
+          ? nothing
+          : html`<div class="chips">
+              ${CATEGORIES.map(
+                (category) =>
+                  html`<button class="pill ${category === this._category ? "on" : ""}" @click=${() => this._choose(category)}>
+                    <span>${t(`cat_${category}`)}</span>
+                  </button>`,
+              )}
+              <button
+                class="pill ${this._favorites ? "on" : ""}"
+                aria-pressed=${this._favorites ? "true" : "false"}
+                aria-label=${t("only_favorites")}
+                title=${t("only_favorites")}
+                @click=${() => (this._favorites = !this._favorites)}
+              >
+                ${icon(this._favorites ? "heart" : "heartOutline")}
+              </button>
+            </div>`}
+      </div>
+      ${this._searching ? this._renderFound(t) : this._renderList(t)}
+    `;
+  }
+
+  private _renderList(t: Translate): TemplateResult {
+    const items = this._items;
+    if (!items) return this._renderSkeleton();
+    if (!items.length) return html`<p class="sub mx-fade-in">${t("empty_list")}</p>`;
+    return html`<div class="list">
+      ${this._rows(t, items, false)}
+      ${this._more
+        ? html`<button class="pill more" ?disabled=${this._loading} @click=${() => this._page(this._listKey, items.length)}>
+            <span>${t(this._loading ? "loading" : "load_more")}</span>
+          </button>`
+        : nothing}
+    </div>`;
+  }
+
+  /** Search results in two parts: what is in the library, and what the music service's catalog adds. */
+  private _renderFound(t: Translate): TemplateResult {
+    const found = this._found;
+    if (!found) return this._renderSkeleton();
+    const part = (inLibrary: boolean) =>
+      SEARCH_ORDER.map((type) => [type, (found[type] ?? []).filter((item) => !!item.in_library === inLibrary)] as const).filter(
+        ([, items]) => items.length,
+      );
+    const mine = part(true);
+    const catalog = part(false);
+    if (!mine.length && !catalog.length) return html`<p class="sub">${t(this._loading ? "loading" : "empty_list")}</p>`;
+    const provider = providerName(catalog[0]?.[1][0]?.provider);
+    const section = (heading: string, groups: (readonly [MediaType, MediaItem[]])[], showLibrary: boolean) =>
+      groups.length
+        ? html`<h3 class="section">${heading}</h3>
+            ${groups.map(([type, items]) => html`<h4>${t(`cat_${type}`)}</h4>${this._rows(t, items, showLibrary)}`)}`
+        : nothing;
+    return html`<div class="list">
+      ${section(t("in_your_library"), mine, false)}
+      ${section(provider ? t("in_catalog", { provider }) : t("in_catalog_any"), catalog, true)}
+    </div>`;
+  }
+
+  private _renderDetail(t: Translate, detail: Detail): TemplateResult {
+    const { item, tracks, albums } = detail;
+    const round = item.media_type === "artist";
+    return html`
+      <button class="back" @click=${this._back}>${icon("back")}${t("back")}</button>
+      <div class="head">
+        ${item.image
+          ? html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" />`
+          : html`<span class="art ${round ? "round" : ""}">${icon("music")}</span>`}
+        <div class="text">
+          <span class="name">${title(item)}</span>
+          <span class="by">${subtitle(item)}</span>
+          ${tracks ? html`<span class="by">${t("count_tracks", { n: tracks.length })}</span>` : nothing}
+        </div>
+      </div>
+      <div class="head-actions">
+        <button class="pill primary" ?disabled=${!this.player} @click=${() => this._add(item, "play")}>${icon("play")}<span>${t("play_all")}</span></button>
+        <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
+        <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "end")}>${icon("addEnd")}<span>${t("add_end")}</span></button>
+        <button class="pill" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>${icon("more")}</button>
+      </div>
+      ${!tracks
+        ? this._renderSkeleton()
+        : html`<div class="list">
+            ${albums.length ? html`<h3>${t("cat_album")}</h3>${this._rows(t, albums, false)}` : nothing}
+            ${albums.length && tracks.length ? html`<h3>${t("cat_track")}</h3>` : nothing}
+            ${this._rows(t, tracks, false)}
+            ${!tracks.length && !albums.length ? html`<p class="sub">${t("empty_list")}</p>` : nothing}
+          </div>`}
+    `;
+  }
+
+  private _renderRow(t: Translate, item: MediaItem, showLibrary: boolean, index = 0, key = item.uri): TemplateResult {
+    const settings = this.snapshot?.settings;
+    const stars = settings?.rating_mode === "stars";
+    const track = item.media_type === "track";
+    const wide = this._wide;
+    const open = !wide && this._open === key;
+    const round = item.media_type === "artist";
+    const mark = !track
+      ? nothing
+      : stars
+        ? item.rating !== null && item.rating !== undefined
+          ? html`<span class="mark">${icon("star")}${(item.rating / 20).toLocaleString(this.hass?.language)}</span>`
+          : nothing
+        : item.favorite
+          ? html`<span class="mark">${icon("heart")}</span>`
+          : nothing;
+    const swipe = this._swipe(t, item);
+    const rateable = track && !!settings && !!(item.song_id || item.uri);
+    const ghost = this._ghosts.get(item.uri);
+    return html`<cloudless-mixtape-swipe
+      class="row mx-row-in ${open && !ghost ? "open" : ""}"
+      style="--i:${index}"
+      data-flip=${key}
+      data-uri=${item.uri}
+      ?disabled=${!this.player || !!ghost}
+      .removed=${!!ghost && !ghost.restoring}
+      .removedText=${t("removed_mark")}
+      .undoText=${t("undo")}
+      .undoable=${!!ghost?.restore}
+      .start=${swipe.start}
+      .end=${swipe.end}
+      @mx-swipe=${(event: CustomEvent<SwipeDetail>) => this._swiped(item, event.detail.id, event.detail.row)}
+      @mx-undo=${() => void this._undoRemove(item)}
+    >
+      <div class="line">
+        <button
+          class="main"
+          ?disabled=${!!ghost}
+          aria-expanded=${track && !wide && !ghost ? (open ? "true" : "false") : nothing}
+          @click=${() => !ghost && this._tap(item, key)}
+          @contextmenu=${(event: Event) => {
+            event.preventDefault();
+            this._menu(item);
+          }}
+        >
+          ${item.image
+            ? html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" loading="lazy" draggable="false" />`
+            : html`<span class="art ${round ? "round" : ""}">${icon("music")}</span>`}
+          <span class="text">
+            <span class="name">${title(item)}</span>
+            <span class="by">${subtitle(item)}</span>
+          </span>
+          ${showLibrary && item.in_library ? html`<span class="mark lib" title=${t("in_library")} aria-label=${t("in_library")}>${icon("check")}</span>` : nothing}
+          ${mark} ${track ? html`<span class="time">${item.duration ? fmtTime(item.duration) : ""}</span>` : nothing}
+        </button>
+        ${wide && !ghost
+          ? html`<span class="inline">
+              <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
+                ${icon("playNext")}
+              </button>
+              <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("add_end")} title=${t("add_end")} @click=${() => this._add(item, "end")}>
+                ${icon("addEnd")}
+              </button>
+              ${rateable ? this._rateButton(t, item, true) : nothing}
+              <button class="icon-btn" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>
+                ${icon("more")}
+              </button>
+            </span>`
+          : nothing}
+      </div>
+      ${track && !wide && !ghost
+        ? html`<cloudless-mixtape-fold
+            data-noswipe
+            .open=${open}
+            .content=${() => html`<div class="actions">
+              ${rateable ? this._rateButton(t, item, false) : html`<span></span>`}
+              <span class="buttons">
+                <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_now")} title=${t("play_now")} @click=${() => this._add(item, "play")}>
+                  ${icon("play")}
+                </button>
+                <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
+                  ${icon("playNext")}
+                </button>
+                <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("add_end")} title=${t("add_end")} @click=${() => this._add(item, "end")}>
+                  ${icon("addEnd")}
+                </button>
+                <button class="icon-btn" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>
+                  ${icon("more")}
+                </button>
+              </span>
+            </div>`}
+          ></cloudless-mixtape-fold>`
+        : nothing}
+    </cloudless-mixtape-swipe>`;
+  }
+
+  /** The way into the rating window: a small star or heart that shows the rating. */
+  private _rateButton(t: Translate, item: MediaItem, small: boolean): TemplateResult {
+    const stars = this.snapshot?.settings.rating_mode === "stars";
+    const rated = stars ? item.rating !== null && item.rating !== undefined : item.favorite;
+    const symbol = icon(stars ? (rated ? "star" : "starOutline") : rated ? "heart" : "heartOutline");
+    const label = t("rate_song", { title: item.title });
+    const open = () => this._rateWindow(item);
+    if (small) {
+      return html`<button class="icon-btn ${rated ? "rated" : ""}" aria-label=${label} title=${t("rate")} @click=${open}>${symbol}</button>`;
+    }
+    return html`<button class="rate-btn ${rated ? "rated" : ""}" aria-label=${label} @click=${open}>
+      ${symbol}<span>${stars && rated ? (item.rating! / 20).toLocaleString(this.hass?.language) : t("rate")}</span>
+    </button>`;
+  }
+
+  /**
+   * A list of rows that keeps each row's element while the list changes, so only new rows fade in and the
+   * others glide. A track that is twice in a playlist gets a key of its own each time.
+   */
+  private _rows(t: Translate, items: MediaItem[], showLibrary: boolean) {
+    const seen = new Map<string, number>();
+    const keyed = items.map((item) => {
+      const count = seen.get(item.uri) ?? 0;
+      seen.set(item.uri, count + 1);
+      return { item, key: count ? `${item.uri}#${count}` : item.uri };
+    });
+    return repeat(
+      keyed,
+      (entry) => entry.key,
+      (entry, index) => this._renderRow(t, entry.item, showLibrary, index, entry.key),
+    );
+  }
+
+  /** Grey rows in the shape of the real ones while a list loads. */
+  private _renderSkeleton(count = 8): TemplateResult {
+    return html`<div class="list" aria-busy="true">
+      ${Array.from({ length: count }, () => html`<div class="skeleton"><i></i><span><b></b><b></b></span></div>`)}
+    </div>`;
+  }
+
+  /**
+   * What swiping a row offers. To the right it goes into the queue: a full swipe to the end or next, as set
+   * on this device. To the left it goes out of the library, for songs and albums that are in it.
+   */
+  private _swipe(t: Translate, item: MediaItem): { start: SwipeAction[]; end: SwipeAction[] } {
+    const removable = (item.media_type === "track" || item.media_type === "album") && item.in_library;
+    const right = this._prefs.library_swipe_right;
+    const asks = this._prefs.confirm_library_remove;
+    const key = `${this.hass?.language}|${right}|${removable}|${asks}`;
+    let cached = this._swipeCache.get(key);
+    if (!cached) {
+      const next: SwipeAction = { id: "next", label: t("play_next"), icon: "playNext", tone: right === "next" ? "accent" : "muted" };
+      const end: SwipeAction = { id: "end", label: t("add_end"), icon: "addEnd", tone: right === "end" ? "accent" : "muted" };
+      const play: SwipeAction = { id: "play", label: t("play_now"), icon: "play", tone: "muted" };
+      const more: SwipeAction = { id: "more", label: t("more_actions"), icon: "more", tone: "muted" };
+      cached = {
+        start: right === "next" ? [next, end, play] : [end, next, play],
+        end: removable ? [{ id: "remove", label: t("remove"), icon: "libRemove", tone: "danger", leaves: !asks }, more] : [more],
+      };
+      this._swipeCache.set(key, cached);
+    }
+    return cached;
+  }
+
+  private _swiped(item: MediaItem, id: string, row: MixtapeSwipe): void {
+    if (id === "more") this._menu(item);
+    else if (id === "remove") this._askRemove(item, row);
+    else void this._add(item, id as Mode, false, row);
+  }
+
+  private _renderConfirm(t: Translate): TemplateResult | typeof nothing {
+    const item = this._confirm ?? this._lastConfirm;
+    if (!item) return nothing;
+    return html`<div class="confirm" role="alertdialog">
+      <span>${t("replace_question")}</span>
+      <span class="buttons">
+        <button class="pill primary" @click=${() => this._add(item, "play", true)}>${t("replace")}</button>
+        <button class="pill" @click=${() => this._add(item, "next")}>${t("rather_next")}</button>
+        <button class="pill quiet" @click=${() => (this._confirm = null)}>${t("cancel")}</button>
+      </span>
+    </div>`;
+  }
+
+  private _renderRemoving(t: Translate): TemplateResult | typeof nothing {
+    const item = this._removing?.item ?? this._lastRemoving;
+    if (!item) return nothing;
+    return html`<div class="confirm" role="alertdialog">
+      <span>${t("remove_library_question", { title: title(item) })}</span>
+      <span class="buttons">
+        <button class="pill danger" @click=${() => this._confirmRemove()}>${icon("libRemove")}<span>${t("remove")}</span></button>
+        <button class="pill quiet" @click=${() => (this._removing = null)}>${t("cancel")}</button>
+      </span>
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  private _choose(category: Category): void {
+    this._category = category;
+    this._open = null;
+    lsSet(STORE_CATEGORY, category);
+  }
+
+  private _back(): void {
+    this._scrollTo = this._scrolls.pop() ?? 0;
+    this._navDir = -1;
+    this._stack = this._stack.slice(0, -1);
+    this._open = null;
+  }
+
+  /**
+   * A tap on a row. Albums, playlists and artists open. A song opens its actions; where they show
+   * anyway, the tap brings up everything else that can be done with it.
+   */
+  private _tap(item: MediaItem, key: string): void {
+    if (item.media_type !== "track") void this._enter(item);
+    else if (this._wide) this._menu(item);
+    else this._open = this._open === key ? null : key;
+  }
+
+  /** Put something into the queue. Playing at once asks first while music runs. */
+  private async _add(item: MediaItem, mode: Mode, confirmed = false, row?: MixtapeSwipe | null): Promise<void> {
+    const t = translator(this.hass);
+    const player = this.player;
+    if (!player || !this.hass) return this._toast(t("need_player"));
+    if (mode === "play" && this.playing && !confirmed) {
+      this._confirm = item;
+      return;
+    }
+    this._confirm = null;
+    let result: { item_ids?: string[] } | null;
+    try {
+      result = await this.hass.callWS<{ item_ids?: string[] } | null>({
+        type: "cloudless_mixtape/queue/add",
+        player_id: player.player_id,
+        uris: [item.uri],
+        mode,
+      });
+    } catch (err) {
+      return this._fail(err);
+    }
+    this._open = null;
+    flash(row ?? this._rowOf(item.uri));
+    this.dispatchEvent(new CustomEvent("mx-queued", { detail: { mode }, bubbles: true, composed: true }));
+    const ids = result?.item_ids ?? [];
+    const undo =
+      mode !== "play" && ids.length
+        ? async () => {
+            try {
+              for (const id of ids) await this.hass!.callWS({ type: "cloudless_mixtape/queue/remove", player_id: player.player_id, item_id: id });
+              this._toast(t("removed", { title: item.title }));
+            } catch (err) {
+              this._fail(err);
+            }
+          }
+        : undefined;
+    this._toast(t(mode === "play" ? "playing_now" : mode === "next" ? "moved_next" : "added_end", { title: item.title }), undo);
+  }
+
+  // ------------------------------------------------------- out of the library
+
+  private _askRemove(item: MediaItem, row: MixtapeSwipe | null): void {
+    if (this._prefs.confirm_library_remove) this._removing = { item, row };
+    else void this._remove(item, row);
+  }
+
+  private _confirmRemove(): void {
+    const removing = this._removing;
+    this._removing = null;
+    if (removing) void this._remove(removing.item, removing.row);
+  }
+
+  /**
+   * Take a song or an album out of the library. Mixtape keeps what it knows. The row flies out to the side
+   * and stays in place for a moment, marked, with an undo that takes it in again; then it folds away.
+   */
+  private async _remove(item: MediaItem, row: MixtapeSwipe | null): Promise<void> {
+    if (!this.hass || this._ghosts.has(item.uri)) return;
+    const element = row?.isConnected ? row : this._rowOf(item.uri);
+    // A row that was swiped all the way is out already; one that asked first comes from its place
+    if (element && !(row && row === element && !this._prefs.confirm_library_remove)) await element.flyOut(-1);
+    this._setGhost(item.uri, { restoring: false });
+    let result: { restore_uri?: string } | null;
+    try {
+      result = await this.hass.callWS<{ restore_uri?: string } | null>({ type: "cloudless_mixtape/library/remove", uri: item.uri });
+    } catch (err) {
+      this._dropGhost(item.uri);
+      return this._fail(err);
+    }
+    this._setGhost(item.uri, { restoring: false, restore: result?.restore_uri ?? undefined });
+    this._ghostTimers.set(
+      item.uri,
+      window.setTimeout(() => void this._vanish(item.uri), GHOST_MS),
+    );
+  }
+
+  /** The moment is over: the marked row folds away, and the lists let go of the item. */
+  private async _vanish(uri: string): Promise<void> {
+    const ghost = this._ghosts.get(uri);
+    if (!ghost || ghost.restoring) return;
+    const rows = [...this.renderRoot.querySelectorAll<MixtapeSwipe>("cloudless-mixtape-swipe")].filter((row) => row.dataset.uri === uri);
+    await Promise.all(rows.map((row) => row.vanish()));
+    this._drop(uri);
+    this._dropGhost(uri);
+  }
+
+  /** Take an item in again that was just removed. The row shows normal at once. */
+  private async _undoRemove(item: MediaItem): Promise<void> {
+    const ghost = this._ghosts.get(item.uri);
+    if (!ghost?.restore || ghost.restoring || !this.hass) return;
+    window.clearTimeout(this._ghostTimers.get(item.uri));
+    this._setGhost(item.uri, { ...ghost, restoring: true });
+    try {
+      const added = await this.hass.callWS<{ uri?: string } | null>({ type: "cloudless_mixtape/library/add", uri: ghost.restore });
+      this._dropGhost(item.uri);
+      if (added?.uri && added.uri !== item.uri) this._patch(item.uri, { uri: added.uri, in_library: true });
+    } catch (err) {
+      this._setGhost(item.uri, { ...ghost, restoring: false });
+      this._ghostTimers.set(
+        item.uri,
+        window.setTimeout(() => void this._vanish(item.uri), GHOST_MS),
+      );
+      this._fail(err);
+    }
+  }
+
+  private _setGhost(uri: string, ghost: LibraryGhost): void {
+    const ghosts = new Map(this._ghosts);
+    ghosts.set(uri, ghost);
+    this._ghosts = ghosts;
+  }
+
+  private _dropGhost(uri: string): void {
+    window.clearTimeout(this._ghostTimers.get(uri));
+    this._ghostTimers.delete(uri);
+    if (!this._ghosts.has(uri)) return;
+    const ghosts = new Map(this._ghosts);
+    ghosts.delete(uri);
+    this._ghosts = ghosts;
+  }
+
+  /** Take an item out of every list it is in. Returns where it was, to put it back there. */
+  private _drop(uri: string): Places {
+    const places: Places = { items: -1, found: null, stack: [] };
+    const without = (items: MediaItem[]) => items.filter((entry) => entry.uri !== uri);
+    if (this._items) {
+      places.items = this._items.findIndex((entry) => entry.uri === uri);
+      this._items = without(this._items);
+    }
+    if (this._found) {
+      const found = this._found;
+      const type = SEARCH_ORDER.find((media) => found[media]?.some((entry) => entry.uri === uri));
+      if (type) {
+        places.found = { type, index: found[type].findIndex((entry) => entry.uri === uri) };
+        this._found = { ...found, [type]: without(found[type]) };
+      }
+    }
+    this._stack = this._stack.map((detail, index) => {
+      const tracks = detail.tracks?.findIndex((entry) => entry.uri === uri) ?? -1;
+      const albums = detail.albums.findIndex((entry) => entry.uri === uri);
+      places.stack[index] = { tracks, albums };
+      return tracks < 0 && albums < 0 ? detail : { ...detail, tracks: detail.tracks ? without(detail.tracks) : null, albums: without(detail.albums) };
+    });
+    return places;
+  }
+
+  private _rowOf(uri: string): MixtapeSwipe | null {
+    return [...this.renderRoot.querySelectorAll<MixtapeSwipe>("cloudless-mixtape-swipe")].find((row) => row.dataset.uri === uri) ?? null;
+  }
+
+  // -------------------------------------------------------- rating and menu
+
+  /** More for an item: into the library, into a playlist, onto another device. The player shows it. */
+  private _menu(item: MediaItem): void {
+    this.dispatchEvent(new CustomEvent("mx-sheet", { detail: { kind: "item", item }, bubbles: true, composed: true }));
+  }
+
+  /** Lists show the rating; it is changed in a small window the player opens. */
+  private _rateWindow(item: MediaItem): void {
+    const target: RatingItem = {
+      song_id: item.song_id ?? null,
+      uri: item.uri,
+      title: title(item),
+      artists: item.artists,
+      image: item.image,
+      rating: item.rating ?? null,
+      favorite: item.favorite,
+    };
+    this.dispatchEvent(new CustomEvent("mx-sheet", { detail: { kind: "rate", target }, bubbles: true, composed: true }));
+  }
+
+  /** The library took an item: show it as such wherever it is listed. */
+  markInLibrary(uri: string, libraryUri?: string): void {
+    this._patch(uri, libraryUri ? { in_library: true, uri: libraryUri } : { in_library: true });
+  }
+
+  /** A song was rated elsewhere: show it wherever it is listed. */
+  patchSong(uri: string, change: Partial<MediaItem>): void {
+    this._patch(uri, change);
+  }
+
+  private _patch(uri: string, change: Partial<MediaItem>): void {
+    const apply = (items: MediaItem[]) => items.map((item) => (item.uri === uri ? { ...item, ...change } : item));
+    if (this._items) this._items = apply(this._items);
+    if (this._found) {
+      const found = this._found;
+      this._found = Object.fromEntries(SEARCH_ORDER.map((type) => [type, apply(found[type] ?? [])])) as SearchResult;
+    }
+    this._stack = this._stack.map((detail) => ({ ...detail, tracks: detail.tracks ? apply(detail.tracks) : null, albums: apply(detail.albums) }));
+  }
+
+  private _fail(err: any): void {
+    this._toast(translator(this.hass)("failed", { detail: err?.message ?? String(err) }));
+  }
+
+  private _toast(text: string, undo?: () => void): void {
+    this.dispatchEvent(new CustomEvent("mx-toast", { detail: { text, undo }, bubbles: true, composed: true }));
+  }
+}
+
+/** An item that left the library and still shows for a moment. */
+interface LibraryGhost {
+  /** What takes it in again, once the library has answered. */
+  restore?: string;
+  /** Undo was asked for and runs. */
+  restoring: boolean;
+}
+
+interface Places {
+  items: number;
+  found: { type: MediaType; index: number } | null;
+  stack: { tracks: number; albums: number }[];
+}
+
+function providerName(provider: string | undefined): string {
+  if (!provider || provider === "library") return "";
+  const domain = provider.split("--")[0];
+  return PROVIDERS[domain] ?? "";
+}
+
+function title(item: MediaItem): string {
+  return item.version ? `${item.title} (${item.version})` : item.title;
+}
+
+function subtitle(item: MediaItem): string {
+  if (item.media_type === "track") return item.artists.join(", ");
+  if (item.media_type === "album") return [item.artists.join(", "), item.year].filter(Boolean).join(" · ");
+  if (item.media_type === "playlist") return item.owner;
+  return "";
+}
+
+if (!customElements.get("cloudless-mixtape-library")) customElements.define("cloudless-mixtape-library", MixtapeLibrary);

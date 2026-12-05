@@ -1,0 +1,493 @@
+"""Music Assistant behind the backend interface of the core."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+import re
+from typing import Any
+
+from ..core.backend import BackendError
+from ..core.models import MEDIA_TYPES, BackendTrack, MediaEntry, QueueEntry, QueueInfo
+from .client import MAAuthError, MAClient, MAConnectionError, MAError
+
+PAGE_SIZE = 500
+PLAYLIST_WAIT = 20  # seconds to wait for a playlist to empty
+
+EVENT_ADDED = "media_item_added"
+EVENT_UPDATED = "media_item_updated"
+EVENT_DELETED = "media_item_deleted"
+EVENT_PLAYED = "media_item_played"
+EVENT_SYNC_COMPLETED = "music_sync_completed"
+EVENT_QUEUE_ADDED = "queue_added"
+EVENT_QUEUE_UPDATED = "queue_updated"
+EVENT_QUEUE_ITEMS_UPDATED = "queue_items_updated"
+
+# Pictures only Music Assistant can serve go through a view of the integration
+IMAGE_PATH = "/api/cloudless_mixtape/image/{}"
+IMAGE_ID = re.compile(r"[0-9a-f]{64}")
+
+_ISRC = "isrc"
+_MB_RECORDING = "musicbrainz_recordingid"
+
+BUILTIN_PROVIDER = "builtin"  # Music Assistant's own provider, the one that can create playlists
+_LOCAL_PROVIDERS = {"library", BUILTIN_PROVIDER}
+
+
+def split_uri(uri: str) -> tuple[str, str, str]:
+    """Provider, media type and item id of a URI such as library://track/12."""
+    provider, _, rest = (uri or "").partition("://")
+    media_type, _, item_id = rest.partition("/")
+    return provider, media_type, item_id
+
+
+class MusicAssistantBackend:
+    """The library of Music Assistant."""
+
+    name = "music_assistant"
+
+    def __init__(self, client: MAClient) -> None:
+        self._client = client
+
+    async def _command(self, command: str, **args: Any) -> Any:
+        try:
+            return await self._client.command(command, **args)
+        except (MAError, MAConnectionError, MAAuthError) as err:
+            raise BackendError(str(err) or type(err).__name__) from err
+
+    async def library_tracks(self) -> AsyncIterator[list[BackendTrack]]:
+        """All library tracks, page by page, with their provider ids."""
+        offset = 0
+        while True:
+            page = await self._command("music/tracks/library_items", limit=PAGE_SIZE, offset=offset, summary=False)
+            page = page or []
+            tracks = [track for track in map(parse_track, page) if track is not None]
+            if tracks:
+                yield tracks
+            if len(page) < PAGE_SIZE:
+                return
+            offset += PAGE_SIZE
+
+    async def set_favorite(self, item_id: str, favorite: bool) -> None:
+        if favorite:
+            await self._command("music/favorites/add_item", item=f"library://track/{item_id}")
+        else:
+            await self._command("music/favorites/remove_item", media_type="track", library_item_id=item_id)
+
+    async def queues(self) -> list[QueueInfo]:
+        return [queue for queue in map(parse_queue, await self._command("player_queues/all") or []) if queue]
+
+    async def queue(self, queue_id: str) -> QueueInfo | None:
+        return parse_queue(await self._command("player_queues/get", queue_id=queue_id))
+
+    async def queue_items(self, queue_id: str) -> list[QueueEntry]:
+        entries: list[QueueEntry] = []
+        offset = 0
+        while True:
+            page = await self._command("player_queues/items", queue_id=queue_id, limit=PAGE_SIZE, offset=offset) or []
+            entries.extend(entry for entry in map(parse_queue_item, page) if entry is not None)
+            if len(page) < PAGE_SIZE:
+                return entries
+            offset += PAGE_SIZE
+
+    async def enqueue(self, queue_id: str, uris: list[str], option: str) -> None:
+        await self._command("player_queues/play_media", queue_id=queue_id, media=uris, option=option, shuffle=False)
+
+    async def delete_queue_item(self, queue_id: str, item_id: str) -> None:
+        await self._command("player_queues/delete_item", queue_id=queue_id, item_id_or_index=item_id)
+
+    async def move_queue_item(self, queue_id: str, item_id: str, shift: int) -> None:
+        await self._command("player_queues/move_item", queue_id=queue_id, queue_item_id=item_id, pos_shift=shift)
+
+    async def play_queue_item(self, queue_id: str, item_id: str) -> None:
+        await self._command("player_queues/play_index", queue_id=queue_id, index=item_id)
+
+    async def transfer_queue(self, source_id: str, target_id: str) -> None:
+        await self._command("player_queues/transfer", source_queue_id=source_id, target_queue_id=target_id)
+
+    async def browse(
+        self, media_type: str, *, search: str | None, favorite: bool | None, limit: int, offset: int
+    ) -> list[MediaEntry]:
+        args: dict[str, Any] = {"limit": limit, "offset": offset, "order_by": "sort_name"}
+        if search:
+            args["search"] = search
+        if favorite:
+            args["favorite"] = True
+        found = await self._command(f"music/{media_type}s/library_items", **args)
+        return [entry for entry in map(parse_media, found or []) if entry is not None]
+
+    async def search(self, query: str, limit: int) -> dict[str, list[MediaEntry]]:
+        found = await self._command("music/search", search_query=query, media_types=list(MEDIA_TYPES), limit=limit)
+        found = found if isinstance(found, dict) else {}
+        return {
+            media_type: [entry for entry in map(parse_media, found.get(f"{media_type}s") or []) if entry is not None]
+            for media_type in MEDIA_TYPES
+        }
+
+    async def children(self, media_type: str, item_id: str, provider: str) -> dict[str, list[MediaEntry]]:
+        args = {"item_id": item_id, "provider_instance_id_or_domain": provider}
+        if media_type == "album":
+            commands = {"tracks": "music/albums/album_tracks"}
+        elif media_type == "playlist":
+            commands = {"tracks": "music/playlists/playlist_tracks"}
+        elif media_type == "artist":
+            commands = {"albums": "music/artists/artist_albums", "tracks": "music/artists/artist_tracks"}
+        else:
+            raise BackendError(f"Nothing to open in a {media_type}")
+        return {
+            key: [entry for entry in map(parse_media, await self._command(command, **args) or []) if entry is not None]
+            for key, command in commands.items()
+        }
+
+    async def similar_tracks(self, uri: str, limit: int) -> list[MediaEntry]:
+        provider, media_type, item_id = split_uri(uri)
+        if media_type != "track" or not provider or not item_id:
+            raise BackendError(f"Not a track: {uri}")
+        found = await self._command(
+            "music/tracks/similar_tracks",
+            item_id=item_id,
+            provider_instance_id_or_domain=provider,
+            limit=limit,
+            allow_lookup=True,
+        )
+        return [entry for entry in map(parse_media, found or []) if entry is not None and entry.media_type == "track"]
+
+    async def track_artists(self, uri: str) -> list[MediaEntry]:
+        track = await self._command("music/item_by_uri", uri=uri)
+        if not isinstance(track, dict):
+            return []
+        found: list[MediaEntry] = []
+        for artist in track.get("artists") or []:
+            if not isinstance(artist, dict) or not artist.get("item_id") or not artist.get("provider"):
+                continue
+            # Artists of a track often come as short mappings without a URI of their own
+            uri_of = artist.get("uri") or f"{artist['provider']}://artist/{artist['item_id']}"
+            entry = parse_media({**artist, "media_type": "artist", "uri": uri_of})
+            if entry is not None:
+                found.append(entry)
+        return found
+
+    async def similar_artists(self, uri: str, limit: int) -> list[MediaEntry]:
+        provider, media_type, item_id = split_uri(uri)
+        if media_type != "artist" or not provider or not item_id:
+            raise BackendError(f"Not an artist: {uri}")
+        found = await self._command(
+            "music/artists/similar_artists", item_id=item_id, provider_instance_id_or_domain=provider, limit=limit
+        )
+        return [entry for entry in map(parse_media, found or []) if entry is not None and entry.media_type == "artist"]
+
+    async def artist_top_tracks(self, uri: str, limit: int) -> list[MediaEntry]:
+        provider, media_type, item_id = split_uri(uri)
+        if media_type != "artist" or not provider or not item_id:
+            raise BackendError(f"Not an artist: {uri}")
+        found = await self._command(
+            "music/artists/top_tracks", item_id=item_id, provider_instance_id_or_domain=provider
+        )
+        tracks = [entry for entry in map(parse_media, found or []) if entry is not None and entry.media_type == "track"]
+        return tracks[:limit]
+
+    async def add_to_library(self, uri: str) -> str | None:
+        added = await self._command("music/library/add_item", item=uri)
+        if isinstance(added, dict) and isinstance(added.get("uri"), str) and added.get("provider") == "library":
+            return added["uri"]
+        return None
+
+    async def provider_uri(self, uri: str) -> str | None:
+        item = await self._command("music/item_by_uri", uri=uri)
+        if not isinstance(item, dict):
+            return None
+        media_type = str(item.get("media_type") or split_uri(uri)[1])
+        if item.get("provider") not in (None, "library"):
+            return str(item.get("uri") or "") or None
+        for mapping in item.get("provider_mappings") or []:
+            if not isinstance(mapping, dict) or not mapping.get("item_id") or mapping.get("available") is False:
+                continue
+            provider = mapping.get("provider_instance") or mapping.get("provider_domain")
+            if provider and str(mapping.get("provider_domain") or provider) not in _LOCAL_PROVIDERS:
+                return f"{provider}://{media_type}/{mapping['item_id']}"
+        return None
+
+    async def remove_from_library(self, media_type: str, item_id: str) -> None:
+        await self._command(
+            "music/library/remove_item",
+            media_type=media_type,
+            library_item_id=int(item_id) if item_id.isdigit() else item_id,
+            # an album takes its tracks along
+            recursive=media_type == "album",
+        )
+
+    async def recently_played(self, limit: int) -> list[MediaEntry]:
+        found = await self._command("music/recently_played_items", limit=limit, media_types=["playlist", "album"])
+        return [entry for entry in map(parse_media, found or []) if entry is not None]
+
+    async def track_lyrics(self, uri: str) -> tuple[str | None, str | None]:
+        track = await self._command("music/item_by_uri", uri=uri)
+        if not isinstance(track, dict):
+            return None, None
+        metadata = track.get("metadata") or {}
+        plain, timed = metadata.get("lyrics") or None, metadata.get("lrc_lyrics") or None
+        if not plain and not timed:
+            try:
+                found = await self._command("metadata/get_track_lyrics", track=track)
+            except BackendError:
+                found = None
+            if isinstance(found, (list, tuple)) and len(found) == 2:
+                plain, timed = found[0] or None, found[1] or None
+        return plain, timed
+
+    async def set_sleep_timer(self, queue_id: str, seconds: int) -> float | None:
+        if seconds <= 0:
+            await self._command("players/sleep_timer/clear", player_id=queue_id)
+            return None
+        expires = await self._command("players/sleep_timer/set", player_id=queue_id, seconds=int(seconds))
+        return float(expires) if isinstance(expires, (int, float)) else None
+
+    async def sleep_timer(self, queue_id: str) -> float | None:
+        expires = await self._command("players/sleep_timer/get", player_id=queue_id)
+        return float(expires) if isinstance(expires, (int, float)) else None
+
+    async def write_playlist(self, name: str, uris: list[str]) -> None:
+        found = await self._command("music/playlists/library_items", search=name, limit=50, offset=0)
+        playlist = next((entry for entry in found or [] if isinstance(entry, dict) and entry.get("name") == name), None)
+        if playlist is None:
+            playlist = await self._command("music/playlists/create_playlist", name=name)
+        if not isinstance(playlist, dict) or not playlist.get("item_id"):
+            raise BackendError(f"Could not create the playlist {name}")
+        if playlist.get("is_editable") is False:
+            raise BackendError(f"The playlist {name} cannot be changed")
+        playlist_id = playlist["item_id"]
+        args = {"item_id": playlist_id, "provider_instance_id_or_domain": "library", "force_refresh": True}
+        current = await self._command("music/playlists/playlist_tracks", **args) or []
+        if current:
+            await self._command(
+                "music/playlists/remove_playlist_tracks",
+                db_playlist_id=playlist_id,
+                positions_to_remove=list(range(1, len(current) + 1)),
+            )
+            # the backend works its changes off one after the other; wait until the list is empty
+            for _ in range(PLAYLIST_WAIT):
+                if not (await self._command("music/playlists/playlist_tracks", **args) or []):
+                    break
+                await asyncio.sleep(1)
+            else:
+                raise BackendError(f"The playlist {name} did not empty")
+        if uris:
+            await self._command("music/playlists/add_playlist_tracks", db_playlist_id=playlist_id, uris=uris)
+
+    async def add_to_playlist(self, playlist_id: str, uris: list[str]) -> None:
+        await self._command("music/playlists/add_playlist_tracks", db_playlist_id=playlist_id, uris=uris)
+
+    async def create_playlist(self, name: str) -> MediaEntry:
+        created = await self._command(
+            "music/playlists/create_playlist", name=name, provider_instance_or_domain=BUILTIN_PROVIDER
+        )
+        entry = parse_media(created)
+        if entry is None:
+            raise BackendError(f"Could not create the playlist {name}")
+        return entry
+
+    async def playlist_positions(self, playlist_id: str) -> list[tuple[int, str]]:
+        tracks = await self._command(
+            "music/playlists/playlist_tracks",
+            item_id=playlist_id,
+            provider_instance_id_or_domain="library",
+            force_refresh=True,
+        )
+        result = []
+        for index, track in enumerate(tracks or []):
+            if not isinstance(track, dict):
+                continue
+            # positions of a playlist count from 1
+            position = track.get("position") if isinstance(track.get("position"), int) else index + 1
+            result.append((position, str(track.get("uri") or "")))
+        return result
+
+    async def remove_playlist_positions(self, playlist_id: str, positions: list[int]) -> None:
+        await self._command(
+            "music/playlists/remove_playlist_tracks", db_playlist_id=playlist_id, positions_to_remove=positions
+        )
+
+    async def set_shuffle(self, queue_id: str, enabled: bool) -> None:
+        await self._command("player_queues/shuffle", queue_id=queue_id, shuffle_enabled=enabled)
+
+    async def set_autoplay(self, queue_id: str, enabled: bool) -> None:
+        await self._command("player_queues/autoplay", queue_id=queue_id, autoplay_enabled=enabled)
+
+
+def parse_queue(data: Any) -> QueueInfo | None:
+    """Read the state of a queue."""
+    if not isinstance(data, dict) or not data.get("queue_id"):
+        return None
+    current = data.get("current_item") if isinstance(data.get("current_item"), dict) else None
+    return QueueInfo(
+        queue_id=str(data["queue_id"]),
+        name=data.get("display_name") or str(data["queue_id"]),
+        available=bool(data.get("available", True)),
+        state=str(data.get("state") or "idle"),
+        current_index=data.get("current_index") if isinstance(data.get("current_index"), int) else None,
+        current_item_id=str(current["queue_item_id"]) if current and current.get("queue_item_id") else None,
+        current_track=parse_track(current.get("media_item"), library_only=False) if current else None,
+        autoplay=bool(data.get("autoplay_enabled")),
+        shuffle=bool(data.get("shuffle_enabled")),
+        items=int(data.get("items") or 0),
+    )
+
+
+def parse_queue_item(data: Any) -> QueueEntry | None:
+    """Read one item of a queue."""
+    if not isinstance(data, dict) or not data.get("queue_item_id"):
+        return None
+    media = data.get("media_item") if isinstance(data.get("media_item"), dict) else {}
+    album = media.get("album") if isinstance(media.get("album"), dict) else {}
+    return QueueEntry(
+        item_id=str(data["queue_item_id"]),
+        uri=str(media.get("uri") or ""),
+        name=str(data.get("name") or ""),
+        title=str(media.get("name") or data.get("name") or ""),
+        artists=[
+            artist["name"] for artist in media.get("artists") or [] if isinstance(artist, dict) and artist.get("name")
+        ],
+        album=str(album.get("name") or ""),
+        duration=int(data.get("duration") or media.get("duration") or 0),
+        image=_image(data.get("image")) or _image(media.get("image")) or _first_image(media) or _first_image(album),
+    )
+
+
+def parse_media(data: Any) -> MediaEntry | None:
+    """Read a track, an album, an artist or a playlist for a list."""
+    if not isinstance(data, dict) or data.get("media_type") not in MEDIA_TYPES:
+        return None
+    if not data.get("uri") or not data.get("name") or not data.get("item_id"):
+        return None
+    album = data.get("album") if isinstance(data.get("album"), dict) else {}
+    return MediaEntry(
+        media_type=str(data["media_type"]),
+        uri=str(data["uri"]),
+        item_id=str(data["item_id"]),
+        provider=str(data.get("provider") or ""),
+        title=str(data["name"]),
+        artists=[
+            artist["name"] for artist in data.get("artists") or [] if isinstance(artist, dict) and artist.get("name")
+        ],
+        album=str(album.get("name") or ""),
+        version=str(data.get("version") or ""),
+        duration=int(data.get("duration") or 0),
+        year=data.get("year") if isinstance(data.get("year"), int) else None,
+        owner=str(data.get("owner") or ""),
+        image=_image(data.get("image")) or _first_image(data) or _first_image(album),
+        favorite=bool(data.get("favorite")),
+        editable=bool(data.get("is_editable")),
+    )
+
+
+def _image(image: Any) -> str | None:
+    """The address of a picture: its own if a browser can load it, otherwise a path through Mixtape."""
+    if not isinstance(image, dict) or not isinstance(image.get("path"), str):
+        return None
+    if image["path"].startswith(("http://", "https://")) and image.get("remotely_accessible", True):
+        return image["path"]
+    proxy_id = image.get("proxy_id")
+    if isinstance(proxy_id, str) and IMAGE_ID.fullmatch(proxy_id):
+        return IMAGE_PATH.format(proxy_id)
+    return None
+
+
+def _first_image(item: Any) -> str | None:
+    metadata = item.get("metadata") if isinstance(item, dict) else None
+    for image in (metadata or {}).get("images") or []:
+        if isinstance(image, dict) and image.get("type", "thumb") == "thumb" and (found := _image(image)):
+            return found
+    return None
+
+
+def parse_track(data: Any, library_only: bool = True) -> BackendTrack | None:
+    """Read a track from the dictionary Music Assistant sends. None if it is not one.
+
+    Without `library_only`, tracks straight from a provider are read too. They have no library id.
+    """
+    if not isinstance(data, dict) or data.get("media_type") != "track":
+        return None
+    in_library = data.get("provider") == "library"
+    if library_only and not in_library:
+        return None
+    own_id = str(data.get("item_id") or "")
+    name = data.get("name") or ""
+    if not own_id or not name:
+        return None
+    item_id = own_id if in_library else ""
+    metadata = data.get("metadata") or {}
+    album = data.get("album") or {}
+
+    isrcs: list[str] = []
+    mbid: str | None = None
+    for entry in data.get("external_ids") or []:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2 or not entry[1]:
+            continue
+        if entry[0] == _ISRC:
+            isrcs.append(str(entry[1]))
+        elif entry[0] == _MB_RECORDING:
+            mbid = str(entry[1])
+
+    provider_ids = [
+        (str(mapping["provider_domain"]), str(mapping["item_id"]))
+        for mapping in data.get("provider_mappings") or []
+        if isinstance(mapping, dict) and mapping.get("provider_domain") and mapping.get("item_id")
+    ]
+    if not in_library and data.get("provider"):
+        provider_ids.insert(0, (str(data["provider"]).split("--")[0], own_id))
+
+    released = _date(metadata.get("release_date"))
+    if released is None and isinstance(album, dict) and album.get("year"):
+        released = str(album["year"])
+
+    return BackendTrack(
+        item_id=item_id,
+        uri=data.get("uri") or (f"library://track/{item_id}" if in_library else ""),
+        title=name,
+        artists=[
+            artist["name"] for artist in data.get("artists") or [] if isinstance(artist, dict) and artist.get("name")
+        ],
+        album=(album.get("name") or "") if isinstance(album, dict) else "",
+        version=data.get("version") or "",
+        duration=int(data.get("duration") or 0),
+        favorite=bool(data.get("favorite")),
+        isrcs=isrcs,
+        mbid=mbid,
+        provider_ids=provider_ids,
+        genres=_genres(metadata.get("genres")),
+        added_at=_timestamp(data.get("date_added")),
+        released=released,
+    )
+
+
+def _genres(value: Any) -> list[str]:
+    """Genres without blanks, stray quotes from file tags or doubles."""
+    result: list[str] = []
+    for raw in value or []:
+        genre = str(raw).strip().strip("\"'“”„").strip()
+        if genre and genre.casefold() not in {known.casefold() for known in result}:
+            result.append(genre)
+    return result
+
+
+def _timestamp(value: Any) -> int | None:
+    """Unix seconds from an ISO date or a number."""
+    if isinstance(value, (int, float)) and value > 0:
+        return int(value)
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return int(parsed.timestamp())
+    return None
+
+
+def _date(value: Any) -> str | None:
+    """The day part of an ISO date."""
+    if isinstance(value, str) and len(value) >= 4 and value[:4].isdigit():
+        return value[:10]
+    return None

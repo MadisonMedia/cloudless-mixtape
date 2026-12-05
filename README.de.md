@@ -1,0 +1,131 @@
+# Cloudless Mixtape
+
+Bewertungen und ein gewichteter Mix für [Music Assistant](https://www.music-assistant.io), als Integration für Home Assistant. Mixtape führt zu jedem Song eigene Daten: Bewertung, Herz, das Datum, an dem du ihn hinzugefügt hast, und was du gespielt hast. Diese Daten hängen weder an der Datenbank von Music Assistant noch am Musikanbieter. Sie überstehen deshalb einen Neuaufbau von Music Assistant und einen Wechsel des Anbieters.
+
+[English version](README.md)
+
+> **Frühe Beta.** Bewerten, der gewichtete Mix „Rotation“ und eine erste Version der Player-Card funktionieren. Songtexte und Gerätegruppen in der Card sowie der Import aus Apple Music folgen in den nächsten Versionen.
+
+## Was diese Version kann
+
+- **Kennt deine Mediathek.** Mixtape liest alle Titel der Mediathek von Music Assistant und führt zu jedem einen eigenen Song-Eintrag. Änderungen in Music Assistant kommen sofort an, ein vollständiger Abgleich läuft stündlich.
+- **Erkennt Songs wieder.** Über die Katalog-ID des Anbieters, über ISRC oder MusicBrainz-ID, sonst über Künstler, Titel und Dauer. Verschwindet ein Song aus der Mediathek, behält er Bewertung und Daten und wird wieder verknüpft, wenn er zurückkommt, auch bei einem anderen Anbieter.
+- **Behält das Hinzufügedatum.** Es kommt aus Music Assistant, wenn Mixtape einen Song zum ersten Mal sieht. Ein Neuaufbau oder ein Anbieterwechsel ändert es nicht.
+- **Behält deine Herzen.** Favoriten liegen in Mixtape und werden in beide Richtungen mit Music Assistant abgeglichen. Nach einem Neuaufbau von Music Assistant setzt Mixtape sie wieder.
+- **Protokolliert, was du hörst.** Ein Eintrag pro Wiedergabe, mit Player und der Angabe, ob der Song zu Ende lief oder übersprungen wurde.
+- **Bewertet Songs.** Mit Herz oder Sternen, über Aktionen. So bewertet ein Dashboard-Knopf, eine Automation oder ein Sprachbefehl, was gerade läuft. Jeder Player hat einen Sensor mit der Bewertung seines aktuellen Songs.
+- **Spielt Rotation.** Ein gewichteter Zufallsmix deiner Mediathek: Besser bewertete und neuere Songs laufen öfter, so stark, wie du willst. Mit Filtern, Presets und einer Warteschlange, in der deine eigenen Titel vorn bleiben. Siehe unten.
+- **Bringt eine Player-Card mit.** Cover, Steuerung, Sterne oder Herz, die Warteschlange und alle Einstellungen von Rotation in einer Card, die sich nach ihrem Platz richtet. Siehe unten.
+- **Ist in deinen Backups.** Die Datenbank ist eine einzelne Datei in `/config/cloudless_mixtape/` und Teil jedes Backups von Home Assistant.
+
+## Installation
+
+1. In Home Assistant den Marketplace öffnen (in älteren Versionen HACS), `https://github.com/MadisonMedia/cloudless-mixtape` als eigenes Repository vom Typ *Integration* hinzufügen und **Cloudless Mixtape** installieren. Vorabversionen müssen eingeschaltet sein.
+2. Home Assistant neu starten.
+3. In Music Assistant das Benutzerprofil öffnen und einen dauerhaften Token anlegen.
+4. In Home Assistant unter **Einstellungen → Geräte & Dienste → Integration hinzufügen → Cloudless Mixtape** die Adresse von Music Assistant und den Token eintragen.
+
+Mixtape braucht Music Assistant 2.10 oder neuer. Es spricht direkt mit Music Assistant und verändert es nicht.
+
+## Der Sensor
+
+`sensor.cloudless_mixtape_mediathek` zeigt die Zahl der Songs in der Mediathek. Die Attribute sagen, ob Mixtape verbunden ist, wann die Mediathek zuletzt abgeglichen wurde, wie viele Songs ein Herz oder eine Bewertung tragen, wie viele bewertete Songs gerade nicht in der Mediathek stehen und wie viele Wiedergaben protokolliert sind.
+
+## Aktionen
+
+Alle Aktionen haben einen Media-Player von Music Assistant als Ziel.
+
+| Aktion | Was sie tut |
+| --- | --- |
+| `cloudless_mixtape.rate` | Bewertet den laufenden Song mit `stars` (0,5 bis 5, auch halbe) oder entfernt die Bewertung mit `clear` oder mit 0 Sternen. |
+| `cloudless_mixtape.set_favorite` | Setzt oder entfernt das Herz. Music Assistant zieht nach, die Sterne folgen dem Schwellwert. |
+| `cloudless_mixtape.start_rotation` | Startet Rotation, wahlweise mit einem `preset` über seinen Namen und einzelnen `settings` obendrauf. Der laufende Song spielt weiter. Bis zu zehn wartende Titel bleiben vorn, eine längere Liste wie der Rest eines Albums wird ersetzt. |
+| `cloudless_mixtape.set_rotation` | Ändert eine laufende Rotation. Ihr Teil der Warteschlange wird sofort neu gezogen. |
+| `cloudless_mixtape.adjust_rotation` | „Mehr neue Songs“ oder „mehr ältere Songs“: verschiebt den Alters-Regler um eine Stufe. |
+| `cloudless_mixtape.stop_rotation` | Beendet Rotation. Was in der Warteschlange steht, läuft aus. |
+| `cloudless_mixtape.sync` | Gleicht die ganze Mediathek jetzt ab. |
+| `cloudless_mixtape.export` | Schreibt alle Songs mit Bewertung, Herz, Daten und Wiedergaben als JSON oder CSV nach `/config/cloudless_mixtape/export/`. |
+
+## Rotation
+
+Das Gewicht eines Songs ist sein Bewertungsfaktor mal sein Altersfaktor. Drei Presets sind von Anfang an da: *Ganze Mediathek*, *Neu & gut* und *Top 6 Monate*.
+
+| Einstellung | Bedeutung | Standard |
+| --- | --- | --- |
+| `rating_strength` | 0 = alle gleich, 1 = fünf Sterne laufen fünfmal so oft wie einer, 3 = sehr steil | 1 |
+| `date` | Das Alter zählt ab `added` (hinzugefügt) oder `released` (erschienen) | `added` |
+| `peak_days` | Das Alter mit dem höchsten Gewicht; 0 = heute | 0 |
+| `steepness` | Faktor pro Verdopplung des Abstands zum Gipfel; negativ bevorzugt ältere Songs | 1 |
+| `curvature` | Positiv = der Abfall wird mit dem Alter stärker, negativ = er läuft aus | -1 |
+| `unrated_stars` | Als wie viele Sterne ein unbewerteter Song zählt, von 0,5 bis 5. Höher gestellt kommen unbewertete Songs öfter. | 3 |
+| `weight_favorite`, `weight_other`, `weight_new` | Mit Herzen statt Sternen: die Gewichte für Favoriten, andere Songs und Songs, die noch nie zu Ende liefen | 3, 1, 2 |
+| `added_since`, `added_last_months` | Nur Songs, die seit einem Datum oder in den letzten Monaten hinzukamen | aus |
+| `released_from`, `released_to` | Nur Songs, die zwischen zwei Daten erschienen sind | aus |
+| `min_rating`, `include_unrated` | Mindestbewertung von 0 bis 100, und ob unbewertete Songs mitspielen | aus, ja |
+| `genres` | Nur diese Genres | alle |
+| `repeat_hours`, `repeat_tracks`, `artist_gap` | Ein Song erst nach Stunden oder Titeln erneut; Titel zwischen zwei Songs eines Künstlers | aus |
+
+Rotation hält zehn Songs vor und füllt bei jeder Änderung auf: wenn ein Song endet, übersprungen oder entfernt wird. Nach dem laufenden Song kommen deine eigenen Titel, danach die von Rotation gezogenen. Was du hinzufügst oder nach oben ziehst, bleibt deins und wird nie ersetzt. Startest du Rotation nach einem Stopp neu, ersetzt sie, was die letzte Rotation in der Warteschlange gelassen hat; deine eigenen Titel bleiben. Startest du Rotation in der Card, während mehr als zehn Titel warten, fragt die Card, ob sie ersetzt werden oder Rotation danach beginnt. Solange Rotation läuft, sind das Shuffle und das Autoplay von Music Assistant für diesen Player aus. Spielst du auf dem Player etwas anderes ab, endet Rotation.
+
+## Die Player-Card
+
+Die Card **Cloudless Mixtape** trägt die Integration selbst in deine Dashboards ein; es muss nichts zusätzlich installiert werden. Füge sie über die Card-Auswahl hinzu oder in YAML:
+
+```yaml
+type: custom:cloudless-mixtape-card
+entity: media_player.kueche
+```
+
+Die Card richtet sich nach ihrem Platz:
+
+| Größe | Zeigt |
+| --- | --- |
+| `icon` | Ein Symbol, das den großen Player öffnet |
+| `mini` | Cover mit Wiedergabe und Pause |
+| `compact` | Cover, Titel, Sterne oder Herz, Steuerung, was danach kommt |
+| `medium` | Zusätzlich die nächsten drei Titel und das aktive Preset |
+| `large` | Zusätzlich ein Panel mit den Tabs Warteschlange, Mediathek, Geräte, Mix, Statistik und Einstellungen |
+
+Unterhalb von `large` öffnet ein Tipp auf das Cover den großen Player über den ganzen Bildschirm.
+
+- **Bewerten.** Tippe auf einen Stern oder das Herz. Ein zweiter Tipp auf denselben Stern nimmt die Bewertung wieder weg. Jede Änderung lässt sich einige Sekunden lang rückgängig machen.
+- **Rotation.** Die Shuffle-Taste startet und beendet Rotation mit dem, was der Player zuletzt genutzt hat. Lang drücken öffnet den Tab Mix.
+- **Warteschlange.** Läuft Rotation, zeigt sie „Von dir eingereiht“ und „Automatisch“. Ein Tipp auf einen Titel zeigt seine Aktionen; in einer breiten Card stehen sie gleich da. Wischen nach rechts spielt ihn als Nächstes, nach links entfernt ihn. Ein Stück wischen bietet die Aktionen an, ganz durchziehen führt sie sofort aus. Das Entfernen lässt sich rückgängig machen. Ziehen ändert die Reihenfolge; ein Song von Rotation, den du vor andere ziehst, wird deiner.
+- **Mediathek.** Playlists, Alben, Künstler und Titel deiner Mediathek, mit Filter für Favoriten. Die Suche schaut auch in den Katalog deines Musikanbieters und markiert, was schon in deiner Mediathek steht. Öffne ein Album, eine Playlist oder einen Künstler und spiele sofort, als Nächstes oder am Ende. Wischen nach rechts stellt ans Ende (oder spielt als Nächstes, je nach Einstellung der Card); Wischen eines Songs oder Albums nach links entfernt ihn nach einer Nachfrage aus der Mediathek, rückgängig machbar. Der Song verschwindet auch aus der Mediathek beim Anbieter, Mixtape behält Bewertung und Daten. „Sofort abspielen“ fragt nach, wenn gerade Musik läuft. Jede Aktion zeigt eine kurze Bestätigung mit „Rückgängig“.
+- **Menü (⋮).** Songtexte, die dem Lied folgen (aus Music Assistant, sonst von LRCLIB, wenn erlaubt), mit einem Versatz pro Player für Lautsprecher, die verzögert spielen; Schlummer-Timer; „Mehr davon“, das bis zu 25 Titel rund um den laufenden Song bringt: ähnliche Titel und die bekanntesten ähnlicher Künstler von deinem Anbieter oder deine eigenen Songs dieser Künstler, abwechselnd nach Künstler, sofort, als Nächstes oder später; „Warum dieser Song?“; Zur Mediathek und Zur Playlist hinzufügen, auch in eine neue Playlist; sowie Zufall und Wiederholen von Music Assistant.
+- **Nach einer Pause** bietet die Card zuletzt gehörte Playlists und Alben über dem Cover an; ist nichts geladen, zeigt sie sie in der Startansicht.
+- **Geräte.** Alle Player von Music Assistant mit ihrer Lautstärke. „Steuern“ lässt die Card einen anderen Player bedienen, „Hierher holen“ zieht dessen Musik auf diesen Player um. Eine laufende Rotation zieht mit. Player lassen sich gruppieren, und „Mithören“ schließt sich einem spielenden Player an.
+- **Mix.** Neben den Presets: eine Playlist statt der ganzen Mediathek als Quelle, eine Bewertungsrunde, die nur unbewertete Songs spielt, und eine Kurve, wie oft Songs jedes Alters kommen. „Aus Überspringen lernen“ lässt oft übersprungene Songs seltener kommen; das ist aus, bis du es einschaltest.
+- **Statistik.** Songs, Bewertungen, Wiedergaben der letzten 14 Tage, die Verteilung der Bewertungen, die meistgehörten Songs und Favoriten, die du lange nicht gehört hast.
+- **Mix.** Presets, Gewichtung, Filter und eine Vorschau in Worten, wie oft Songs jedes Alters kommen. Änderungen wirken sofort, während Rotation läuft.
+- **Einstellungen.** Herz oder Sterne, der Schwellwert für Favoriten und halbe Sterne (nur für Administratoren). Herz und Sterne sind immer im Einklang: Ein Herz setzt die Sterne des Schwellwerts, ein Wechsel zwischen beiden kostet keine Bewertung. Dazu Export als JSON oder CSV und das Verknüpfen von Songs, die aus der Mediathek verschwunden sind, mit dem passenden Titel.
+
+| Option | Bedeutung | Standard |
+| --- | --- | --- |
+| `entity` | Ein Media-Player von Music Assistant. Ohne Angabe nimmt die Card den Player des View-Assist-Displays oder den, der gerade spielt | keiner |
+| `size` | `auto`, `icon`, `mini`, `compact`, `medium` oder `large` | `auto` |
+| `show_next` | Zeigen, was danach kommt | `true` |
+| `show_volume` | Lautstärke zeigen | `true` |
+| `swipe` | Wischen über das Cover für den nächsten und den vorherigen Titel | `true` |
+| `accent_from_cover` | Akzentfarbe aus dem Cover nehmen | `true` |
+| `lyrics_online` | Songtexte auch bei LRCLIB suchen; LRCLIB bekommt Titel, Künstler, Album und Dauer | `true` |
+| `pause_view` | `overlay` zeigt nach einer Pause Vorschläge, `none` nichts | `overlay` |
+| `pause_delay` | Sekunden, bis die Vorschläge erscheinen | `3` |
+| `effects` | `lite` schaltet Unschärfe und Animationen für schwache Displays ab | `full` |
+| `view_assist_sensor`, `fallback_entity` | Für View-Assist-Displays: der Sensor, der den Player nennt, und ein Ersatz-Player | keiner |
+
+## Optionen der Integration
+
+Unter **Einstellungen → Geräte & Dienste → Cloudless Mixtape → Konfigurieren**:
+
+- **Sprachbefehle für Assist.** Legt Sätze unter `/config/custom_sentences/` ab, zum Beispiel „Bewerte dieses Lied mit fünf Sternen“, „Spiel meinen Mix Neu und gut“, „Mehr neue Songs“ und „Beende die Rotation“. Gemeint ist der Player im genannten Raum oder im Raum des Sprachgeräts; spielt nur einer, dieser.
+- **Presets als Playlists.** Schreibt stündlich pro Preset eine Playlist „Rotation · Name“ mit 200 Titeln in Music Assistant. So läuft ein Mix auch in der App von Music Assistant.
+- **Seitenleiste.** Der große Player als eigene Seite in der Seitenleiste. Ohne Eintrag ist er unter `/cloudless-mixtape` erreichbar.
+
+## Teil von Cloudless
+
+Mixtape gehört zur Cloudless-Familie, zusammen mit [Crescendo](https://github.com/MadisonMedia/cloudless-crescendo) und [Maestro](https://github.com/MadisonMedia/cloudless-maestro).
+
+## Lizenz
+
+MIT

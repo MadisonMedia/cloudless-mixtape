@@ -1,0 +1,269 @@
+// What the card knows about Home Assistant and about Mixtape.
+
+export interface HassEntity {
+  entity_id: string;
+  state: string;
+  attributes: Record<string, any>;
+}
+
+export interface Hass {
+  states: Record<string, HassEntity>;
+  language: string;
+  user?: { is_admin: boolean };
+  connection: {
+    subscribeMessage<T>(callback: (message: T) => void, message: Record<string, unknown>): Promise<() => void>;
+  };
+  callWS<T>(message: Record<string, unknown>): Promise<T>;
+  callService(domain: string, service: string, data?: Record<string, unknown>): Promise<unknown>;
+  hassUrl(path?: string): string;
+}
+
+export type RatingMode = "heart" | "stars";
+
+export interface RatingSettings {
+  rating_mode: RatingMode;
+  favorite_threshold: number;
+  half_stars: boolean;
+}
+
+export interface MixSettings {
+  rating_strength: number;
+  date: "added" | "released";
+  peak_days: number;
+  steepness: number;
+  curvature: number;
+  unrated_stars: number;
+  weight_favorite: number;
+  weight_other: number;
+  weight_new: number;
+  added_since: string | null;
+  added_last_months: number | null;
+  released_from: string | null;
+  released_to: string | null;
+  min_rating: number | null;
+  include_unrated: boolean;
+  genres: string[];
+  repeat_hours: number;
+  repeat_tracks: number;
+  artist_gap: number;
+  only_unrated: boolean;
+  playlist: { item_id: string; provider: string; name: string } | null;
+  skip_learning: boolean;
+}
+
+export interface Song {
+  song_id: number | null;
+  uri: string;
+  title: string;
+  artists: string[];
+  album: string;
+  rating: number | null;
+  favorite: boolean;
+  in_library: boolean;
+}
+
+export interface Rotation {
+  preset_id: number | null;
+  preset: string | null;
+  settings: MixSettings;
+  auto_items: string[];
+}
+
+export interface PlayerState {
+  player_id: string;
+  entity_id: string | null;
+  name: string;
+  available: boolean;
+  state: string;
+  shuffle: boolean;
+  current_item_id: string | null;
+  queue_revision: number;
+  sleep_until: number | null;
+  song: Song | null;
+  rotation: Rotation | null;
+  /** Seconds the lyrics run later than the player reports, for players that delay the sound. */
+  lyrics_offset?: number;
+}
+
+export interface Preset {
+  id: number;
+  name: string;
+  settings: MixSettings;
+}
+
+export interface Snapshot {
+  connected: boolean;
+  /** The version of the card the integration serves, as in the `?v=` of its address. */
+  frontend_version?: string;
+  settings: RatingSettings;
+  presets: Preset[];
+  players: PlayerState[];
+}
+
+export interface QueueItem {
+  item_id: string;
+  uri: string;
+  title: string;
+  artists: string[];
+  album: string;
+  duration: number;
+  image: string | null;
+  auto: boolean;
+  song_id: number | null;
+  rating: number | null;
+  favorite: boolean;
+  in_library: boolean;
+}
+
+export interface QueueData {
+  player_id: string;
+  current_item_id: string | null;
+  total: number;
+  items: QueueItem[];
+}
+
+export interface PreviewGroup {
+  group: "month" | "months" | "years" | "decade";
+  songs: number;
+  interval_days: number;
+}
+
+export interface Preview {
+  songs: number;
+  plays_per_day: number;
+  groups: PreviewGroup[];
+}
+
+export type Size = "auto" | "icon" | "mini" | "compact" | "medium" | "large";
+export type Tier = Exclude<Size, "auto">;
+export type Tab = "queue" | "library" | "devices" | "mix" | "stats" | "settings";
+
+export type MediaType = "track" | "album" | "artist" | "playlist";
+
+export interface MediaItem {
+  media_type: MediaType;
+  uri: string;
+  item_id: string;
+  provider: string;
+  title: string;
+  version: string;
+  artists: string[];
+  album: string;
+  duration: number;
+  year: number | null;
+  owner: string;
+  image: string | null;
+  favorite: boolean;
+  in_library: boolean;
+  song_id?: number | null;
+  rating?: number | null;
+}
+
+export interface MediaPage {
+  items: MediaItem[];
+  offset: number;
+  more: boolean;
+}
+
+export type SearchResult = Record<MediaType, MediaItem[]>;
+
+export interface CardConfig {
+  type?: string;
+  entity?: string;
+  view_assist_sensor?: string;
+  fallback_entity?: string;
+  size?: Size;
+  show_next?: boolean;
+  show_volume?: boolean;
+  swipe?: boolean;
+  accent_from_cover?: boolean;
+  lyrics_online?: boolean;
+  pause_view?: "overlay" | "none";
+  pause_delay?: number;
+  effects?: "full" | "lite";
+}
+
+export interface Explain {
+  song_id: number;
+  songs: number;
+  excluded?: boolean;
+  rank?: number;
+  share?: number;
+  interval_days?: number | null;
+  relative?: number;
+  rating_factor?: number;
+  age_factor?: number;
+  skip_factor?: number | null;
+  age_days?: number;
+  rating?: number | null;
+  favorite?: boolean;
+  completed_plays?: number;
+  skipped_plays?: number;
+  date?: "added" | "released";
+}
+
+export interface Lyrics {
+  uri: string;
+  title: string;
+  synced: [number, string][] | null;
+  plain: string | null;
+  source: "backend" | "lrclib" | null;
+}
+
+export interface StatSong {
+  song_id: number;
+  title: string;
+  artists: string[];
+  plays: number;
+  last_played: number | null;
+  rating: number | null;
+  favorite: boolean;
+}
+
+export interface Statistics {
+  songs: number;
+  rated: number;
+  favorites: number;
+  plays: number;
+  completed_plays: number;
+  seconds: number;
+  songs_heard: number;
+  ratings: number[];
+  days: number[];
+  top_month: StatSong[];
+  top_ever: StatSong[];
+  forgotten: StatSong[];
+}
+
+export interface UnlinkedSong {
+  id: number;
+  title: string;
+  artists: string[];
+  album: string;
+  duration: number;
+  rating: number | null;
+  favorite: boolean;
+  added_at: number | null;
+}
+
+/** A song to rate in the rating window, from a list. */
+export interface RatingItem {
+  song_id: number | null;
+  uri: string;
+  title: string;
+  artists: string[];
+  image: string | null;
+  rating: number | null;
+  favorite: boolean;
+}
+
+/** A sheet that slides over the player: the menu and the pickers it opens. */
+export type Sheet =
+  | { kind: "menu" }
+  | { kind: "sleep" }
+  | { kind: "playlists"; uris: string[]; title: string }
+  | { kind: "device"; uri: string; title: string }
+  | { kind: "explain"; title: string; data: Explain | null }
+  | { kind: "item"; item: MediaItem; queueItemId?: string }
+  | { kind: "rate"; target: RatingItem }
+  | { kind: "radio"; uri: string; title: string };

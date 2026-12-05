@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.1.0b1
+
+The foundation. Not released yet.
+
+### Added
+
+- Setup with the address of Music Assistant and a token; signing in again when the token stops working.
+- An own database in `/config/cloudless_mixtape/` with songs, identifiers, ratings, favorites, dates and plays. It is written out completely before every backup.
+- Library comparison with Music Assistant: at once on every change, and in full at an interval (60 minutes by default).
+- Songs are recognised by catalog id, ISRC, MusicBrainz id, or artist, title and duration. They keep their data when they leave the library.
+- Favorites in both directions, restored after a rebuild of Music Assistant. With stars, heart and rating follow each other at a threshold of four or five stars.
+- A play log with one entry per listen.
+- A sensor with the number of songs and the state of the comparison.
+- Rating: the actions `rate` and `set_favorite`, for the song a player is playing or a song by id. Songs outside the library can be rated too. Hearts or stars is a setting. Heart and stars always agree at the threshold, so switching between them loses no rating.
+- A sensor per player with the rating of the current song, its heart and whether Rotation runs.
+- Rotation, the weighted mix: the actions `start_rotation`, `set_rotation`, `adjust_rotation` and `stop_rotation`. Weights by rating and age, filters, presets, an optional repeat guard and artist distance. The queue keeps what you put in ahead of what Rotation draws, and is refilled as songs pass. On a start, a long list of waiting songs is replaced; the card asks first.
+- A first version of the player card, added to the dashboards by the integration: cover, controls, seeking, swiping, stars or heart with undo, the queue in the two parts "Queued by you" and "Automatic", the Mix tab with presets, weighting, filters and the preview, the rating settings, five sizes, a large player over the whole screen, and a visual editor. German and English.
+- Lyrics in the card that follow the song, from Music Assistant or, if allowed, from LRCLIB.
+- A menu in the card with a sleep timer, "More like this", "Why this song?", adding to the library or to a playlist, and Music Assistant's shuffle and repeat.
+- Suggestions after a pause and in the start view: recently played playlists and albums.
+- Groups and "Listen along" in the Devices tab; playing a library item on another device.
+- A Statistics tab; a curve of the weight by age in the Mix tab.
+- Rotation: a playlist as the source, a rating round with only unrated songs, and learning from skips (off by default).
+- Linking songs that left the library to the matching track, and export buttons in the card's settings.
+- Voice commands for Assist in German and English, presets written into Music Assistant playlists, and the large player as a sidebar page. All three are options, off by default.
+- Lite mode for weak displays.
+- The card's Library tab: playlists, albums, artists and tracks with a favorites filter, a search across the library and the provider's catalog, detail views, and playing now, next or at the end. Tracks show Mixtape's rating, heart and whether they are in the library.
+- Pictures that only Music Assistant can serve, such as the covers of most playlists, are passed on by Home Assistant, so they also show away from home.
+- The card's Devices tab: volume per player, controlling another player, and bringing its music here; a running Rotation moves along.
+- Swiping titles in the queue (right: play next, left: remove) and undo after a removal.
+- The action `export` writes all songs with ratings, hearts, dates, identifiers and play counts to a JSON or CSV file in `/config/cloudless_mixtape/export/`.
+- A websocket API for the player card and apps: live state, rating, lookups for list rows, Rotation, presets, the queue and a preview of how often songs come up.

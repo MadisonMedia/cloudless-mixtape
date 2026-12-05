@@ -1,0 +1,106 @@
+rate:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+  fields:
+    stars:
+      example: 4
+      selector:
+        number:
+          min: 0
+          max: 5
+          step: 0.5
+    clear:
+      default: false
+      selector:
+        boolean:
+    song_id:
+      advanced: true
+      selector:
+        number:
+          min: 1
+          mode: box
+
+set_favorite:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+  fields:
+    favorite:
+      required: true
+      default: true
+      selector:
+        boolean:
+    song_id:
+      advanced: true
+      selector:
+        number:
+          min: 1
+          mode: box
+
+start_rotation:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+  fields:
+    preset:
+      example: "Neu & gut"
+      selector:
+        text:
+    settings:
+      example: '{"steepness": 2, "added_last_months": 12}'
+      selector:
+        object:
+
+set_rotation:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+  fields:
+    preset:
+      example: "Neu & gut"
+      selector:
+        text:
+    settings:
+      example: '{"min_rating": 60}'
+      selector:
+        object:
+
+adjust_rotation:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+  fields:
+    direction:
+      required: true
+      default: newer
+      selector:
+        select:
+          translation_key: direction
+          options:
+            - newer
+            - older
+
+stop_rotation:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+
+sync:
+
+export:
+  fields:
+    format:
+      default: json
+      selector:
+        select:
+          translation_key: export_format
+          options:
+            - json
+            - csv

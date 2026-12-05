@@ -1,0 +1,140 @@
+"""Plain data that moves between a music backend and the core."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+RATING_MODE_HEART = "heart"
+RATING_MODE_STARS = "stars"
+RATING_MAX = 100
+RATING_STEP = 20  # one star
+
+SOURCE_IMPORT = "apple"
+SOURCE_BACKEND = "backend"
+SOURCE_SEEN = "seen"
+SOURCE_MUSICBRAINZ = "musicbrainz"
+
+
+@dataclass(slots=True)
+class BackendTrack:
+    """A track as a music backend reports it."""
+
+    item_id: str  # id inside the backend's library, only valid until it is rebuilt
+    uri: str
+    title: str
+    artists: list[str] = field(default_factory=list)
+    album: str = ""
+    version: str = ""
+    duration: int = 0  # seconds
+    favorite: bool = False
+    isrcs: list[str] = field(default_factory=list)
+    mbid: str | None = None
+    # (provider domain, id at that provider), stable across a rebuild of the backend
+    provider_ids: list[tuple[str, str]] = field(default_factory=list)
+    genres: list[str] = field(default_factory=list)
+    added_at: int | None = None  # unix seconds
+    released: str | None = None  # "YYYY-MM-DD", "YYYY-MM" or "YYYY"
+
+
+@dataclass(slots=True)
+class FavoritePush:
+    """A favorite the backend still has to be told about."""
+
+    item_id: str
+    favorite: bool
+
+
+@dataclass(slots=True)
+class UpsertResult:
+    """What taking over one backend track did."""
+
+    song_id: int
+    created: bool = False
+    linked: bool = False  # bound to a song that was known but not in the library
+    pushes: list[FavoritePush] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class LibraryStats:
+    """Numbers for the status display."""
+
+    songs: int = 0
+    in_library: int = 0
+    favorites: int = 0
+    rated: int = 0
+    unlinked: int = 0
+    plays: int = 0
+
+
+@dataclass(slots=True)
+class Candidate:
+    """A song Rotation may pick."""
+
+    song_id: int
+    uri: str
+    artist_key: str
+    rating: int | None
+    favorite: bool
+    added_at: int | None
+    released: str | None
+    genres: list[str]
+    completed_plays: int
+    last_played: int | None
+    skipped_plays: int = 0
+
+
+@dataclass(slots=True)
+class QueueEntry:
+    """One item of a backend queue."""
+
+    item_id: str
+    uri: str
+    name: str = ""
+    title: str = ""
+    artists: list[str] = field(default_factory=list)
+    album: str = ""
+    duration: int = 0
+    image: str | None = None
+
+
+@dataclass(slots=True)
+class MediaEntry:
+    """Something to browse or to play: a track, an album, an artist or a playlist."""
+
+    media_type: str
+    uri: str
+    item_id: str
+    provider: str  # "library" or the provider it comes straight from
+    title: str
+    artists: list[str] = field(default_factory=list)
+    album: str = ""
+    version: str = ""
+    duration: int = 0
+    year: int | None = None
+    owner: str = ""
+    image: str | None = None
+    favorite: bool = False
+    editable: bool = False  # a playlist whose tracks can be changed
+
+    @property
+    def in_library(self) -> bool:
+        return self.provider == "library"
+
+
+MEDIA_TYPES = ("track", "album", "artist", "playlist")
+
+
+@dataclass(slots=True)
+class QueueInfo:
+    """The state of a backend queue."""
+
+    queue_id: str
+    name: str = ""
+    available: bool = True
+    state: str = "idle"  # playing, paused, idle
+    current_index: int | None = None
+    current_item_id: str | None = None
+    current_track: BackendTrack | None = None
+    autoplay: bool = False
+    shuffle: bool = False
+    items: int = 0
