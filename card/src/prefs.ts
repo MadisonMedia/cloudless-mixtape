@@ -14,6 +14,8 @@ export interface Prefs {
   radio_source: "library" | "catalog";
   /** On a phone, the large player folded to a slim bar by hand. Stays until it is opened by hand. */
   stage_folded: boolean;
+  /** The media player that is this device, e.g. the phone's Sendspin player. The card starts with it. */
+  device_player: string | null;
 }
 
 const DEFAULTS: Prefs = {
@@ -21,6 +23,7 @@ const DEFAULTS: Prefs = {
   library_swipe_right: "end",
   radio_source: "catalog",
   stage_folded: false,
+  device_player: null,
 };
 
 export function getPrefs(): Prefs {
@@ -31,6 +34,7 @@ export function getPrefs(): Prefs {
     if (stored?.library_swipe_right === "next" || stored?.library_swipe_right === "end") prefs.library_swipe_right = stored.library_swipe_right;
     if (stored?.radio_source === "library" || stored?.radio_source === "catalog") prefs.radio_source = stored.radio_source;
     if (typeof stored?.stage_folded === "boolean") prefs.stage_folded = stored.stage_folded;
+    if (typeof stored?.device_player === "string" && stored.device_player) prefs.device_player = stored.device_player;
     return prefs;
   } catch {
     return { ...DEFAULTS };

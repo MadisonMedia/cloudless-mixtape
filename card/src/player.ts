@@ -545,6 +545,8 @@ export class MixtapePlayer extends LitElement {
     const device = sensor ? this._hass?.states[sensor]?.attributes?.musicplayer_device : null;
     if (device) return device;
     if (this.config.fallback_entity) return this.config.fallback_entity;
+    const own = getPrefs().device_player;
+    if (own && (this._snapshot?.players ?? []).some((player) => player.entity_id === own)) return own;
     const players = (this._snapshot?.players ?? []).filter((player) => player.entity_id && player.available);
     const latched = players.find((player) => player.entity_id === this._latched);
     const playing = players.find((player) => player.state === "playing");
@@ -1052,6 +1054,14 @@ export class MixtapePlayer extends LitElement {
                       : nothing}
                     <button class="pill" @click=${() => this._control(player)}><span>${t("control")}</span></button>
                   </span>`}
+            <button
+              class="pill this-device ${getPrefs().device_player === player.entity_id ? "on" : "quiet"}"
+              aria-pressed=${getPrefs().device_player === player.entity_id ? "true" : "false"}
+              title=${t("this_device_hint")}
+              @click=${() => this._setDevicePlayer(player)}
+            >
+              ${icon("speakers")}<span>${t(getPrefs().device_player === player.entity_id ? "this_device_on" : "this_device")}</span>
+            </button>
           </div>
           ${reachable && Number.isFinite(volume)
             ? html`<div class="volume">
@@ -1075,6 +1085,14 @@ export class MixtapePlayer extends LitElement {
         </div>`;
       })}
     </div>`;
+  }
+
+  /** Mark a player as this device, or unmark it. The card then starts with it on this device. */
+  private _setDevicePlayer(player: PlayerState): void {
+    const mine = getPrefs().device_player === player.entity_id;
+    setPref("device_player", mine ? null : player.entity_id);
+    if (!mine) this._control(player);
+    this.requestUpdate();
   }
 
   private _control(player: PlayerState): void {

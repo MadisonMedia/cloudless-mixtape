@@ -260,6 +260,18 @@ export class MixtapeSettings extends LitElement {
           )}
         </div>
       </div>
+      <div class="row">
+        <span>${t("this_device_is")}</span>
+        <select @change=${(event: Event) => setPref("device_player", (event.target as HTMLSelectElement).value || null)}>
+          <option value="" ?selected=${!prefs.device_player}>${t("this_device_auto")}</option>
+          ${(this.snapshot?.players ?? [])
+            .filter((player) => player.entity_id)
+            .map(
+              (player) =>
+                html`<option value=${player.entity_id!} ?selected=${prefs.device_player === player.entity_id}>${player.name}</option>`,
+            )}
+        </select>
+      </div>
       <p class="sub">${t("prefs_hint")}</p>
     </div>`;
   }
