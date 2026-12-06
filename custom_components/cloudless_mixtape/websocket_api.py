@@ -361,6 +361,13 @@ async def ws_groups_save(hass: HomeAssistant, connection: Any, msg: dict[str, An
     return await manager.async_save_group(msg["name"], msg["members"], msg.get("group_id"))
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/groups/use", vol.Required("group_id"): str})
+async def ws_groups_use(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """A kept group plays together now."""
+    await manager.async_use_group(msg["group_id"])
+    return None
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/groups/delete", vol.Required("group_id"): str})
 async def ws_groups_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """Forget a kept group. The answer is the group, to take it back."""
@@ -522,6 +529,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_groups,
         ws_groups_save,
         ws_groups_delete,
+        ws_groups_use,
         ws_library_playlists,
         ws_remove_from_playlist,
         ws_create_playlist,

@@ -1043,9 +1043,14 @@ export class MixtapePlayer extends LitElement {
     };
 
     // A slider that shows its value in a small bubble while it is dragged
+    // The slider only moves on a clear sideways drag: scrolling over it or touching it changes nothing
     const slider = (value: number, label: string, change: (level: number) => void) => html`<span
       class="slider"
       style="--p:${value}"
+      @pointerdown=${(event: PointerEvent) => this._sliderDown(event)}
+      @pointermove=${(event: PointerEvent) => this._sliderMove(event)}
+      @pointerup=${(event: PointerEvent) => this._sliderUp(event, change)}
+      @pointercancel=${(event: PointerEvent) => this._sliderUp(event, null)}
     >
       <input
         type="range"
@@ -1054,9 +1059,6 @@ export class MixtapePlayer extends LitElement {
         aria-label=${label}
         .value=${String(value)}
         @input=${(event: Event) => this._showBubble(event.target as HTMLInputElement)}
-        @pointerdown=${(event: Event) => this._showBubble(event.target as HTMLInputElement)}
-        @pointerup=${(event: Event) => this._hideBubble(event.target as HTMLInputElement)}
-        @pointercancel=${(event: Event) => this._hideBubble(event.target as HTMLInputElement)}
         @blur=${(event: Event) => this._hideBubble(event.target as HTMLInputElement)}
         @change=${(event: Event) => {
           const input = event.target as HTMLInputElement;
@@ -1206,6 +1208,15 @@ export class MixtapePlayer extends LitElement {
           : nothing}`;
     };
 
+    // A group that lost one of its speakers says so, instead of playing on with a gap
+    const groupWarning = (group: PlayerState[]) => {
+      const lost = group.filter((player) => !reachableOf(player));
+      if (!lost.length) return nothing;
+      return html`<div class="group-warning" role="status">
+        ${icon("alert")}<span>${lost.length === 1 ? t("group_lost_one", { name: nameOf(lost[0]) }) : t("group_lost", { n: lost.length })}</span>
+      </div>`;
+    };
+
     let index = 0;
     // The block on top: the player shown here, alone or with its group
     const topBlock = () => {
@@ -1213,7 +1224,7 @@ export class MixtapePlayer extends LitElement {
       if (topGroup) {
         const members = [current, ...topGroup.filter((player) => player !== current)];
         return html`<div class="device-group here-block" role="group" aria-label=${t("group_tag")}>
-          ${head(topGroup[0], topGroup, true)} ${groupVolume(topGroup)}
+          ${head(topGroup[0], topGroup, true)} ${groupWarning(topGroup)} ${groupVolume(topGroup)}
           ${repeat(members, (player) => player.entity_id!, (player) => row(player, index++, "top"))}
         </div>`;
       }
@@ -1230,7 +1241,7 @@ export class MixtapePlayer extends LitElement {
     // Other groups: the same build, a little quieter
     const groupBlock = (group: PlayerState[]) =>
       html`<div class="device-group other" role="group" aria-label=${t("group_tag")} data-flip=${"g:" + group[0].entity_id}>
-        ${head(group[0], group, false)} ${groupVolume(group)}
+        ${head(group[0], group, false)} ${groupWarning(group)} ${groupVolume(group)}
         ${repeat(group, (player) => player.entity_id!, (player) => row(player, index++, "group", group[0].entity_id!))}
       </div>`;
 
@@ -1253,9 +1264,11 @@ export class MixtapePlayer extends LitElement {
       }))
       .sort((a, b) => Number(!a.area) - Number(!b.area) || a.name.localeCompare(b.name));
     const together = [topGroup, ...otherGroups].filter((group): group is PlayerState[] => !!group?.length);
-    const saved = (this._snapshot?.saved_groups ?? []).filter(
-      (kept) => !together.some((group) => group.length === kept.members.length && group.every((player) => kept.members.includes(player.entity_id!))),
-    );
+    const isTogether = (kept: SavedGroup) =>
+      together.some((group) => group.length === kept.members.length && group.every((player) => kept.members.includes(player.entity_id!)));
+    const allKept = this._snapshot?.saved_groups ?? [];
+    this._noteKeptInUse(allKept.filter(isTogether));
+    const saved = allKept.filter((kept) => !isTogether(kept)).sort((a, b) => (b.last_used ?? 0) - (a.last_used ?? 0) || a.name.localeCompare(b.name));
 
     return html`${saved.length ? this._renderSavedGroups(t, saved) : nothing}
       <div class="devices">
@@ -1383,10 +1396,26 @@ export class MixtapePlayer extends LitElement {
         this._showToast({ text: t(running ? "rotation_stopped" : "rotation_started_on", { name: leader.name }) });
       }
     };
+    // The leader carries the music of the group, so its sleep timer stops all of it
+    const sleep = async (minutes: number) => {
+      const done = await this._ws({ type: "cloudless_mixtape/sleep", player_id: leader.player_id, minutes });
+      if (done) this._showToast({ text: minutes ? t("sleep_set_group", { n: minutes }) : t("sleep_cleared") });
+    };
     return html`<div class="group-actions">
-      <button class="pill" @click=${rotation}>${icon("shuffle")}<span>${t(leader.rotation ? "rotation_stop" : "rotation_start")}</span></button>
-      <button class="pill" @click=${dissolve}>${icon("linkOff")}<span>${t("dissolve_group")}</span></button>
-    </div>`;
+        <button class="pill" @click=${rotation}>${icon("shuffle")}<span>${t(leader.rotation ? "rotation_stop" : "rotation_start")}</span></button>
+        <button class="pill" @click=${dissolve}>${icon("linkOff")}<span>${t("dissolve_group")}</span></button>
+      </div>
+      <div class="group-sleep">
+        <span class="group-sleep-label" title=${t("sleep_timer")} aria-label=${t("sleep_timer")}
+          >${icon("sleep")}${leader.sleep_until
+            ? html`<cloudless-mixtape-countdown .until=${leader.sleep_until}></cloudless-mixtape-countdown>`
+            : nothing}</span
+        >
+        ${[15, 30, 60].map(
+          (minutes) => html`<button class="pill quiet" @click=${() => sleep(minutes)}><span>${t("sleep_minutes", { n: minutes })}</span></button>`,
+        )}
+        ${leader.sleep_until ? html`<button class="pill quiet" @click=${() => sleep(0)}><span>${t("off")}</span></button>` : nothing}
+      </div>`;
   }
 
   private _renderGroupName(t: Translate, group: PlayerState[]): TemplateResult {
@@ -1438,7 +1467,10 @@ export class MixtapePlayer extends LitElement {
               @pointercancel=${() => window.clearTimeout(this._chipTimer)}
               @contextmenu=${(event: Event) => {
                 event.preventDefault();
-                this._openChipMenu(group);
+                window.clearTimeout(this._chipTimer);
+                if (Date.now() < this._chipPressed) return;
+                this._chipPressed = Date.now() + 600;
+                this._openChipMenu(group, true);
               }}
               @click=${() => {
                 if (Date.now() < this._chipPressed) return;
@@ -1456,6 +1488,79 @@ export class MixtapePlayer extends LitElement {
       ></cloudless-mixtape-fold>`;
   }
 
+  /** A slider being touched: where it started, and whether it turned into a drag or a scroll. */
+  private _slide: { id: number; x: number; y: number; start: number; mode: "wait" | "drag" | "scroll"; width: number } | null = null;
+
+  private _sliderDown(event: PointerEvent): void {
+    const wrap = event.currentTarget as HTMLElement;
+    const input = wrap.querySelector("input")!;
+    this._slide = { id: event.pointerId, x: event.clientX, y: event.clientY, start: Number(input.value), mode: "wait", width: wrap.clientWidth || 1 };
+    // A mouse may click straight onto a place of the track
+    if (event.pointerType === "mouse") {
+      const box = input.getBoundingClientRect();
+      const value = Math.round(Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) * 100);
+      this._slide.start = value;
+      this._slide.mode = "drag";
+      this._setSlider(wrap, value);
+      wrap.setPointerCapture(event.pointerId);
+    }
+  }
+
+  private _sliderMove(event: PointerEvent): void {
+    const slide = this._slide;
+    if (!slide || slide.id !== event.pointerId || slide.mode === "scroll") return;
+    const wrap = event.currentTarget as HTMLElement;
+    const dx = event.clientX - slide.x;
+    const dy = event.clientY - slide.y;
+    if (slide.mode === "wait") {
+      if (Math.abs(dy) > 8 && Math.abs(dy) >= Math.abs(dx)) {
+        slide.mode = "scroll";
+        return;
+      }
+      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+      slide.mode = "drag";
+      slide.x = event.clientX;
+      wrap.setPointerCapture(event.pointerId);
+      navigator.vibrate?.(5);
+      return;
+    }
+    // Relative: the knob moves with the finger from where it was, it never jumps to the touch point
+    const value = Math.round(Math.min(100, Math.max(0, slide.start + ((event.clientX - slide.x) / slide.width) * 100)));
+    this._setSlider(wrap, value);
+  }
+
+  private _sliderUp(event: PointerEvent, change: ((level: number) => void) | null): void {
+    const slide = this._slide;
+    if (!slide || slide.id !== event.pointerId) return;
+    this._slide = null;
+    const wrap = event.currentTarget as HTMLElement;
+    const input = wrap.querySelector("input")!;
+    if (slide.mode !== "drag") return;
+    this._hideBubble(input);
+    if (change) change(Number(input.value) / 100);
+  }
+
+  private _setSlider(wrap: HTMLElement, value: number): void {
+    const input = wrap.querySelector("input")!;
+    input.value = String(value);
+    wrap.style.setProperty("--p", String(value));
+    const bubble = wrap.querySelector(".bubble");
+    if (bubble) bubble.textContent = `${value} %`;
+    this._showBubble(input);
+  }
+
+  /** Kept groups seen playing together; each new one is noted once as just used. */
+  private _keptInUse = new Set<string>();
+
+  private _noteKeptInUse(active: SavedGroup[]): void {
+    const ids = new Set(active.map((group) => group.id));
+    for (const id of ids) {
+      if (this._keptInUse.has(id)) continue;
+      queueMicrotask(() => void this._hass?.callWS({ type: "cloudless_mixtape/groups/use", group_id: id }).catch(() => undefined));
+    }
+    this._keptInUse = ids;
+  }
+
   private _chipTimer = 0;
   /** Until when a click is the end of a long press and must not bring the group together. */
   private _chipPressed = 0;
@@ -1464,15 +1569,16 @@ export class MixtapePlayer extends LitElement {
     if (event.button !== 0) return;
     window.clearTimeout(this._chipTimer);
     this._chipTimer = window.setTimeout(() => {
+      if (Date.now() < this._chipPressed) return;
       this._chipPressed = Date.now() + 600;
       navigator.vibrate?.(10);
-      this._openChipMenu(group);
-    }, 500);
+      this._openChipMenu(group, true);
+    }, 450);
   }
 
-  private _openChipMenu(group: SavedGroup): void {
+  private _openChipMenu(group: SavedGroup, open = false): void {
     this._editMembers = null;
-    this._groupMenu = this._groupMenu === group.id ? null : group.id;
+    this._groupMenu = open || this._groupMenu !== group.id ? group.id : null;
     this._renameText = group.name;
   }
 

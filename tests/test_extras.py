@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import pairwise
+from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
@@ -400,3 +401,11 @@ async def test_groups_are_kept_under_a_name(hass: HomeAssistant, playing, hass_w
     assert response["result"] == second
     assert [entry["id"] for entry in playing.entry.runtime_data.saved_groups] == [group["id"]]
     assert (await ws(hass, hass_ws_client, "groups/delete", group_id="nope"))["result"] is None
+
+    # using a group notes when, and renaming keeps that time
+    with patch("custom_components.cloudless_mixtape.manager.time.time", return_value=2_000_000_000):
+        assert (await ws(hass, hass_ws_client, "groups/use", group_id=group["id"]))["success"]
+    assert playing.entry.runtime_data.saved_groups[0]["last_used"] == 2_000_000_000
+    await ws(hass, hass_ws_client, "groups/save", group_id=group["id"], name="Unten 2", members=group["members"])
+    assert playing.entry.runtime_data.saved_groups[0]["last_used"] == 2_000_000_000
+    assert not (await ws(hass, hass_ws_client, "groups/use", group_id="nope"))["success"]

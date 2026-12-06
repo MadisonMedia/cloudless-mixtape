@@ -10,6 +10,8 @@ export interface SavedGroup {
   id: string;
   name: string;
   members: string[];
+  /** When the group last played together (Unix seconds); the last used come first. */
+  last_used?: number;
 }
 
 export interface Hass {

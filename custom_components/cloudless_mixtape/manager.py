@@ -965,7 +965,11 @@ class MixtapeManager:
 
     async def async_save_group(self, name: str, members: list[str], group_id: str | None = None) -> dict[str, Any]:
         """Keep a group of players under a name, or change one that is kept already."""
-        group = _clean_group({"id": group_id or uuid.uuid4().hex[:10], "name": name, "members": members})
+        before = next((entry for entry in self.saved_groups if entry["id"] == group_id), None) if group_id else None
+        last_used = before["last_used"] if before else int(time.time())
+        group = _clean_group(
+            {"id": group_id or uuid.uuid4().hex[:10], "name": name, "members": members, "last_used": last_used}
+        )
         if group is None:
             raise MixtapeError("bad_group")
         groups = [entry for entry in self.saved_groups if entry["id"] != group["id"]]
@@ -975,6 +979,16 @@ class MixtapeManager:
         self.saved_groups = groups
         async_dispatcher_send(self.hass, self.signal)
         return group
+
+    async def async_use_group(self, group_id: str) -> None:
+        """Note that a kept group plays together now; the last used come first."""
+        if not any(entry["id"] == group_id for entry in self.saved_groups):
+            raise MixtapeError("bad_group")
+        now = int(time.time())
+        groups = [dict(entry, last_used=now) if entry["id"] == group_id else entry for entry in self.saved_groups]
+        await self.hass.async_add_executor_job(self.library.set_setting, SETTING_SAVED_GROUPS, groups)
+        self.saved_groups = groups
+        async_dispatcher_send(self.hass, self.signal)
 
     async def async_delete_group(self, group_id: str) -> dict[str, Any] | None:
         """Forget a kept group. Returns it, so it can be taken back."""
@@ -1292,7 +1306,13 @@ def _clean_group(raw: Any) -> dict[str, Any] | None:
             members.append(member)
     if not name or not group_id or len(members) < 2:
         return None
-    return {"id": group_id, "name": name, "members": members}
+    last_used = raw.get("last_used")
+    return {
+        "id": group_id,
+        "name": name,
+        "members": members,
+        "last_used": int(last_used) if isinstance(last_used, (int, float)) and last_used > 0 else 0,
+    }
 
 
 class MixtapeError(Exception):

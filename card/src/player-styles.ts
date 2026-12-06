@@ -1093,10 +1093,16 @@ export const playerStyles = css`
     min-width: 0;
     display: flex;
     align-items: center;
+    min-height: 40px;
+    /* the page keeps scrolling up and down over a slider; sideways drags come to us */
+    touch-action: pan-y;
+    cursor: pointer;
   }
   .slider input {
     flex: 1;
     min-width: 0;
+    /* the wrapper decides when the slider moves; the keyboard still reaches the input */
+    pointer-events: none;
   }
   .bubble {
     position: absolute;
@@ -1218,6 +1224,45 @@ export const playerStyles = css`
   }
   .saved-name:active {
     background: rgba(255, 255, 255, 0.08);
+  }
+  .group-warning {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 2px 14px 6px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    font-size: 13px;
+    color: #ffcf70;
+    background: rgba(255, 190, 70, 0.12);
+  }
+  .group-warning .ic {
+    flex: none;
+    width: 18px;
+    height: 18px;
+  }
+  .group-sleep .pill {
+    min-height: 34px;
+    padding: 0 12px;
+  }
+  .group-sleep {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 0 14px 8px;
+  }
+  .group-sleep-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-right: 4px;
+    font-size: 13px;
+    color: var(--mx-sub);
+  }
+  .group-sleep-label .ic {
+    width: 18px;
+    height: 18px;
   }
   .group-actions {
     display: flex;
