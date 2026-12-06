@@ -15,6 +15,7 @@ from homeassistant.helpers import intent
 import voluptuous as vol
 
 from .const import DOMAIN
+from .core.models import ORIGIN_VOICE, Actor
 from .manager import MixtapeError, MixtapeManager, stars_to_rating
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,7 +88,8 @@ class _MixtapeIntent(intent.IntentHandler):
         if queue_id is None:
             raise intent.IntentHandleError(_text(intent_obj, "no_player"))
         try:
-            speech = await self.async_act(intent_obj, manager, queue_id, slots)
+            actor = await _actor(intent_obj, manager, queue_id)
+            speech = await self.async_act(intent_obj, manager, queue_id, slots, actor)
         except MixtapeError as err:
             known = err.key if err.key in ("no_song", "unknown_preset") else "failed"
             raise intent.IntentHandleError(_text(intent_obj, known)) from err
@@ -96,7 +98,7 @@ class _MixtapeIntent(intent.IntentHandler):
         return response
 
     async def async_act(
-        self, intent_obj: intent.Intent, manager: MixtapeManager, queue_id: str, slots: dict[str, Any]
+        self, intent_obj: intent.Intent, manager: MixtapeManager, queue_id: str, slots: dict[str, Any], actor: Actor
     ) -> str:
         raise NotImplementedError
 
@@ -109,10 +111,10 @@ class RateIntent(_MixtapeIntent):
         vol.Optional("area"): cv.string,
     }
 
-    async def async_act(self, intent_obj, manager, queue_id, slots) -> str:
+    async def async_act(self, intent_obj, manager, queue_id, slots, actor) -> str:
         stars = float(slots["stars"]["value"])
         rating = stars_to_rating(stars)
-        await manager.async_rate(await manager.async_song_for_queue(queue_id), rating)
+        await manager.async_rate(await manager.async_song_for_queue(queue_id), rating, actor)
         title = (manager.songs.get(queue_id) or {}).get("title", "")
         if rating is None:
             return _text(intent_obj, "cleared", title=title)
@@ -123,8 +125,8 @@ class FavoriteIntent(_MixtapeIntent):
     intent_type = INTENT_FAVORITE
     description = "Mark the song that is playing as a favorite"
 
-    async def async_act(self, intent_obj, manager, queue_id, slots) -> str:
-        await manager.async_set_favorite(await manager.async_song_for_queue(queue_id), True)
+    async def async_act(self, intent_obj, manager, queue_id, slots, actor) -> str:
+        await manager.async_set_favorite(await manager.async_song_for_queue(queue_id), True, actor)
         return _text(intent_obj, "favorite", title=(manager.songs.get(queue_id) or {}).get("title", ""))
 
 
@@ -133,15 +135,15 @@ class StartRotationIntent(_MixtapeIntent):
     description = "Start the weighted mix Rotation, optionally with a preset by name"
     slot_schema: ClassVar[dict[Any, Any]] = {vol.Optional("preset"): cv.string, vol.Optional("area"): cv.string}
 
-    async def async_act(self, intent_obj, manager, queue_id, slots) -> str:
+    async def async_act(self, intent_obj, manager, queue_id, slots, actor) -> str:
         wanted = (slots.get("preset", {}).get("value") or "").strip()
         if not wanted:
-            await manager.async_start_rotation(queue_id)
+            await manager.async_start_rotation(queue_id, profile=actor.profile_id)
             return _text(intent_obj, "started")
-        preset = _preset(manager, wanted)
+        preset = _preset(manager, wanted, actor.profile_id)
         if preset is None:
             raise MixtapeError("unknown_preset")
-        await manager.async_start_rotation(queue_id, preset["id"])
+        await manager.async_start_rotation(queue_id, preset["id"], profile=actor.profile_id)
         return _text(intent_obj, "started_preset", preset=preset["name"])
 
 
@@ -154,7 +156,7 @@ class AdjustRotationIntent(_MixtapeIntent):
     }
     needs_rotation = True
 
-    async def async_act(self, intent_obj, manager, queue_id, slots) -> str:
+    async def async_act(self, intent_obj, manager, queue_id, slots, actor) -> str:
         session = manager.engine.session(queue_id)
         if session is None:
             return _text(intent_obj, "not_running")
@@ -169,7 +171,7 @@ class StopRotationIntent(_MixtapeIntent):
     description = "End the weighted mix Rotation"
     needs_rotation = True
 
-    async def async_act(self, intent_obj, manager, queue_id, slots) -> str:
+    async def async_act(self, intent_obj, manager, queue_id, slots, actor) -> str:
         if manager.engine.session(queue_id) is None:
             return _text(intent_obj, "not_running")
         await manager.async_stop_rotation(queue_id)
@@ -187,10 +189,19 @@ def _plain(text: str) -> str:
     return " ".join("".join(ch if ch.isalnum() else " " for ch in text.casefold()).split())
 
 
-def _preset(manager: MixtapeManager, wanted: str) -> dict[str, Any] | None:
+async def _actor(intent_obj: intent.Intent, manager: MixtapeManager, queue_id: str) -> Actor:
+    """Who speaks: the person behind the voice assistant, otherwise whoever the player plays for."""
+    user_id = intent_obj.context.user_id if intent_obj.context else None
+    user = await intent_obj.hass.auth.async_get_user(user_id) if user_id else None
+    if user is not None and not user.system_generated:
+        return Actor(await manager.async_profile_for_user(user), user.id, ORIGIN_VOICE)
+    return Actor(manager.player_profile(queue_id), None, ORIGIN_VOICE)
+
+
+def _preset(manager: MixtapeManager, wanted: str, profile: int | None = None) -> dict[str, Any] | None:
     """A preset by its spoken name: "neu und gut" finds "Neu & gut"."""
     spoken = _plain(wanted)
-    for preset in manager.presets:
+    for preset in manager.presets_of(profile or manager.main_profile):
         if spoken in {_plain(preset["name"].replace("&", word)) for word in (" und ", " and ", " ")}:
             return preset
     return None

@@ -77,6 +77,10 @@
         "song_id": {
           "name": "Song-ID",
           "description": "Mixtapes ID eines Songs, statt eines Players."
+        },
+        "profile": {
+          "name": "Profil",
+          "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
         }
       }
     },
@@ -91,6 +95,10 @@
         "song_id": {
           "name": "Song-ID",
           "description": "Mixtapes ID eines Songs, statt eines Players."
+        },
+        "profile": {
+          "name": "Profil",
+          "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
         }
       }
     },
@@ -105,6 +113,10 @@
         "settings": {
           "name": "Einstellungen",
           "description": "Einzelne Werte, die vom Preset abweichen, zum Beispiel steepness oder min_rating."
+        },
+        "profile": {
+          "name": "Profil",
+          "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
         }
       }
     },
@@ -119,6 +131,10 @@
         "settings": {
           "name": "Einstellungen",
           "description": "Die Werte, die sich ändern, zum Beispiel ein Filter."
+        },
+        "profile": {
+          "name": "Profil",
+          "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
         }
       }
     },
@@ -147,6 +163,10 @@
         "format": {
           "name": "Format",
           "description": "JSON für eine vollständige Sicherung, CSV für eine Tabelle."
+        },
+        "profile": {
+          "name": "Profil",
+          "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
         }
       }
     }
@@ -219,6 +239,15 @@
     },
     "group_unreachable": {
       "message": "Keins der Geräte dieser Gruppe ist erreichbar."
+    },
+    "unknown_profile": {
+      "message": "Dieses Profil gibt es nicht: {detail}"
+    },
+    "not_allowed": {
+      "message": "Nur Admins dürfen in einem fremden Profil handeln."
+    },
+    "unknown_user": {
+      "message": "Diesen Benutzer gibt es nicht."
     }
   }
 }

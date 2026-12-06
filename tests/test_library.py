@@ -34,11 +34,27 @@ def shell(
     """A song that is known but not in the library, as an import leaves it."""
     with library.db.transaction() as conn:
         cursor = conn.execute(
-            """INSERT INTO songs (title, artists, album, duration, title_key, artist_key, album_key, rating,
-               created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)""",
-            (title, f'["{artist}"]', album, duration, title_key(title), artist_key(artist), album_key(album), rating),
+            """INSERT INTO songs (title, artists, album, duration, title_key, artist_key, album_key,
+               created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)""",
+            (title, f'["{artist}"]', album, duration, title_key(title), artist_key(artist), album_key(album)),
         )
-        return cursor.lastrowid
+        song_id = cursor.lastrowid
+    if rating is not None:
+        known(library, song_id, rating=rating)
+    return song_id
+
+
+def known(library: Library, song_id: int, **values) -> None:
+    """Write what the main profile knows about a song straight into the database, as an older version left it."""
+    with library.db.transaction() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO profile_songs (profile_id, song_id) VALUES (?, ?)", (library.main_profile, song_id)
+        )
+        for column, value in values.items():
+            conn.execute(
+                f"UPDATE profile_songs SET {column} = ? WHERE profile_id = ? AND song_id = ?",
+                (value, library.main_profile, song_id),
+            )
 
 
 def test_new_track_creates_a_song(library: Library) -> None:
@@ -228,8 +244,8 @@ def test_stars_and_heart_follow_each_other(library: Library) -> None:
 
 
 def test_threshold_of_five_stars(library: Library) -> None:
-    library.set_setting(SETTING_RATING_MODE, RATING_MODE_STARS)
-    library.set_setting(SETTING_FAVORITE_THRESHOLD, 100)
+    library.set_profile_setting(None, SETTING_RATING_MODE, RATING_MODE_STARS)
+    library.set_profile_setting(None, SETTING_FAVORITE_THRESHOLD, 100)
     song_id = sync(library, [track("1")])[0].song_id
     assert library.set_rating(song_id, 80) == []
     assert library.get_song(song_id)["favorite"] is False
@@ -285,16 +301,13 @@ def test_mode_switch_brings_old_mismatches_into_line(library: Library) -> None:
     results = sync(library, [track(str(n), f"Song {n}") for n in range(1, 5)])
     ids = [result.song_id for result in results]
     # What an older version left behind: hearts and stars that disagree
-    with library.db.transaction() as conn:
-        conn.executemany(
-            "UPDATE songs SET rating = ?, rating_at = ?, favorite = ?, favorite_at = ? WHERE id = ?",
-            [
-                (40, 100, 1, 200, ids[0]),  # heart is newer: stars follow
-                (40, 200, 1, 100, ids[1]),  # stars are newer: heart goes
-                (100, 100, 0, 200, ids[2]),  # heart taken away later: stars drop below
-                (None, None, 1, 100, ids[3]),  # unrated favorite: gets the threshold
-            ],
-        )
+    for rating, rating_at, favorite, favorite_at, song_id in [
+        (40, 100, 1, 200, ids[0]),  # heart is newer: stars follow
+        (40, 200, 1, 100, ids[1]),  # stars are newer: heart goes
+        (100, 100, 0, 200, ids[2]),  # heart taken away later: stars drop below
+        (None, None, 1, 100, ids[3]),  # unrated favorite: gets the threshold
+    ]:
+        known(library, song_id, rating=rating, rating_at=rating_at, favorite=favorite, favorite_at=favorite_at)
     assert library.rating_mode_changes(RATING_MODE_STARS, 80) == 4
     pushes = library.set_rating_mode(RATING_MODE_STARS, 80)
     # Music Assistant last saw no hearts here: the two that stay are told
@@ -349,7 +362,12 @@ def test_old_zero_ratings_become_unrated(tmp_path) -> None:
     db = database.Database(path)
     db.open()
     try:
-        ratings = [row[0] for row in db.conn.execute("SELECT rating FROM songs ORDER BY title")]
+        ratings = [
+            row[0]
+            for row in db.conn.execute(
+                "SELECT ps.rating FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id ORDER BY s.title"
+            )
+        ]
         assert ratings == [None, 40]
         assert db.conn.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
     finally:
@@ -361,8 +379,12 @@ def test_rating_changes_are_kept_as_history(library: Library) -> None:
     library.set_rating(song_id, 60)
     library.set_rating(song_id, 60)
     library.set_rating(song_id, 150)
-    rows = library.db.conn.execute("SELECT rating FROM rating_history ORDER BY id").fetchall()
-    assert [row["rating"] for row in rows] == [60, 100]
+    changes = library.changes(kind="rating")
+    assert [(change["old"]["rating"], change["new"]["rating"]) for change in reversed(changes)] == [
+        (None, 60),
+        (60, 100),
+    ]
+    assert changes[0]["subject"] == f"song:{song_id}" and changes[0]["label"] == "David Bowie – Heroes"
 
 
 def test_stale_report_does_not_undo_our_favorite(library: Library) -> None:
@@ -406,8 +428,8 @@ def test_lookup_finds_many_uris_at_once(library: Library) -> None:
 
 def test_link_moves_rating_heart_dates_and_plays(library: Library) -> None:
     old = shell(library, "Heroes", "David Bowie", rating=100)
+    known(library, old, favorite=1, added_at=1000, added_source="apple")
     with library.db.transaction() as conn:
-        conn.execute("UPDATE songs SET favorite = 1, added_at = 1000, added_source = 'apple' WHERE id = ?", (old,))
         conn.execute("INSERT INTO identifiers (kind, value, song_id) VALUES ('isrc', 'GBX1', ?)", (old,))
     library.add_play(old, 2000, "kitchen", 200, True)
     (result,) = sync(library, [track("5", title="Helden", added_at=5000)])
@@ -428,8 +450,7 @@ def test_link_moves_rating_heart_dates_and_plays(library: Library) -> None:
 def test_link_keeps_heart_and_stars_in_step(library: Library) -> None:
     # A heart without stars gets the threshold
     hearted = shell(library, "Heroes", "David Bowie", rating=None)
-    with library.db.transaction() as conn:
-        conn.execute("UPDATE songs SET favorite = 1 WHERE id = ?", (hearted,))
+    known(library, hearted, favorite=1)
     first = sync(library, [track("5", title="Helden")])[0].song_id
     library.link(hearted, first)
     song = library.get_song(first)
@@ -438,9 +459,8 @@ def test_link_keeps_heart_and_stars_in_step(library: Library) -> None:
     # Newer low stars win over an older heart
     low = shell(library, "Fame", "David Bowie", rating=40)
     second = sync(library, [track("5", title="Helden"), track("6", title="Ashes to Ashes")])[1].song_id
-    with library.db.transaction() as conn:
-        conn.execute("UPDATE songs SET rating_at = 50 WHERE id = ?", (low,))
-        conn.execute("UPDATE songs SET favorite = 1, rating = 80, rating_at = 10 WHERE id = ?", (second,))
+    known(library, low, rating_at=50)
+    known(library, second, favorite=1, rating=80, rating_at=10)
     library.link(low, second)
     song = library.get_song(second)
     assert (song["rating"], song["favorite"]) == (40, False)

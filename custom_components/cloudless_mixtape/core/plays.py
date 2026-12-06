@@ -20,14 +20,21 @@ class _Listen:
     seconds: int
     completed: bool
     updated: float
+    profile: int | None = None  # whose listen it is; None: the main profile
 
 
 class PlayTracker:
     """Collects progress per player and writes a play when a listen ends."""
 
-    def __init__(self, library: Library, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        library: Library,
+        clock: Callable[[], float] = time.time,
+        profile_for: Callable[[str], int | None] | None = None,
+    ) -> None:
         self._library = library
         self._clock = clock
+        self._profile_for = profile_for or (lambda _player: None)
         self._listens: dict[str, _Listen] = {}
         self._lock = threading.Lock()
 
@@ -43,7 +50,9 @@ class PlayTracker:
                 self._finish(player)
                 listen = None
             if listen is None:
-                listen = self._listens[player] = _Listen(uri, int(now) - int(seconds), 0, False, now)
+                listen = self._listens[player] = _Listen(
+                    uri, int(now) - int(seconds), 0, False, now, self._profile_for(player)
+                )
             listen.seconds = max(listen.seconds, int(seconds))
             listen.completed = listen.completed or bool(fully_played)
             listen.updated = now
@@ -67,4 +76,6 @@ class PlayTracker:
             return
         song_id = self._library.song_for_uri(listen.uri)
         if song_id is not None:
-            self._library.add_play(song_id, listen.started, player, listen.seconds, listen.completed)
+            self._library.add_play(
+                song_id, listen.started, player, listen.seconds, listen.completed, profile=listen.profile
+            )

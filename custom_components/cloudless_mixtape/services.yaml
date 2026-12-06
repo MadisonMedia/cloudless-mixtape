@@ -21,6 +21,11 @@ rate:
         number:
           min: 1
           mode: box
+    profile:
+      advanced: true
+      example: "Matt"
+      selector:
+        text:
 
 set_favorite:
   target:
@@ -39,6 +44,11 @@ set_favorite:
         number:
           min: 1
           mode: box
+    profile:
+      advanced: true
+      example: "Matt"
+      selector:
+        text:
 
 start_rotation:
   target:
@@ -54,6 +64,11 @@ start_rotation:
       example: '{"steepness": 2, "added_last_months": 12}'
       selector:
         object:
+    profile:
+      advanced: true
+      example: "Matt"
+      selector:
+        text:
 
 set_rotation:
   target:
@@ -69,6 +84,11 @@ set_rotation:
       example: '{"min_rating": 60}'
       selector:
         object:
+    profile:
+      advanced: true
+      example: "Matt"
+      selector:
+        text:
 
 adjust_rotation:
   target:
@@ -104,3 +124,8 @@ export:
           options:
             - json
             - csv
+    profile:
+      advanced: true
+      example: "Matt"
+      selector:
+        text:

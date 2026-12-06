@@ -15,6 +15,26 @@ SOURCE_SEEN = "seen"
 SOURCE_MUSICBRAINZ = "musicbrainz"
 
 
+# Where a change comes from
+ORIGIN_CARD = "card"  # a player surface: the card, the sidebar page, an app
+ORIGIN_VOICE = "voice"
+ORIGIN_ACTION = "action"  # an action called by a person, e.g. from a dashboard button
+ORIGIN_AUTOMATION = "automation"  # an action without a person: automations and scripts
+ORIGIN_SYNC = "sync"  # the music backend or its provider told us
+ORIGIN_SYSTEM = "system"  # Mixtape itself
+ORIGIN_UNDO = "undo"
+ORIGIN_LEGACY = "legacy"  # from before there was a change log
+
+
+@dataclass(frozen=True, slots=True)
+class Actor:
+    """Who changes something, how, and in whose profile."""
+
+    profile_id: int | None = None  # None: the main profile, whose account the backend's library is
+    user_id: str | None = None  # the Home Assistant user, if a person acted
+    origin: str = ORIGIN_CARD
+
+
 @dataclass(slots=True)
 class BackendTrack:
     """A track as a music backend reports it."""

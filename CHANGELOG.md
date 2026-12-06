@@ -40,6 +40,10 @@ The foundation. Not released yet.
 - The sidebar page fits phones: an app-like tab bar, and the top folds into a slim bar while scrolling.
 - Sliders move only on a clear sideways drag, so scrolling over them changes nothing.
 - Brand icon: a tilted cassette.
+- Profiles: everybody who signs in to Home Assistant has their own ratings, hearts, plays, presets, rating settings and library. The owner of Home Assistant keeps everything Mixtape knew so far and is the only one whose library and hearts are kept in step with Music Assistant; the libraries of the others live in Mixtape. Further Home Assistant users can act as an existing profile, for example the user of a shared screen.
+- A player plays for whoever started the music on it, otherwise for a default of its own: plays, the sensor and voice commands follow that profile.
+- The actions `rate`, `set_favorite`, `start_rotation`, `set_rotation` and `export` take an optional `profile`. Only admins and automations act in another person's profile.
+- A change log: every rating, heart, preset, setting, link and change to a library is written down with time, person, profile and where it came from, also changes made in Music Assistant or at the provider. Bigger changes such as a new threshold are one entry with their songs as parts. Entries are kept for a year. The rating history of earlier versions is its start.
 
 ### Changed
 

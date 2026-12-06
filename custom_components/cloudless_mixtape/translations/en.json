@@ -77,6 +77,10 @@
         "song_id": {
           "name": "Song id",
           "description": "Mixtape's id of a song, instead of a player."
+        },
+        "profile": {
+          "name": "Profile",
+          "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
         }
       }
     },
@@ -91,6 +95,10 @@
         "song_id": {
           "name": "Song id",
           "description": "Mixtape's id of a song, instead of a player."
+        },
+        "profile": {
+          "name": "Profile",
+          "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
         }
       }
     },
@@ -105,6 +113,10 @@
         "settings": {
           "name": "Settings",
           "description": "Single values that differ from the preset, for example steepness or min_rating."
+        },
+        "profile": {
+          "name": "Profile",
+          "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
         }
       }
     },
@@ -119,6 +131,10 @@
         "settings": {
           "name": "Settings",
           "description": "The values to change, for example a filter."
+        },
+        "profile": {
+          "name": "Profile",
+          "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
         }
       }
     },
@@ -147,6 +163,10 @@
         "format": {
           "name": "Format",
           "description": "JSON for a complete copy, CSV for a spreadsheet."
+        },
+        "profile": {
+          "name": "Profile",
+          "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
         }
       }
     }
@@ -219,6 +239,15 @@
     },
     "group_unreachable": {
       "message": "None of the devices of this group can be reached."
+    },
+    "unknown_profile": {
+      "message": "There is no such profile: {detail}"
+    },
+    "not_allowed": {
+      "message": "Only admins may act in another person's profile."
+    },
+    "unknown_user": {
+      "message": "There is no such user."
     }
   }
 }

@@ -42,7 +42,10 @@ def _device(entry: ConfigEntry) -> DeviceInfo:
 
 
 class PlayerSensor(SensorEntity):
-    """The rating of the song a player plays, in stars, with heart and Rotation as attributes."""
+    """The rating of the song a player plays, in stars, with heart and Rotation as attributes.
+
+    Rating and heart are those of the profile the player plays for.
+    """
 
     _attr_has_entity_name = True
     _attr_translation_key = "player"
@@ -65,14 +68,15 @@ class PlayerSensor(SensorEntity):
 
     @property
     def native_value(self) -> float | None:
-        song = self._manager.songs.get(self._queue_id)
+        song = self._manager.song_view(self._queue_id, self._manager.player_profile(self._queue_id))
         if not song or song["rating"] is None:
             return None
         return song["rating"] / 20
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        state = self._manager.player_state(self._queue_id) or {}
+        profile = self._manager.player_profile(self._queue_id)
+        state = self._manager.player_state(self._queue_id, profile) or {}
         song = state.get("song") or {}
         rotation = state.get("rotation")
         return {
@@ -86,6 +90,7 @@ class PlayerSensor(SensorEntity):
             "in_library": song.get("in_library"),
             "rotation": rotation is not None,
             "preset": rotation["preset"] if rotation else None,
+            "profile": self._manager.profile_name(profile),
         }
 
 

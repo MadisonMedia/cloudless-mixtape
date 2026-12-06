@@ -187,12 +187,21 @@ async def test_subscription_sends_state_and_changes(
 async def test_presets_preview_and_lists(hass: HomeAssistant, playing, hass_ws_client) -> None:
     response = await ws(hass, hass_ws_client, "presets/save", name="Evening", settings={"steepness": -1, "bogus": 1})
     preset_id = response["result"]["preset_id"]
-    assert playing.presets[-1] == {"id": preset_id, "name": "Evening", "settings": playing.presets[-1]["settings"]}
-    assert playing.presets[-1]["settings"]["steepness"] == -1 and "bogus" not in playing.presets[-1]["settings"]
+    assert playing.presets_of(playing.main_profile)[-1] == {
+        "id": preset_id,
+        "name": "Evening",
+        "settings": playing.presets_of(playing.main_profile)[-1]["settings"],
+    }
+    assert (
+        playing.presets_of(playing.main_profile)[-1]["settings"]["steepness"] == -1
+        and "bogus" not in playing.presets_of(playing.main_profile)[-1]["settings"]
+    )
     await ws(hass, hass_ws_client, "presets/save", name="Night", settings={}, preset_id=preset_id)
-    assert [preset["name"] for preset in playing.presets][-1] == "Night" and len(playing.presets) == 4
+    assert [preset["name"] for preset in playing.presets_of(playing.main_profile)][-1] == "Night" and len(
+        playing.presets_of(playing.main_profile)
+    ) == 4
     await ws(hass, hass_ws_client, "presets/delete", preset_id=preset_id)
-    assert len(playing.presets) == 3
+    assert len(playing.presets_of(playing.main_profile)) == 3
 
     response = await ws(hass, hass_ws_client, "rotation/preview", settings={"steepness": 1})
     assert response["result"]["songs"] == 2
@@ -206,10 +215,27 @@ async def test_presets_preview_and_lists(hass: HomeAssistant, playing, hass_ws_c
     assert response["result"]["rotation"] is None
 
 
-async def test_settings_need_an_admin(hass: HomeAssistant, playing, hass_ws_client, hass_admin_user) -> None:
+async def test_rating_settings_belong_to_a_profile(
+    hass: HomeAssistant, playing, hass_ws_client, hass_admin_user
+) -> None:
+    # Everybody chooses how they rate, in their own profile
+    await ws(hass, hass_ws_client, "settings/set", rating_mode="stars", favorite_threshold=100)
+    own = playing.main_profile
+    assert playing.settings_of(own)["rating_mode"] == "stars"
+    other = await hass.async_add_executor_job(playing.library.create_profile, "Lena")
+    await hass.async_add_executor_job(playing._seed_presets, other)
+    await playing._async_refresh_settings()
+    assert playing.settings_of(other)["rating_mode"] == "heart"
+
+    # An admin may act in another profile, somebody else may not
+    response = await ws(hass, hass_ws_client, "settings/set", rating_mode="stars", favorite_threshold=80, profile=other)
+    assert response["success"] and playing.settings_of(other)["favorite_threshold"] == 80
+    assert playing.settings_of(own)["favorite_threshold"] == 100
     hass_admin_user.groups = []
-    response = await ws(hass, hass_ws_client, "settings/set", rating_mode="stars", favorite_threshold=80)
+    response = await ws(hass, hass_ws_client, "settings/set", rating_mode="heart", favorite_threshold=80, profile=other)
     assert response["success"] is False and response["error"]["code"] == "unauthorized"
+    response = await ws(hass, hass_ws_client, "settings/set", rating_mode="heart", favorite_threshold=80)
+    assert response["success"] and playing.settings_of(own)["rating_mode"] == "heart"
 
 
 async def test_queue_lists_what_comes_next(

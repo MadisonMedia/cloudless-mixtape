@@ -29,11 +29,19 @@ Mixtape needs Music Assistant 2.10 or newer. It talks to Music Assistant directl
 
 ## The sensor
 
-`sensor.cloudless_mixtape_library` (the id follows your language) shows the number of songs in the library. Its attributes tell whether Mixtape is connected, when it last compared the library, how many songs carry a heart or a rating, how many rated songs are not in the library right now, and how many plays are logged.
+`sensor.cloudless_mixtape_library` (the id follows your language) shows the number of songs in the library of Music Assistant. Its attributes tell whether Mixtape is connected, when it last compared the library, how many songs carry a heart or a rating, how many rated songs are not in the library right now, and how many plays are logged.
+
+## Profiles
+
+Everybody who signs in to Home Assistant has their own profile: ratings, hearts, plays, presets, the rating settings and a library of their own. The owner of Home Assistant has the main profile. Its library and hearts are those of Music Assistant and are kept in step with it; the libraries of the other profiles live in Mixtape and never reach the provider's account. A user who only stands for a shared screen can act as an existing profile.
+
+A player plays for whoever started the music on it, otherwise for the profile set as its default, otherwise for the main profile. Plays, the player's sensor and voice commands without a person follow that profile.
+
+Mixtape keeps a change log of every rating, heart, preset, setting, link and change to a library: when, who, in which profile and where it came from, also when it came from Music Assistant or the provider. Entries are kept for a year.
 
 ## Actions
 
-All actions take a media player of Music Assistant as their target.
+All actions take a media player of Music Assistant as their target. `rate`, `set_favorite`, `start_rotation`, `set_rotation` and `export` also take a `profile` by name or id; without it they act for the person who runs them, or for whom the player plays. Only admins and automations act in another person's profile.
 
 | Action | What it does |
 | --- | --- |

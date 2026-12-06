@@ -82,6 +82,9 @@ class MusicBackend(Protocol):
     async def provider_uri(self, uri: str) -> str | None:
         """Where a library item comes from, so it can be taken into the library again later."""
 
+    async def track(self, uri: str) -> BackendTrack | None:
+        """A track with its identifiers, from the library or straight from a provider."""
+
     async def remove_from_library(self, media_type: str, item_id: str) -> None:
         """Take a track or an album out of the library, an album with its tracks."""
 

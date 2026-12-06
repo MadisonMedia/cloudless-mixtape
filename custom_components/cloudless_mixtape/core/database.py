@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -124,7 +124,112 @@ UPDATE songs SET rating = NULL WHERE rating <= 0;
 UPDATE albums SET rating = NULL WHERE rating <= 0;
 """
 
-_MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3}
+# Profiles: one person each. What a person knows about a song moves out of `songs` into
+# `profile_songs`; plays, presets and running Rotations get an owner. Everything there is
+# belongs to the first profile, the one whose account the backend's library is. Every lasting
+# change is written into `changes`, the old rating history included.
+_SCHEMA_V4 = """
+CREATE TABLE profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'ha',       -- where its people come from: Home Assistant users
+    created_at INTEGER NOT NULL
+);
+
+-- Who acts as which profile: Home Assistant user ids
+CREATE TABLE profile_users (
+    user_id TEXT PRIMARY KEY,
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE
+);
+CREATE INDEX profile_users_profile ON profile_users (profile_id);
+
+CREATE TABLE profile_settings (
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (profile_id, key)
+);
+
+-- What one person knows about a song. A row exists once there is something to know.
+CREATE TABLE profile_songs (
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    in_library INTEGER NOT NULL DEFAULT 0,
+    rating INTEGER,                          -- 10..100, NULL = not rated
+    rating_at INTEGER,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    favorite_at INTEGER,
+    added_at INTEGER,
+    added_source TEXT,
+    removed_at INTEGER,
+    PRIMARY KEY (profile_id, song_id)
+);
+CREATE INDEX profile_songs_song ON profile_songs (song_id);
+CREATE INDEX profile_songs_library ON profile_songs (profile_id, in_library);
+
+-- Every lasting change, to find and take back what went wrong
+CREATE TABLE changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    user_id TEXT,                            -- Home Assistant user, none for the backend or automations
+    profile_id INTEGER,                      -- whose data changed; kept when the profile goes
+    origin TEXT NOT NULL,                    -- card, voice, action, automation, sync, undo, legacy, ...
+    kind TEXT NOT NULL,                      -- rating, library, preset, link, setting, profile, ...
+    subject TEXT NOT NULL DEFAULT '',        -- e.g. song:12, preset:3, setting:rating_mode
+    label TEXT NOT NULL DEFAULT '',          -- what the subject was called then
+    old TEXT,                                -- JSON
+    new TEXT,                                -- JSON
+    parent_id INTEGER REFERENCES changes (id) ON DELETE CASCADE,  -- the change this one is part of
+    undone_by INTEGER
+);
+CREATE INDEX changes_at ON changes (at);
+CREATE INDEX changes_profile ON changes (profile_id, at);
+CREATE INDEX changes_subject ON changes (subject, at);
+CREATE INDEX changes_parent ON changes (parent_id);
+
+INSERT INTO profiles (id, name, source, created_at) VALUES (1, '', 'ha', CAST(strftime('%s', 'now') AS INTEGER));
+INSERT INTO settings (key, value) VALUES ('main_profile', '1')
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+
+INSERT INTO profile_settings (profile_id, key, value)
+    SELECT 1, key, value FROM settings WHERE key IN ('rating_mode', 'favorite_threshold', 'half_stars', 'presets_seeded');
+DELETE FROM settings WHERE key IN ('rating_mode', 'favorite_threshold', 'half_stars', 'presets_seeded');
+
+INSERT INTO profile_songs (profile_id, song_id, in_library, rating, rating_at, favorite, favorite_at, added_at, added_source)
+    SELECT 1, id, in_library, rating, rating_at, favorite, favorite_at, added_at, added_source FROM songs
+    WHERE in_library = 1 OR rating IS NOT NULL OR favorite = 1 OR added_at IS NOT NULL;
+
+INSERT INTO changes (at, user_id, profile_id, origin, kind, subject, label, old, new)
+    SELECT h.at, NULL, 1, 'legacy', 'rating', 'song:' || h.song_id,
+           COALESCE((SELECT json_extract(s.artists, '$[0]') || ' – ' FROM songs s WHERE s.id = h.song_id), '')
+               || COALESCE((SELECT s.title FROM songs s WHERE s.id = h.song_id), ''),
+           CASE WHEN h.previous_favorite IS NULL THEN NULL
+                ELSE json_object('rating', h.previous_rating, 'favorite', json(CASE WHEN h.previous_favorite THEN 'true' ELSE 'false' END)) END,
+           json_object('rating', h.rating, 'favorite', json(CASE WHEN h.favorite THEN 'true' ELSE 'false' END))
+    FROM (SELECT *, LAG(rating) OVER w AS previous_rating, LAG(favorite) OVER w AS previous_favorite
+          FROM rating_history WINDOW w AS (PARTITION BY song_id ORDER BY at, id)) h
+    ORDER BY h.at, h.id;
+DROP TABLE rating_history;
+
+ALTER TABLE songs DROP COLUMN rating;
+ALTER TABLE songs DROP COLUMN rating_at;
+ALTER TABLE songs DROP COLUMN favorite;
+ALTER TABLE songs DROP COLUMN favorite_at;
+ALTER TABLE songs DROP COLUMN added_at;
+ALTER TABLE songs DROP COLUMN added_source;
+
+ALTER TABLE plays ADD COLUMN profile_id INTEGER REFERENCES profiles (id) ON DELETE CASCADE;
+UPDATE plays SET profile_id = 1;
+CREATE INDEX plays_profile ON plays (profile_id, played_at);
+
+ALTER TABLE presets ADD COLUMN profile_id INTEGER REFERENCES profiles (id) ON DELETE CASCADE;
+UPDATE presets SET profile_id = 1;
+
+ALTER TABLE sessions ADD COLUMN profile_id INTEGER;
+UPDATE sessions SET profile_id = 1;
+"""
+
+_MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4}
 
 
 class DatabaseTooNew(Exception):

@@ -92,12 +92,12 @@ def test_sentences_are_understood(language: str, sentence: str, intent_name: str
 
 async def test_rate_and_favorite_by_voice(hass: HomeAssistant, manager) -> None:
     assert await say(hass, "CloudlessMixtapeRate", stars=4) == "4 Sterne für Heroes."
-    assert manager.songs["kitchen"]["rating"] == 80
+    assert manager.song_view("kitchen", manager.main_profile)["rating"] == 80
     assert await say(hass, "CloudlessMixtapeRate", language="en", stars=1) == "One star for Heroes."
     assert await say(hass, "CloudlessMixtapeFavorite") == "Heroes ist jetzt ein Favorit."
-    assert manager.songs["kitchen"]["favorite"] is True
+    assert manager.song_view("kitchen", manager.main_profile)["favorite"] is True
     assert await say(hass, "CloudlessMixtapeRate", stars=0) == "Die Bewertung von Heroes ist gelöscht."
-    assert manager.songs["kitchen"]["rating"] is None
+    assert manager.song_view("kitchen", manager.main_profile)["rating"] is None
 
     # nothing plays in the bath
     with pytest.raises(intent.IntentHandleError, match="kein Lied"):

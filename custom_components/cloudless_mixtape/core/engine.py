@@ -48,9 +48,15 @@ class Session:
     auto_items: list[str] = field(default_factory=list)  # our queue items, in queue order
     autoplay_before: bool | None = None
     moved: set[str] = field(default_factory=set)  # items we already moved up once
+    profile_id: int | None = None  # whose library, ratings and plays it draws from; None: the main profile
 
     def as_dict(self) -> dict[str, Any]:
-        return {"settings": self.settings, "preset_id": self.preset_id, "auto_items": list(self.auto_items)}
+        return {
+            "settings": self.settings,
+            "preset_id": self.preset_id,
+            "auto_items": list(self.auto_items),
+            "profile_id": self.profile_id,
+        }
 
 
 class RotationEngine:
@@ -87,6 +93,7 @@ class RotationEngine:
                 stored["preset_id"],
                 list(stored["auto_items"]),
                 stored["autoplay_before"],
+                profile_id=stored.get("profile_id"),
             )
 
     def session(self, queue_id: str) -> Session | None:
@@ -113,6 +120,7 @@ class RotationEngine:
             session.preset_id,
             session.auto_items,
             session.autoplay_before,
+            session.profile_id,
         )
 
     def _changed(self, queue_id: str) -> None:
@@ -131,8 +139,9 @@ class RotationEngine:
         settings: dict[str, Any],
         preset_id: int | None = None,
         upcoming: str = UPCOMING_AUTO,
+        profile: int | None = None,
     ) -> Session:
-        """Start Rotation. A playing song goes on.
+        """Start Rotation for a profile. A playing song goes on.
 
         On a fresh start `upcoming` decides about the songs that already wait: keep them in front,
         replace them, or (auto) keep up to QUEUE_TARGET of them and replace a longer list.
@@ -147,7 +156,7 @@ class RotationEngine:
             if queue is None:
                 raise RotationError(f"Unknown queue {queue_id}")
             previous = self._sessions.get(queue_id)
-            session = Session(queue_id, settings, preset_id)
+            session = Session(queue_id, settings, preset_id, profile_id=profile)
             session.autoplay_before = previous.autoplay_before if previous else queue.autoplay
             if previous:
                 session.auto_items = list(previous.auto_items)
@@ -176,7 +185,7 @@ class RotationEngine:
             exclude = await self._songs_in(items if playing else [])
             # Without music the first song drawn plays, and ten wait behind it
             needed = QUEUE_TARGET - len(_upcoming(queue, items)) if playing else QUEUE_TARGET + 1
-            picks = await self._draw(settings, max(needed, 2), exclude)
+            picks = await self._draw(settings, max(needed, 2), exclude, profile)
             if not picks:
                 raise RotationError("No song matches these settings")
 
@@ -202,9 +211,10 @@ class RotationEngine:
 
     async def update(self, queue_id: str, settings: dict[str, Any], preset_id: int | None = None) -> Session:
         """Change the settings of a running Rotation. Its part of the queue is drawn anew at once."""
-        if queue_id not in self._sessions:
+        session = self._sessions.get(queue_id)
+        if session is None:
             raise RotationError("Rotation is not running on this queue")
-        return await self.start(queue_id, settings, preset_id)
+        return await self.start(queue_id, settings, preset_id, profile=session.profile_id)
 
     async def stop(self, queue_id: str) -> None:
         """End Rotation. What is in the queue stays and plays out."""
@@ -307,7 +317,7 @@ class RotationEngine:
 
         if len(upcoming) < QUEUE_TARGET:
             exclude = await self._songs_in(items[max(current, 0) :])
-            picks = await self._draw(session.settings, QUEUE_TARGET - len(upcoming), exclude)
+            picks = await self._draw(session.settings, QUEUE_TARGET - len(upcoming), exclude, session.profile_id)
             if picks:
                 session.auto_items.extend(await self._enqueue(backend, session.queue_id, picks, ENQUEUE_ADD, items))
         return False
@@ -369,15 +379,23 @@ class RotationEngine:
         self._playlists[key] = (self._clock(), songs)
         return songs
 
-    async def _draw(self, settings: dict[str, Any], count: int, exclude: set[int]) -> list[Candidate]:
-        return await self._run(self._draw_blocking, settings, count, exclude, await self._allowed(settings))
+    async def _draw(
+        self, settings: dict[str, Any], count: int, exclude: set[int], profile: int | None = None
+    ) -> list[Candidate]:
+        return await self._run(self._draw_blocking, settings, count, exclude, await self._allowed(settings), profile)
 
     def _draw_blocking(
-        self, settings: dict[str, Any], count: int, exclude: set[int], allowed: set[int] | None = None
+        self,
+        settings: dict[str, Any],
+        count: int,
+        exclude: set[int],
+        allowed: set[int] | None = None,
+        profile: int | None = None,
     ) -> list[Candidate]:
         now = self._clock()
-        weighted = weigh(self._library.candidates(), settings, self._library.rating_mode, now, allowed)
-        recent = self._library.recent_plays(max(settings["repeat_tracks"], settings["artist_gap"]))
+        library = self._library
+        weighted = weigh(library.candidates(profile), settings, library.rating_mode_for(profile), now, allowed)
+        recent = library.recent_plays(max(settings["repeat_tracks"], settings["artist_gap"]), profile)
         picks = draw(weighted, count, settings, now=now, rng=self._rng, exclude=exclude, recent=recent)
         if len(picks) < count:
             # A selection smaller than the queue: songs may come again rather than the music ending
@@ -385,30 +403,38 @@ class RotationEngine:
             picks += draw(weighted, count - len(picks), settings, now=now, rng=self._rng, exclude=taken, recent=recent)
         return picks
 
-    async def preview(self, settings: dict[str, Any]) -> dict[str, Any]:
-        """What these settings do, in numbers, from the real library and listening volume."""
+    async def preview(self, settings: dict[str, Any], profile: int | None = None) -> dict[str, Any]:
+        """What these settings do for a profile, in numbers, from its real library and listening volume."""
         settings = normalize_settings(settings)
-        return await self._run(self._preview_blocking, settings, await self._allowed(settings))
+        return await self._run(self._preview_blocking, settings, await self._allowed(settings), profile)
 
-    def _preview_blocking(self, settings: dict[str, Any], allowed: set[int] | None = None) -> dict[str, Any]:
-        weighted = weigh(self._library.candidates(), settings, self._library.rating_mode, self._clock(), allowed)
-        return preview(weighted, self._library.plays_per_day())
+    def _preview_blocking(
+        self, settings: dict[str, Any], allowed: set[int] | None = None, profile: int | None = None
+    ) -> dict[str, Any]:
+        library = self._library
+        weighted = weigh(
+            library.candidates(profile), settings, library.rating_mode_for(profile), self._clock(), allowed
+        )
+        return preview(weighted, library.plays_per_day(profile=profile))
 
-    async def pick(self, settings: dict[str, Any], count: int) -> list[Candidate]:
+    async def pick(self, settings: dict[str, Any], count: int, profile: int | None = None) -> list[Candidate]:
         """Draw songs without a queue, for a playlist made from a preset."""
-        return await self._draw(normalize_settings(settings), count, set())
+        return await self._draw(normalize_settings(settings), count, set(), profile)
 
-    async def explain(self, settings: dict[str, Any], song_id: int) -> dict[str, Any] | None:
+    async def explain(
+        self, settings: dict[str, Any], song_id: int, profile: int | None = None
+    ) -> dict[str, Any] | None:
         """Why a song comes up as often as it does with these settings. None if they leave it out."""
         settings = normalize_settings(settings)
-        return await self._run(self._explain_blocking, settings, song_id, await self._allowed(settings))
+        return await self._run(self._explain_blocking, settings, song_id, await self._allowed(settings), profile)
 
     def _explain_blocking(
-        self, settings: dict[str, Any], song_id: int, allowed: set[int] | None
+        self, settings: dict[str, Any], song_id: int, allowed: set[int] | None, profile: int | None = None
     ) -> dict[str, Any] | None:
-        mode = self._library.rating_mode
-        weighted = weigh(self._library.candidates(), settings, mode, self._clock(), allowed)
-        return explain(weighted, song_id, settings, mode, self._library.plays_per_day())
+        library = self._library
+        mode = library.rating_mode_for(profile)
+        weighted = weigh(library.candidates(profile), settings, mode, self._clock(), allowed)
+        return explain(weighted, song_id, settings, mode, library.plays_per_day(profile=profile))
 
 
 def _longest_run(order: list[str], rank: dict[str, int]) -> list[str]:

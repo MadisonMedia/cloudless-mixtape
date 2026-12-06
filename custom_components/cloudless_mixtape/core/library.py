@@ -1,4 +1,9 @@
-"""Songs, how they are recognised, and their ratings.
+"""Songs, how they are recognised, and what each profile knows about them.
+
+A song is the same for everybody: title, artists, identifiers, the backend's entries. What a
+person adds, rates and plays belongs to a profile. The main profile is the one whose account the
+backend's library is: its library and hearts are kept in step with the backend, those of other
+profiles live in Mixtape only. Every lasting change is written into the change log.
 
 All methods block on the database. Call them from a worker thread.
 """
@@ -13,6 +18,8 @@ from typing import Any
 
 from .database import Database
 from .models import (
+    ORIGIN_SYNC,
+    ORIGIN_SYSTEM,
     RATING_MAX,
     RATING_MODE_HEART,
     RATING_MODE_STARS,
@@ -20,6 +27,7 @@ from .models import (
     SOURCE_BACKEND,
     SOURCE_IMPORT,
     SOURCE_SEEN,
+    Actor,
     BackendTrack,
     Candidate,
     FavoritePush,
@@ -33,6 +41,8 @@ SETTING_FAVORITE_THRESHOLD = "favorite_threshold"
 SETTING_SYNC_RUN = "sync_run"
 SETTING_LAST_SYNC = "last_sync"
 SETTING_HALF_STARS = "half_stars"
+SETTING_MAIN_PROFILE = "main_profile"
+SETTING_PRESETS_SEEDED = "presets_seeded"
 
 DEFAULT_FAVORITE_THRESHOLD = 80  # four stars
 DURATION_TOLERANCE = 2  # seconds
@@ -41,21 +51,32 @@ KIND_ISRC = "isrc"
 KIND_MBID = "mbid"
 KIND_PROVIDER = "id:"  # followed by the provider domain
 
-ORIGIN_USER = "user"
-ORIGIN_BACKEND = "backend"
-ORIGIN_MODE = "mode"
+# What a change log entry is about
+CHANGE_RATING = "rating"
+CHANGE_LIBRARY = "library"
+CHANGE_PRESET = "preset"
+CHANGE_LINK = "link"
+CHANGE_SETTING = "setting"
+CHANGE_PROFILE = "profile"
+CHANGE_PLAYLIST = "playlist"
+
+PROFILE_SOURCE_HA = "ha"
+PROFILE_NAME_MAX = 60
 
 # providers whose ids are not stable catalog ids
 _UNSTABLE_PROVIDERS = {"library", "builtin", "database"}
 
+_SYNC = Actor(origin=ORIGIN_SYNC)
+
 
 class Library:
-    """The songs Mixtape knows, in and outside the backend's library."""
+    """The songs Mixtape knows, in and outside the backend's library, and the profiles that use them."""
 
     def __init__(self, db: Database, backend: str = "music_assistant", clock: Callable[[], float] = time.time) -> None:
         self.db = db
         self.backend = backend
         self._clock = clock
+        self._main: int | None = None
 
     # ------------------------------------------------------------------ settings
 
@@ -71,15 +92,301 @@ class Library:
                 (key, json.dumps(value)),
             )
 
-    @property
-    def rating_mode(self) -> str:
-        mode = self.get_setting(SETTING_RATING_MODE, RATING_MODE_HEART)
+    def get_profile_setting(self, profile: int | None, key: str, default: Any = None) -> Any:
+        with self.db.lock:
+            row = self.db.conn.execute(
+                "SELECT value FROM profile_settings WHERE profile_id = ? AND key = ?", (self._pid(profile), key)
+            ).fetchone()
+        return default if row is None else json.loads(row["value"])
+
+    def set_profile_setting(self, profile: int | None, key: str, value: Any) -> None:
+        with self.db.transaction() as conn:
+            self._put_profile_setting(conn, self._pid(profile), key, value)
+
+    def _put_profile_setting(self, conn: sqlite3.Connection, pid: int, key: str, value: Any) -> None:
+        conn.execute(
+            """INSERT INTO profile_settings (profile_id, key, value) VALUES (?, ?, ?)
+               ON CONFLICT (profile_id, key) DO UPDATE SET value = excluded.value""",
+            (pid, key, json.dumps(value)),
+        )
+
+    def rating_mode_for(self, profile: int | None = None) -> str:
+        mode = self.get_profile_setting(profile, SETTING_RATING_MODE, RATING_MODE_HEART)
         return mode if mode in (RATING_MODE_HEART, RATING_MODE_STARS) else RATING_MODE_HEART
 
-    @property
-    def favorite_threshold(self) -> int:
-        value = self.get_setting(SETTING_FAVORITE_THRESHOLD, DEFAULT_FAVORITE_THRESHOLD)
+    def threshold_for(self, profile: int | None = None) -> int:
+        value = self.get_profile_setting(profile, SETTING_FAVORITE_THRESHOLD, DEFAULT_FAVORITE_THRESHOLD)
         return value if value in (80, 100) else DEFAULT_FAVORITE_THRESHOLD
+
+    def half_stars_for(self, profile: int | None = None) -> bool:
+        return bool(self.get_profile_setting(profile, SETTING_HALF_STARS, False))
+
+    # ------------------------------------------------------------------ profiles
+
+    @property
+    def main_profile(self) -> int:
+        """The profile whose account the backend's library is."""
+        if self._main is None:
+            self._main = int(self.get_setting(SETTING_MAIN_PROFILE, 1))
+        return self._main
+
+    def _pid(self, profile: int | None) -> int:
+        return self.main_profile if profile is None else int(profile)
+
+    def profiles(self) -> list[dict[str, Any]]:
+        """Every profile with the Home Assistant users that act as it."""
+        with self.db.lock:
+            rows = self.db.conn.execute("SELECT * FROM profiles ORDER BY id").fetchall()
+            users: dict[int, list[str]] = {}
+            for row in self.db.conn.execute("SELECT user_id, profile_id FROM profile_users ORDER BY user_id"):
+                users.setdefault(row["profile_id"], []).append(row["user_id"])
+        main = self.main_profile
+        return [
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "source": row["source"],
+                "main": row["id"] == main,
+                "users": users.get(row["id"], []),
+            }
+            for row in rows
+        ]
+
+    def profile_of_user(self, user_id: str) -> int | None:
+        with self.db.lock:
+            row = self.db.conn.execute("SELECT profile_id FROM profile_users WHERE user_id = ?", (user_id,)).fetchone()
+        return None if row is None else int(row["profile_id"])
+
+    def profile_exists(self, profile: int) -> bool:
+        with self.db.lock:
+            return self.db.conn.execute("SELECT 1 FROM profiles WHERE id = ?", (profile,)).fetchone() is not None
+
+    def ensure_user_profile(self, user_id: str, name: str) -> tuple[int, bool]:
+        """The profile of a Home Assistant user. A user seen for the first time gets one of their own.
+
+        Returns the profile and whether it is new.
+        """
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT profile_id FROM profile_users WHERE user_id = ?", (user_id,)).fetchone()
+            if row is not None:
+                return int(row["profile_id"]), False
+            pid = self._insert_profile(conn, name)
+            conn.execute("INSERT INTO profile_users (user_id, profile_id) VALUES (?, ?)", (user_id, pid))
+            self._log(
+                conn,
+                Actor(pid, user_id, ORIGIN_SYSTEM),
+                CHANGE_PROFILE,
+                f"profile:{pid}",
+                _clip(name),
+                None,
+                {"name": _clip(name), "users": [user_id]},
+            )
+            return pid, True
+
+    def create_profile(self, name: str, actor: Actor | None = None) -> int:
+        """A profile without anybody acting as it yet."""
+        actor = actor or Actor()
+        with self.db.transaction() as conn:
+            pid = self._insert_profile(conn, name)
+            self._log(conn, actor, CHANGE_PROFILE, f"profile:{pid}", _clip(name), None, {"name": _clip(name)}, pid=pid)
+            return pid
+
+    def _insert_profile(self, conn: sqlite3.Connection, name: str) -> int:
+        cursor = conn.execute(
+            "INSERT INTO profiles (name, source, created_at) VALUES (?, ?, ?)",
+            (_clip(name), PROFILE_SOURCE_HA, int(self._clock())),
+        )
+        return int(cursor.lastrowid)
+
+    def name_profile(self, profile: int, name: str, actor: Actor | None = None) -> None:
+        name = _clip(name)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT name FROM profiles WHERE id = ?", (profile,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown profile {profile}")
+            if row["name"] == name:
+                return
+            conn.execute("UPDATE profiles SET name = ? WHERE id = ?", (name, profile))
+            if actor is not None:
+                self._log(
+                    conn,
+                    actor,
+                    CHANGE_PROFILE,
+                    f"profile:{profile}",
+                    name,
+                    {"name": row["name"]},
+                    {"name": name},
+                    pid=profile,
+                )
+
+    def assign_user(self, user_id: str, profile: int, actor: Actor | None = None) -> None:
+        """Let a Home Assistant user act as a profile, e.g. the user of a shared screen as its owner."""
+        actor = actor or Actor()
+        with self.db.transaction() as conn:
+            if conn.execute("SELECT 1 FROM profiles WHERE id = ?", (profile,)).fetchone() is None:
+                raise KeyError(f"Unknown profile {profile}")
+            row = conn.execute("SELECT profile_id FROM profile_users WHERE user_id = ?", (user_id,)).fetchone()
+            before = None if row is None else int(row["profile_id"])
+            if before == profile:
+                return
+            conn.execute(
+                """INSERT INTO profile_users (user_id, profile_id) VALUES (?, ?)
+                   ON CONFLICT (user_id) DO UPDATE SET profile_id = excluded.profile_id""",
+                (user_id, profile),
+            )
+            self._log(
+                conn,
+                actor,
+                CHANGE_PROFILE,
+                f"user:{user_id}",
+                user_id,
+                {"profile": before},
+                {"profile": profile},
+                pid=profile,
+            )
+
+    def delete_profile(self, profile: int, actor: Actor | None = None) -> None:
+        """Forget a profile with everything it knows. The main profile stays."""
+        if profile == self.main_profile:
+            raise ValueError("The main profile cannot be deleted")
+        actor = actor or Actor()
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT name FROM profiles WHERE id = ?", (profile,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown profile {profile}")
+            counts = conn.execute(
+                """SELECT COALESCE(SUM(in_library), 0) AS library, COALESCE(SUM(rating IS NOT NULL), 0) AS rated,
+                   (SELECT COUNT(*) FROM plays WHERE profile_id = ?) AS plays
+                   FROM profile_songs WHERE profile_id = ?""",
+                (profile, profile),
+            ).fetchone()
+            conn.execute("DELETE FROM sessions WHERE profile_id = ?", (profile,))
+            conn.execute("DELETE FROM profiles WHERE id = ?", (profile,))
+            self._log(
+                conn,
+                actor,
+                CHANGE_PROFILE,
+                f"profile:{profile}",
+                row["name"],
+                {"name": row["name"], "library": counts["library"], "rated": counts["rated"], "plays": counts["plays"]},
+                None,
+                pid=profile,
+            )
+
+    def copy_library(self, source: int, target: int, favorites_only: bool = False, actor: Actor | None = None) -> int:
+        """Take the songs of one profile's library into another's, without ratings. Returns how many came in."""
+        actor = actor or Actor(target)
+        now = int(self._clock())
+        with self.db.transaction() as conn:
+            condition = "favorite = 1" if favorites_only else "in_library = 1"
+            added = conn.execute(
+                f"""INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
+                    SELECT ?, song_id, 1, ?, ? FROM profile_songs WHERE profile_id = ? AND {condition}
+                    ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
+                    added_at = COALESCE(profile_songs.added_at, excluded.added_at),
+                    added_source = COALESCE(profile_songs.added_source, excluded.added_source)
+                    WHERE profile_songs.in_library = 0""",
+                (target, now, SOURCE_SEEN, source),
+            ).rowcount
+            self._log(
+                conn,
+                actor,
+                CHANGE_LIBRARY,
+                f"profile:{target}",
+                "",
+                None,
+                {"copied_from": source, "favorites_only": favorites_only, "songs": added},
+                pid=target,
+            )
+            return added
+
+    # ---------------------------------------------------------------- change log
+
+    def record(
+        self,
+        actor: Actor,
+        kind: str,
+        subject: str,
+        label: str,
+        old: Any,
+        new: Any,
+        parent: int | None = None,
+    ) -> int:
+        """Write a change that happened outside the library, e.g. at the backend. Returns its entry."""
+        with self.db.transaction() as conn:
+            return self._log(conn, actor, kind, subject, label, old, new, parent)
+
+    def _log(
+        self,
+        conn: sqlite3.Connection,
+        actor: Actor,
+        kind: str,
+        subject: str,
+        label: str,
+        old: Any,
+        new: Any,
+        parent: int | None = None,
+        pid: int | None = None,
+    ) -> int:
+        cursor = conn.execute(
+            """INSERT INTO changes (at, user_id, profile_id, origin, kind, subject, label, old, new, parent_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                int(self._clock()),
+                actor.user_id,
+                pid if pid is not None else self._pid(actor.profile_id),
+                actor.origin,
+                kind,
+                subject,
+                label,
+                None if old is None else json.dumps(old, ensure_ascii=False),
+                None if new is None else json.dumps(new, ensure_ascii=False),
+                parent,
+            ),
+        )
+        return int(cursor.lastrowid)
+
+    def changes(
+        self,
+        profile: int | None = None,
+        since: int | None = None,
+        until: int | None = None,
+        kind: str | None = None,
+        limit: int = 200,
+        before_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Entries of the change log, newest first. Parts of a bigger change are counted, not listed."""
+        where = ["c.parent_id IS NULL"]
+        args: list[Any] = []
+        for condition, value in (
+            ("c.profile_id = ?", profile),
+            ("c.at >= ?", since),
+            ("c.at < ?", until),
+            ("c.kind = ?", kind),
+            ("c.id < ?", before_id),
+        ):
+            if value is not None:
+                where.append(condition)
+                args.append(value)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""SELECT c.*, (SELECT COUNT(*) FROM changes p WHERE p.parent_id = c.id) AS parts FROM changes c
+                    WHERE {" AND ".join(where)} ORDER BY c.id DESC LIMIT ?""",
+                (*args, limit),
+            ).fetchall()
+        return [_change_dict(row) for row in rows]
+
+    def change_parts(self, change_id: int) -> list[dict[str, Any]]:
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT c.*, 0 AS parts FROM changes c WHERE parent_id = ? ORDER BY id", (change_id,)
+            ).fetchall()
+        return [_change_dict(row) for row in rows]
+
+    def prune_changes(self, before: int) -> int:
+        """Forget change log entries older than a moment. Returns how many went."""
+        with self.db.transaction() as conn:
+            return conn.execute("DELETE FROM changes WHERE at < ? AND parent_id IS NULL", (before,)).rowcount
 
     # ---------------------------------------------------------------------- sync
 
@@ -90,11 +397,11 @@ class Library:
         return run
 
     def upsert_tracks(self, tracks: Iterable[BackendTrack], run: int | None = None) -> list[UpsertResult]:
-        """Take over tracks the backend reports, all in one transaction."""
+        """Take over tracks the backend reports, all in one transaction. They are the main profile's library."""
         with self.db.transaction() as conn:
             if run is None:
                 run = int(self.get_setting(SETTING_SYNC_RUN, 0))
-            threshold = self.favorite_threshold
+            threshold = self.threshold_for(None)
             return [self._upsert(conn, track, run, threshold) for track in tracks]
 
     def upsert_track(self, track: BackendTrack, run: int | None = None) -> UpsertResult:
@@ -124,6 +431,7 @@ class Library:
 
     def _upsert(self, conn: sqlite3.Connection, track: BackendTrack, run: int, threshold: int) -> UpsertResult:
         now = int(self._clock())
+        main = self.main_profile
         item_id = str(track.item_id)
         tkey, akey, alkey = title_key(track.title), artist_key(track.artists), album_key(track.album)
         identifiers = _identifiers(track)
@@ -153,11 +461,6 @@ class Library:
                 result.linked = not song["in_library"]
         song_id = result.song_id = song["id"]
 
-        added_at, added_source = song["added_at"], song["added_source"]
-        if added_at is None:
-            # The backend's own date is the best there is for a song seen for the first time
-            added_at = min(track.added_at, now) if track.added_at else now
-            added_source = SOURCE_BACKEND if track.added_at else SOURCE_SEEN
         released, released_source = song["released"], song["released_source"]
         if track.released and released_source in (None, SOURCE_BACKEND):
             released, released_source = track.released, SOURCE_BACKEND
@@ -165,7 +468,7 @@ class Library:
         conn.execute(
             """UPDATE songs SET title = ?, artists = ?, album = ?, version = ?, duration = ?, genres = ?,
                title_key = ?, artist_key = ?, album_key = ?, in_library = 1,
-               added_at = ?, added_source = ?, released = ?, released_source = ?, updated_at = ?
+               released = ?, released_source = ?, updated_at = ?
                WHERE id = ?""",
             (
                 track.title,
@@ -177,8 +480,6 @@ class Library:
                 tkey,
                 akey,
                 alkey,
-                added_at,
-                added_source,
                 released,
                 released_source,
                 now,
@@ -189,9 +490,25 @@ class Library:
             "INSERT OR IGNORE INTO identifiers (kind, value, song_id) VALUES (?, ?, ?)",
             [(kind, value, song_id) for kind, value in identifiers],
         )
+        song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+
+        # The backend's library is the main profile's
+        state = self._state(conn, main, song_id)
+        added_at, added_source = state["added_at"], state["added_source"]
+        if added_at is None:
+            # The backend's own date is the best there is for a song seen for the first time
+            added_at = min(track.added_at, now) if track.added_at else now
+            added_source = SOURCE_BACKEND if track.added_at else SOURCE_SEEN
+        conn.execute(
+            """INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
+               VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
+               added_at = excluded.added_at, added_source = excluded.added_source""",
+            (main, song_id, added_at, added_source),
+        )
 
         # Favorites: who changed since the last look?
-        ours = bool(song["favorite"])
+        ours = bool(state["favorite"])
         theirs = bool(track.favorite)
         seen = None if item is None or item["favorite_seen"] is None else bool(item["favorite_seen"])
         push_here = False
@@ -202,12 +519,12 @@ class Library:
         elif seen is None:
             # First look at this entry, e.g. after the backend was rebuilt: a favorite on either side counts
             if theirs and not ours:
-                self._apply_favorite(conn, song, True, now, ORIGIN_BACKEND, threshold)
+                self._apply_favorite(conn, main, song, True, now, _SYNC, threshold)
             push_here = ours and not theirs
             seen_now = ours or theirs
         elif theirs != seen:
             if theirs != ours:
-                self._apply_favorite(conn, song, theirs, now, ORIGIN_BACKEND, threshold)
+                self._apply_favorite(conn, main, song, theirs, now, _SYNC, threshold)
             seen_now = theirs
         else:
             push_here = ours != theirs
@@ -264,7 +581,7 @@ class Library:
         song_id = self._by_identifiers(conn, identifiers)
         if song_id is not None:
             return conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
-        # 3: by name, only among songs that are not in the library right now
+        # 3: by name, only among songs that are not in the backend's library right now
         if not tkey or not akey:
             return None
         candidates = [
@@ -277,17 +594,26 @@ class Library:
         return candidates[0] if len(candidates) == 1 else None
 
     def _refresh_in_library(self, conn: sqlite3.Connection) -> None:
+        """Whether the backend has each song, and the main profile's library with it."""
         present = "EXISTS (SELECT 1 FROM backend_items b WHERE b.song_id = songs.id AND b.present = 1)"
         conn.execute(f"UPDATE songs SET in_library = {present} WHERE in_library != {present}")
+        main = self.main_profile
+        conn.execute(
+            """UPDATE profile_songs SET in_library = 0, removed_at = ?
+               WHERE profile_id = ? AND in_library = 1 AND song_id IN (SELECT id FROM songs WHERE in_library = 0)""",
+            (int(self._clock()), main),
+        )
 
     # ------------------------------------------------------------------- ratings
 
-    def set_rating(self, song_id: int, rating: int | None, origin: str = ORIGIN_USER) -> list[FavoritePush]:
+    def set_rating(self, song_id: int, rating: int | None, actor: Actor | None = None) -> list[FavoritePush]:
         """Rate a song up to 100, or clear the rating with None. Zero clears it too.
 
         Heart and stars always agree, whatever the rating mode shows: the favorite follows the rating,
         so clearing it also clears the heart. Returns what the backend must be told.
         """
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
         if rating is not None:
             rating = min(RATING_MAX, int(rating))
             if rating <= 0:
@@ -295,17 +621,19 @@ class Library:
         now = int(self._clock())
         with self.db.transaction() as conn:
             song = self._require(conn, song_id)
-            favorite = rating is not None and rating >= self.favorite_threshold
-            self._store(conn, song, rating, favorite, now, origin)
-            return self._pushes(conn, song_id)
+            favorite = rating is not None and rating >= self.threshold_for(pid)
+            self._store(conn, pid, song, rating, favorite, now, actor)
+            return self._pushes(conn, song_id) if pid == self.main_profile else []
 
-    def set_favorite(self, song_id: int, favorite: bool, origin: str = ORIGIN_USER) -> list[FavoritePush]:
+    def set_favorite(self, song_id: int, favorite: bool, actor: Actor | None = None) -> list[FavoritePush]:
         """Set or clear the heart. The stars follow, in both rating modes."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
         now = int(self._clock())
         with self.db.transaction() as conn:
             song = self._require(conn, song_id)
-            self._apply_favorite(conn, song, bool(favorite), now, origin, self.favorite_threshold)
-            return self._pushes(conn, song_id)
+            self._apply_favorite(conn, pid, song, bool(favorite), now, actor, self.threshold_for(pid))
+            return self._pushes(conn, song_id) if pid == self.main_profile else []
 
     def favorite_push_failed(self, push: FavoritePush) -> None:
         """The backend did not take a favorite. The next comparison tries again."""
@@ -315,44 +643,92 @@ class Library:
                 (int(not push.favorite), self.backend, push.item_id),
             )
 
+    def _state(self, conn: sqlite3.Connection, pid: int, song_id: int) -> dict[str, Any]:
+        """What a profile knows about a song; empty values where it knows nothing."""
+        row = conn.execute(
+            "SELECT * FROM profile_songs WHERE profile_id = ? AND song_id = ?", (pid, song_id)
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+        return {
+            "profile_id": pid,
+            "song_id": song_id,
+            "in_library": 0,
+            "rating": None,
+            "rating_at": None,
+            "favorite": 0,
+            "favorite_at": None,
+            "added_at": None,
+            "added_source": None,
+            "removed_at": None,
+        }
+
     def _apply_favorite(
         self,
         conn: sqlite3.Connection,
+        pid: int,
         song: sqlite3.Row,
         favorite: bool,
         now: int,
-        origin: str,
+        actor: Actor,
         threshold: int,
+        parent: int | None = None,
     ) -> None:
         """A heart lifts the stars to the threshold, taking it away drops them just below."""
-        self._store(conn, song, _stars_for_heart(song["rating"], favorite, threshold), favorite, now, origin)
+        state = self._state(conn, pid, song["id"])
+        rating = _stars_for_heart(state["rating"], favorite, threshold)
+        self._store(conn, pid, song, rating, favorite, now, actor, parent, state)
 
     def _store(
-        self, conn: sqlite3.Connection, song: sqlite3.Row, rating: int | None, favorite: bool, now: int, origin: str
-    ) -> None:
-        rating_changed = rating != song["rating"]
-        favorite_changed = favorite != bool(song["favorite"])
+        self,
+        conn: sqlite3.Connection,
+        pid: int,
+        song: sqlite3.Row,
+        rating: int | None,
+        favorite: bool,
+        now: int,
+        actor: Actor,
+        parent: int | None = None,
+        state: dict[str, Any] | None = None,
+    ) -> bool:
+        """Write rating and heart of one profile, with an entry in the change log. Returns whether anything changed."""
+        if state is None:
+            state = self._state(conn, pid, song["id"])
+        rating_changed = rating != state["rating"]
+        favorite_changed = favorite != bool(state["favorite"])
         if not rating_changed and not favorite_changed:
-            return
+            return False
         conn.execute(
-            "UPDATE songs SET rating = ?, rating_at = ?, favorite = ?, favorite_at = ?, updated_at = ? WHERE id = ?",
+            """INSERT INTO profile_songs (profile_id, song_id, rating, rating_at, favorite, favorite_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT (profile_id, song_id) DO UPDATE SET rating = excluded.rating, rating_at = excluded.rating_at,
+               favorite = excluded.favorite, favorite_at = excluded.favorite_at""",
             (
-                rating,
-                now if rating_changed else song["rating_at"],
-                int(favorite),
-                now if favorite_changed else song["favorite_at"],
-                now,
+                pid,
                 song["id"],
+                rating,
+                now if rating_changed else state["rating_at"],
+                int(favorite),
+                now if favorite_changed else state["favorite_at"],
             ),
         )
-        conn.execute(
-            "INSERT INTO rating_history (song_id, at, rating, favorite, origin) VALUES (?, ?, ?, ?, ?)",
-            (song["id"], now, rating, int(favorite), origin),
+        conn.execute("UPDATE songs SET updated_at = ? WHERE id = ?", (now, song["id"]))
+        self._log(
+            conn,
+            actor,
+            CHANGE_RATING,
+            f"song:{song['id']}",
+            _song_label(song),
+            {"rating": state["rating"], "favorite": bool(state["favorite"])},
+            {"rating": rating, "favorite": favorite},
+            parent,
+            pid,
         )
+        return True
 
     def _pushes(self, conn: sqlite3.Connection, song_id: int, exclude: str | None = None) -> list[FavoritePush]:
-        """Backend entries of a song whose favorite differs from ours. They count as told."""
-        favorite = conn.execute("SELECT favorite FROM songs WHERE id = ?", (song_id,)).fetchone()["favorite"]
+        """Backend entries of a song whose favorite differs from the main profile's. They count as told."""
+        favorite = int(self._state(conn, self.main_profile, song_id)["favorite"])
         rows = conn.execute(
             """SELECT item_id FROM backend_items
                WHERE backend = ? AND song_id = ? AND present = 1 AND favorite_seen IS NOT NULL AND favorite_seen != ?""",
@@ -366,13 +742,15 @@ class Library:
         )
         return pushes
 
-    def link(self, song_id: int, target_id: int) -> list[FavoritePush]:
-        """Join a song that is not in the library with one that is: rating, heart, dates and plays move over.
+    def link(self, song_id: int, target_id: int, actor: Actor | None = None) -> list[FavoritePush]:
+        """Join a song that is not in the library with one that is: ratings, hearts, dates and plays move over.
 
-        The target keeps what it has where the moved song knows nothing. Returns what the backend must be told.
+        This happens for every profile. The target keeps what it has where the moved song knows nothing.
+        Returns what the backend must be told.
         """
         if song_id == target_id:
             raise ValueError("A song cannot be linked to itself")
+        actor = actor or Actor()
         now = int(self._clock())
         with self.db.transaction() as conn:
             source = self._require(conn, song_id)
@@ -381,49 +759,72 @@ class Library:
                 raise ValueError("Only a song outside the library can be linked")
             if not target["in_library"]:
                 raise ValueError("Songs can only be linked to one in the library")
-            rating, rating_at = target["rating"], target["rating_at"]
-            if source["rating"] is not None and (rating is None or (source["rating_at"] or 0) > (rating_at or 0)):
-                rating, rating_at = source["rating"], source["rating_at"]
-            favorite = bool(source["favorite"]) or bool(target["favorite"])
-            # Heart and stars stay in step: the newer rating leads, a heart without stars gets the threshold
-            if rating is not None:
-                favorite = rating >= self.favorite_threshold
-            elif favorite:
-                rating, rating_at = self.favorite_threshold, now
-            added_at, added_source = target["added_at"], target["added_source"]
-            if source["added_at"] is not None and (
-                added_at is None
-                or _SOURCE_RANK.get(source["added_source"], 0) > _SOURCE_RANK.get(added_source, 0)
-                or (source["added_source"] == added_source and source["added_at"] < added_at)
-            ):
-                added_at, added_source = source["added_at"], source["added_source"]
+            for row in conn.execute("SELECT * FROM profile_songs WHERE song_id = ?", (song_id,)).fetchall():
+                self._merge_profile_song(conn, row["profile_id"], dict(row), target_id, now)
             released, released_source = target["released"], target["released_source"]
             if not released and source["released"]:
                 released, released_source = source["released"], source["released_source"]
             conn.execute(
-                """UPDATE songs SET rating = ?, rating_at = ?, favorite = ?, favorite_at = ?, added_at = ?,
-                   added_source = ?, released = ?, released_source = ?, updated_at = ? WHERE id = ?""",
-                (
-                    rating,
-                    rating_at,
-                    int(favorite),
-                    now if favorite != bool(target["favorite"]) else target["favorite_at"],
-                    added_at,
-                    added_source,
-                    released,
-                    released_source,
-                    now,
-                    target_id,
-                ),
+                "UPDATE songs SET released = ?, released_source = ?, updated_at = ? WHERE id = ?",
+                (released, released_source, now, target_id),
             )
-            for table in ("identifiers", "plays", "rating_history", "backend_items"):
+            for table in ("identifiers", "plays", "backend_items"):
                 conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
-            conn.execute(
-                "INSERT INTO rating_history (song_id, at, rating, favorite, origin) VALUES (?, ?, ?, ?, ?)",
-                (target_id, now, rating, int(favorite), ORIGIN_USER),
+            # The history of the song that goes is the history of the one that stays
+            conn.execute("UPDATE changes SET subject = ? WHERE subject = ?", (f"song:{target_id}", f"song:{song_id}"))
+            self._log(
+                conn,
+                actor,
+                CHANGE_LINK,
+                f"song:{target_id}",
+                _song_label(target),
+                {"song_id": song_id, "label": _song_label(source)},
+                {"song_id": target_id},
             )
             conn.execute("DELETE FROM songs WHERE id = ?", (song_id,))
             return self._pushes(conn, target_id)
+
+    def _merge_profile_song(
+        self, conn: sqlite3.Connection, pid: int, source: dict[str, Any], target_id: int, now: int
+    ) -> None:
+        target = self._state(conn, pid, target_id)
+        threshold = self.threshold_for(pid)
+        rating, rating_at = target["rating"], target["rating_at"]
+        if source["rating"] is not None and (rating is None or (source["rating_at"] or 0) > (rating_at or 0)):
+            rating, rating_at = source["rating"], source["rating_at"]
+        favorite = bool(source["favorite"]) or bool(target["favorite"])
+        # Heart and stars stay in step: the newer rating leads, a heart without stars gets the threshold
+        if rating is not None:
+            favorite = rating >= threshold
+        elif favorite:
+            rating, rating_at = threshold, now
+        added_at, added_source = target["added_at"], target["added_source"]
+        if source["added_at"] is not None and (
+            added_at is None
+            or _SOURCE_RANK.get(source["added_source"], 0) > _SOURCE_RANK.get(added_source, 0)
+            or (source["added_source"] == added_source and source["added_at"] < added_at)
+        ):
+            added_at, added_source = source["added_at"], source["added_source"]
+        conn.execute(
+            """INSERT INTO profile_songs (profile_id, song_id, in_library, rating, rating_at, favorite, favorite_at,
+               added_at, added_source, removed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = excluded.in_library,
+               rating = excluded.rating, rating_at = excluded.rating_at, favorite = excluded.favorite,
+               favorite_at = excluded.favorite_at, added_at = excluded.added_at, added_source = excluded.added_source,
+               removed_at = excluded.removed_at""",
+            (
+                pid,
+                target_id,
+                int(bool(target["in_library"]) or bool(source["in_library"])),
+                rating,
+                rating_at,
+                int(favorite),
+                now if favorite != bool(target["favorite"]) else target["favorite_at"],
+                added_at,
+                added_source,
+                None if target["in_library"] or source["in_library"] else target["removed_at"],
+            ),
+        )
 
     def _require(self, conn: sqlite3.Connection, song_id: int) -> sqlite3.Row:
         song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
@@ -431,12 +832,86 @@ class Library:
             raise KeyError(f"Unknown song {song_id}")
         return song
 
+    # ------------------------------------------------------------ own libraries
+
+    def set_in_library(self, song_id: int, in_library: bool, actor: Actor | None = None) -> bool:
+        """Put a song into a profile's own library or take it out. Returns whether that changed anything.
+
+        Only for profiles whose library is not the backend's: the backend tells what is in the main library.
+        """
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        if pid == self.main_profile:
+            raise ValueError("The main library is the backend's")
+        now = int(self._clock())
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            state = self._state(conn, pid, song_id)
+            if bool(state["in_library"]) == in_library:
+                return False
+            if in_library:
+                conn.execute(
+                    """INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
+                       VALUES (?, ?, 1, ?, ?)
+                       ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
+                       added_at = COALESCE(profile_songs.added_at, excluded.added_at),
+                       added_source = COALESCE(profile_songs.added_source, excluded.added_source)""",
+                    (pid, song_id, now, SOURCE_SEEN),
+                )
+            else:
+                conn.execute(
+                    "UPDATE profile_songs SET in_library = 0, removed_at = ? WHERE profile_id = ? AND song_id = ?",
+                    (now, pid, song_id),
+                )
+            self._log(
+                conn,
+                actor,
+                CHANGE_LIBRARY,
+                f"song:{song_id}",
+                _song_label(song),
+                {"in_library": bool(state["in_library"])},
+                {"in_library": in_library},
+                pid=pid,
+            )
+            return True
+
     # -------------------------------------------------------------------- lookup
 
-    def get_song(self, song_id: int) -> dict[str, Any] | None:
+    def get_song(self, song_id: int, profile: int | None = None) -> dict[str, Any] | None:
+        """A song with what a profile knows about it. `in_library` is the profile's, `in_backend` the backend's."""
+        pid = self._pid(profile)
         with self.db.lock:
             row = self.db.conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
-        return None if row is None else _song_dict(row)
+            if row is None:
+                return None
+            state = self._state(self.db.conn, pid, song_id)
+        return _song_dict(row, state)
+
+    def song_states(self, song_ids: Iterable[int], profiles: Iterable[int]) -> dict[tuple[int, int], dict[str, Any]]:
+        """Rating, heart and library of some songs for some profiles, by (profile, song)."""
+        song_ids, profiles = list(dict.fromkeys(song_ids)), list(dict.fromkeys(profiles))
+        found: dict[tuple[int, int], dict[str, Any]] = {
+            (pid, song_id): {"rating": None, "favorite": False, "in_library": False}
+            for pid in profiles
+            for song_id in song_ids
+        }
+        if not song_ids or not profiles:
+            return found
+        with self.db.lock:
+            for chunk in _chunks(song_ids):
+                marks = ",".join("?" * len(chunk))
+                pmarks = ",".join("?" * len(profiles))
+                for row in self.db.conn.execute(
+                    f"""SELECT profile_id, song_id, rating, favorite, in_library FROM profile_songs
+                        WHERE song_id IN ({marks}) AND profile_id IN ({pmarks})""",
+                    (*chunk, *profiles),
+                ):
+                    found[(row["profile_id"], row["song_id"])] = {
+                        "rating": row["rating"],
+                        "favorite": bool(row["favorite"]),
+                        "in_library": bool(row["in_library"]),
+                    }
+        return found
 
     def song_for_uri(self, uri: str) -> int | None:
         """The song behind a backend URI such as library://track/12 or apple_music://track/abc."""
@@ -466,25 +941,33 @@ class Library:
         return [str(row["item_id"]) for row in rows]
 
     def unlinked(self, limit: int = 200) -> list[dict[str, Any]]:
-        """Songs with a rating, a heart or an import date that are not in the library."""
+        """Songs with a rating, a heart or an import date of the main profile that the backend no longer has."""
+        main = self.main_profile
         with self.db.lock:
             rows = self.db.conn.execute(
-                f"SELECT * FROM songs WHERE {_UNLINKED} ORDER BY artist_key, title_key LIMIT ?", (limit,)
+                f"""SELECT s.*, ps.rating, ps.rating_at, ps.favorite, ps.favorite_at, ps.added_at, ps.added_source,
+                    ps.in_library AS profile_library, ps.removed_at
+                    FROM songs s JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
+                    WHERE {_UNLINKED} ORDER BY s.artist_key, s.title_key LIMIT ?""",
+                (main, limit),
             ).fetchall()
-        return [_song_dict(row) for row in rows]
+        return [_joined_song_dict(row) for row in rows]
 
     def stats(self) -> LibraryStats:
+        """Numbers of the backend's library, which is the main profile's."""
+        main = self.main_profile
         with self.db.lock:
-            row = self.db.conn.execute(
-                f"""SELECT COUNT(*) AS songs,
-                    COALESCE(SUM(in_library), 0) AS in_library,
-                    COALESCE(SUM(favorite), 0) AS favorites,
-                    COALESCE(SUM(rating IS NOT NULL), 0) AS rated,
+            conn = self.db.conn
+            songs, in_backend = conn.execute("SELECT COUNT(*), COALESCE(SUM(in_library), 0) FROM songs").fetchone()
+            row = conn.execute(
+                f"""SELECT COALESCE(SUM(ps.favorite), 0) AS favorites,
+                    COALESCE(SUM(ps.rating IS NOT NULL), 0) AS rated,
                     COALESCE(SUM({_UNLINKED}), 0) AS unlinked
-                    FROM songs"""
+                    FROM profile_songs ps JOIN songs s ON s.id = ps.song_id WHERE ps.profile_id = ?""",
+                (main,),
             ).fetchone()
-            plays = self.db.conn.execute("SELECT COUNT(*) FROM plays").fetchone()[0]
-        return LibraryStats(row["songs"], row["in_library"], row["favorites"], row["rated"], row["unlinked"], plays)
+            plays = conn.execute("SELECT COUNT(*) FROM plays WHERE profile_id = ?", (main,)).fetchone()[0]
+        return LibraryStats(songs, in_backend, row["favorites"], row["rated"], row["unlinked"], plays)
 
     def song_for_track(self, track: BackendTrack, create: bool = False) -> int | None:
         """The song behind any track, also one outside the library.
@@ -533,11 +1016,12 @@ class Library:
                 )
             return song_id
 
-    def lookup(self, uris: Iterable[str]) -> dict[str, dict[str, Any]]:
-        """Rating and heart for a list of backend URIs, for rows in a queue or a library view.
+    def lookup(self, uris: Iterable[str], profile: int | None = None) -> dict[str, dict[str, Any]]:
+        """Rating, heart and library of one profile for a list of backend URIs, for rows in a queue or a list.
 
         A few queries for the whole list, however long it is.
         """
+        pid = self._pid(profile)
         by_item: dict[str, list[str]] = {}  # library item id -> URIs
         by_identifier: dict[tuple[str, str], list[str]] = {}  # (kind, value) -> URIs
         for uri in dict.fromkeys(uris):
@@ -574,7 +1058,11 @@ class Library:
             for chunk in _chunks(list(set(songs.values()))):
                 marks = ",".join("?" * len(chunk))
                 for row in conn.execute(
-                    f"SELECT id, rating, favorite, in_library FROM songs WHERE id IN ({marks})", chunk
+                    f"""SELECT s.id, ps.rating, COALESCE(ps.favorite, 0) AS favorite,
+                        COALESCE(ps.in_library, 0) AS in_library
+                        FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
+                        WHERE s.id IN ({marks})""",
+                    (pid, *chunk),
                 ):
                     details[row["id"]] = row
         found: dict[str, dict[str, Any]] = {}
@@ -591,54 +1079,74 @@ class Library:
 
     # -------------------------------------------------------------- rating mode
 
-    def rating_mode_changes(self, mode: str, threshold: int) -> int:
+    def rating_mode_changes(self, mode: str, threshold: int, profile: int | None = None) -> int:
         """How many songs would get heart and stars brought into line. No rating is lost either way.
 
         Heart and stars agree in both modes, so this only finds what older versions left behind
         or what a new threshold puts on the other side.
         """
+        pid = self._pid(profile)
         with self.db.lock:
-            return len(self._mismatches(self.db.conn, threshold, self.favorite_threshold))
+            return len(self._mismatches(self.db.conn, pid, threshold, self.threshold_for(pid)))
 
-    def set_rating_mode(self, mode: str, threshold: int) -> list[FavoritePush]:
-        """Choose hearts or stars. The mode only changes what the card shows and how Rotation weighs.
+    def set_rating_mode(
+        self, mode: str, threshold: int, actor: Actor | None = None, half_stars: bool | None = None
+    ) -> list[FavoritePush]:
+        """Choose hearts or stars for a profile. The mode only changes what the card shows and how Rotation weighs.
 
         Songs whose heart and stars disagree are brought into line: if the heart changed last,
         the stars follow it, otherwise the heart follows the stars. With a new threshold the stars lead.
-        Unrated favorites get the threshold.
+        Unrated favorites get the threshold. It is one entry in the change log, with the songs as its parts.
         """
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
         mode = mode if mode in (RATING_MODE_HEART, RATING_MODE_STARS) else RATING_MODE_HEART
         threshold = threshold if threshold in (80, 100) else DEFAULT_FAVORITE_THRESHOLD
         now = int(self._clock())
         pushes: list[FavoritePush] = []
         with self.db.transaction() as conn:
-            previous = self.favorite_threshold
-            self.set_setting(SETTING_RATING_MODE, mode)
-            self.set_setting(SETTING_FAVORITE_THRESHOLD, threshold)
-            for song, rating, favorite in self._mismatches(conn, threshold, previous):
-                self._store(conn, song, rating, favorite, now, ORIGIN_MODE)
-                pushes.extend(self._pushes(conn, song["id"]))
+            previous = self.threshold_for(pid)
+            old = {"rating_mode": self.rating_mode_for(pid), "favorite_threshold": previous}
+            new = {"rating_mode": mode, "favorite_threshold": threshold}
+            if half_stars is not None:
+                old["half_stars"] = self.half_stars_for(pid)
+                new["half_stars"] = bool(half_stars)
+            mismatches = self._mismatches(conn, pid, threshold, previous)
+            if old == new and not mismatches:
+                return []
+            group = self._log(conn, actor, CHANGE_SETTING, "setting:rating", "", old, new, pid=pid)
+            self._put_profile_setting(conn, pid, SETTING_RATING_MODE, mode)
+            self._put_profile_setting(conn, pid, SETTING_FAVORITE_THRESHOLD, threshold)
+            if half_stars is not None:
+                self._put_profile_setting(conn, pid, SETTING_HALF_STARS, bool(half_stars))
+            for song, rating, favorite in mismatches:
+                self._store(conn, pid, song, rating, favorite, now, actor, group)
+                if pid == self.main_profile:
+                    pushes.extend(self._pushes(conn, song["id"]))
         return pushes
 
     def _mismatches(
-        self, conn: sqlite3.Connection, threshold: int, previous: int
+        self, conn: sqlite3.Connection, pid: int, threshold: int, previous: int
     ) -> list[tuple[sqlite3.Row, int | None, bool]]:
         """Songs whose heart and stars disagree at this threshold, each with the rating and heart it gets."""
         rows = conn.execute(
-            """SELECT * FROM songs WHERE (rating IS NOT NULL AND favorite != (rating >= ?))
-               OR (rating IS NULL AND favorite = 1)""",
-            (threshold,),
+            """SELECT s.*, ps.rating AS p_rating, ps.rating_at AS p_rating_at, ps.favorite AS p_favorite,
+               ps.favorite_at AS p_favorite_at
+               FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+               WHERE ps.profile_id = ? AND ((ps.rating IS NOT NULL AND ps.favorite != (ps.rating >= ?))
+               OR (ps.rating IS NULL AND ps.favorite = 1))""",
+            (pid, threshold),
         ).fetchall()
         result: list[tuple[sqlite3.Row, int | None, bool]] = []
         for song in rows:
-            favorite = bool(song["favorite"])
-            rating = song["rating"]
+            favorite = bool(song["p_favorite"])
+            rating = song["p_rating"]
             if rating is None:
                 result.append((song, threshold, True))
                 continue
             # Songs that agreed at the old threshold only moved because the threshold did: the stars lead
             agreed_before = favorite == (rating >= previous)
-            heart_newer = (song["favorite_at"] or 0) > (song["rating_at"] or 0)
+            heart_newer = (song["p_favorite_at"] or 0) > (song["p_rating_at"] or 0)
             if heart_newer and not (agreed_before and threshold != previous):
                 result.append((song, _stars_for_heart(rating, favorite, threshold), favorite))
             else:
@@ -647,20 +1155,28 @@ class Library:
 
     # ------------------------------------------------------------------ rotation
 
-    def candidates(self) -> list[Candidate]:
-        """All songs of the library with what Rotation needs to weigh them."""
+    def candidates(self, profile: int | None = None) -> list[Candidate]:
+        """All songs of a profile's library with what Rotation needs to weigh them.
+
+        A song the backend has plays from there; one only a profile has plays from a provider's catalog.
+        """
+        pid = self._pid(profile)
         with self.db.lock:
             rows = self.db.conn.execute(
-                """SELECT s.id, s.artist_key, s.rating, s.favorite, s.added_at, s.released, s.genres,
-                   (SELECT MIN(b.uri) FROM backend_items b INDEXED BY backend_items_song
-                    WHERE b.song_id = s.id AND b.backend = ? AND b.present = 1) AS uri,
+                """SELECT s.id, s.artist_key, ps.rating, ps.favorite, ps.added_at, s.released, s.genres,
+                   COALESCE(
+                       (SELECT MIN(b.uri) FROM backend_items b INDEXED BY backend_items_song
+                        WHERE b.song_id = s.id AND b.backend = ? AND b.present = 1),
+                       (SELECT substr(i.kind, 4) || '://track/' || i.value FROM identifiers i
+                        INDEXED BY identifiers_song WHERE i.song_id = s.id AND i.kind LIKE 'id:%'
+                        ORDER BY i.kind LIMIT 1)) AS uri,
                    COALESCE(p.completed, 0) AS completed, p.last_played, COALESCE(p.skipped, 0) AS skipped
-                   FROM songs s
+                   FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
                    LEFT JOIN (SELECT song_id, SUM(completed) AS completed, MAX(played_at) AS last_played,
                                      SUM(1 - completed) AS skipped
-                              FROM plays GROUP BY song_id) p ON p.song_id = s.id
-                   WHERE s.in_library = 1""",
-                (self.backend,),
+                              FROM plays WHERE profile_id = ? GROUP BY song_id) p ON p.song_id = s.id
+                   WHERE ps.profile_id = ? AND ps.in_library = 1""",
+                (self.backend, pid, pid),
             ).fetchall()
         return [
             Candidate(
@@ -680,33 +1196,35 @@ class Library:
             if row["uri"]
         ]
 
-    def recent_plays(self, limit: int) -> list[tuple[int, str]]:
-        """The last played songs, newest first, as (song id, artist key)."""
+    def recent_plays(self, limit: int, profile: int | None = None) -> list[tuple[int, str]]:
+        """The last songs a profile played, newest first, as (song id, artist key)."""
         if limit <= 0:
             return []
         with self.db.lock:
             rows = self.db.conn.execute(
                 """SELECT p.song_id, s.artist_key FROM plays p JOIN songs s ON s.id = p.song_id
-                   WHERE p.origin = 'live' ORDER BY p.played_at DESC, p.id DESC LIMIT ?""",
-                (limit,),
+                   WHERE p.origin = 'live' AND p.profile_id = ? ORDER BY p.played_at DESC, p.id DESC LIMIT ?""",
+                (self._pid(profile), limit),
             ).fetchall()
         return [(row["song_id"], row["artist_key"]) for row in rows]
 
-    def plays_per_day(self, days: int = 30, default: float = 30.0) -> float:
-        """How many songs a day were heard lately."""
+    def plays_per_day(self, days: int = 30, default: float = 30.0, profile: int | None = None) -> float:
+        """How many songs a day a profile heard lately."""
         now = int(self._clock())
         with self.db.lock:
             row = self.db.conn.execute(
-                "SELECT COUNT(*) AS plays, MIN(played_at) AS first FROM plays WHERE origin = 'live' AND played_at >= ?",
-                (now - days * 86400,),
+                """SELECT COUNT(*) AS plays, MIN(played_at) AS first FROM plays
+                   WHERE origin = 'live' AND played_at >= ? AND profile_id = ?""",
+                (now - days * 86400, self._pid(profile)),
             ).fetchone()
         if not row["plays"] or row["first"] is None:
             return default
         span = max(1.0, (now - row["first"]) / 86400)
         return row["plays"] / span
 
-    def statistics(self, top: int = 10) -> dict[str, Any]:
-        """Numbers about the library and what was heard."""
+    def statistics(self, top: int = 10, profile: int | None = None) -> dict[str, Any]:
+        """Numbers about a profile's library and what it heard."""
+        pid = self._pid(profile)
         now = int(self._clock())
         month = now - 30 * 86400
 
@@ -724,44 +1242,51 @@ class Library:
                 for row in rows
             ]
 
-        played = """SELECT s.id, s.title, s.artists, s.rating, s.favorite, COUNT(p.id) AS plays,
-                    MAX(p.played_at) AS last_played FROM plays p JOIN songs s ON s.id = p.song_id
-                    WHERE p.completed = 1 AND p.played_at >= ? GROUP BY s.id
+        played = """SELECT s.id, s.title, s.artists, ps.rating, COALESCE(ps.favorite, 0) AS favorite,
+                    COUNT(p.id) AS plays, MAX(p.played_at) AS last_played
+                    FROM plays p JOIN songs s ON s.id = p.song_id
+                    LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = p.profile_id
+                    WHERE p.profile_id = ? AND p.completed = 1 AND p.played_at >= ? GROUP BY s.id
                     ORDER BY plays DESC, last_played DESC LIMIT ?"""
         with self.db.lock:
             conn = self.db.conn
             totals = conn.execute(
                 """SELECT COUNT(*) AS songs, COALESCE(SUM(rating IS NOT NULL), 0) AS rated,
-                   COALESCE(SUM(favorite), 0) AS favorites FROM songs WHERE in_library = 1"""
+                   COALESCE(SUM(favorite), 0) AS favorites FROM profile_songs WHERE profile_id = ? AND in_library = 1""",
+                (pid,),
             ).fetchone()
             heard = conn.execute(
                 """SELECT COUNT(*) AS plays, COALESCE(SUM(completed), 0) AS completed,
-                   COALESCE(SUM(seconds), 0) AS seconds, COUNT(DISTINCT song_id) AS songs FROM plays"""
+                   COALESCE(SUM(seconds), 0) AS seconds, COUNT(DISTINCT song_id) AS songs FROM plays
+                   WHERE profile_id = ?""",
+                (pid,),
             ).fetchone()
             ratings = {
                 row["stars"]: row["songs"]
                 for row in conn.execute(
-                    """SELECT (rating + 10) / 20 AS stars, COUNT(*) AS songs FROM songs
-                       WHERE in_library = 1 AND rating IS NOT NULL GROUP BY stars"""
+                    """SELECT (rating + 10) / 20 AS stars, COUNT(*) AS songs FROM profile_songs
+                       WHERE profile_id = ? AND in_library = 1 AND rating IS NOT NULL GROUP BY stars""",
+                    (pid,),
                 )
             }
             days = {
                 row["day"]: row["plays"]
                 for row in conn.execute(
                     """SELECT (? - played_at) / 86400 AS day, COUNT(*) AS plays FROM plays
-                       WHERE played_at >= ? GROUP BY day""",
-                    (now, now - 14 * 86400),
+                       WHERE profile_id = ? AND played_at >= ? GROUP BY day""",
+                    (now, pid, now - 14 * 86400),
                 )
             }
-            top_month = songs(conn.execute(played, (month, top)))
-            top_ever = songs(conn.execute(played, (0, top)))
+            top_month = songs(conn.execute(played, (pid, month, top)))
+            top_ever = songs(conn.execute(played, (pid, 0, top)))
             forgotten = songs(
                 conn.execute(
-                    """SELECT s.id, s.title, s.artists, s.rating, s.favorite, COUNT(p.id) AS plays,
-                       MAX(p.played_at) AS last_played FROM songs s LEFT JOIN plays p ON p.song_id = s.id
-                       WHERE s.in_library = 1 AND (s.favorite = 1 OR s.rating >= 80) GROUP BY s.id
-                       HAVING plays > 0 ORDER BY last_played ASC LIMIT ?""",
-                    (top,),
+                    """SELECT s.id, s.title, s.artists, ps.rating, ps.favorite, COUNT(p.id) AS plays,
+                       MAX(p.played_at) AS last_played FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                       LEFT JOIN plays p ON p.song_id = s.id AND p.profile_id = ps.profile_id
+                       WHERE ps.profile_id = ? AND ps.in_library = 1 AND (ps.favorite = 1 OR ps.rating >= 80)
+                       GROUP BY s.id HAVING plays > 0 ORDER BY last_played ASC LIMIT ?""",
+                    (pid, top),
                 )
             )
         return {
@@ -779,8 +1304,9 @@ class Library:
             "forgotten": forgotten,
         }
 
-    def export_songs(self) -> list[dict[str, Any]]:
-        """Every song with its ratings, dates, identifiers and play counts, for a file outside Mixtape."""
+    def export_songs(self, profile: int | None = None) -> list[dict[str, Any]]:
+        """Every song a profile knows, with ratings, dates, identifiers and play counts, for a file outside Mixtape."""
+        pid = self._pid(profile)
         with self.db.lock:
             conn = self.db.conn
             identifiers: dict[int, dict[str, list[str]]] = {}
@@ -790,10 +1316,17 @@ class Library:
                 row["song_id"]: row
                 for row in conn.execute(
                     "SELECT song_id, COUNT(*) AS plays, SUM(completed) AS completed, MAX(played_at) AS last_played"
-                    " FROM plays GROUP BY song_id"
+                    " FROM plays WHERE profile_id = ? GROUP BY song_id",
+                    (pid,),
                 )
             }
-            songs = conn.execute("SELECT * FROM songs ORDER BY artists, title, id").fetchall()
+            songs = conn.execute(
+                """SELECT s.*, ps.rating, ps.rating_at, ps.favorite, ps.favorite_at, ps.added_at, ps.added_source,
+                   ps.in_library AS profile_library, ps.removed_at
+                   FROM profile_songs ps JOIN songs s ON s.id = ps.song_id WHERE ps.profile_id = ?
+                   ORDER BY s.artists, s.title, s.id""",
+                (pid,),
+            ).fetchall()
         result = []
         for song in songs:
             played = plays.get(song["id"])
@@ -804,7 +1337,7 @@ class Library:
                     "artists": json.loads(song["artists"]),
                     "album": song["album"],
                     "duration": song["duration"],
-                    "in_library": bool(song["in_library"]),
+                    "in_library": bool(song["profile_library"]),
                     "rating": song["rating"],
                     "rating_at": song["rating_at"],
                     "favorite": bool(song["favorite"]),
@@ -820,45 +1353,91 @@ class Library:
             )
         return result
 
-    def genres(self) -> list[str]:
-        """All genres of the library."""
+    def genres(self, profile: int | None = None) -> list[str]:
+        """All genres of a profile's library."""
         with self.db.lock:
-            rows = self.db.conn.execute("SELECT DISTINCT genres FROM songs WHERE in_library = 1").fetchall()
+            rows = self.db.conn.execute(
+                """SELECT DISTINCT s.genres FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                   WHERE ps.profile_id = ? AND ps.in_library = 1""",
+                (self._pid(profile),),
+            ).fetchall()
         return sorted({genre for row in rows for genre in json.loads(row["genres"])}, key=str.casefold)
 
     # ------------------------------------------------------------------- presets
 
-    def presets(self) -> list[dict[str, Any]]:
+    def presets(self, profile: int | None = None) -> list[dict[str, Any]]:
         with self.db.lock:
-            rows = self.db.conn.execute("SELECT * FROM presets ORDER BY position, id").fetchall()
+            rows = self.db.conn.execute(
+                "SELECT * FROM presets WHERE profile_id = ? ORDER BY position, id", (self._pid(profile),)
+            ).fetchall()
         return [{"id": row["id"], "name": row["name"], "settings": json.loads(row["settings"])} for row in rows]
 
-    def get_preset(self, preset: int | str) -> dict[str, Any] | None:
-        """A preset by id or by name."""
+    def get_preset(self, preset: int | str, profile: int | None = None) -> dict[str, Any] | None:
+        """A preset of a profile by id or by name."""
         wanted = str(preset).strip().casefold()
-        for entry in self.presets():
+        for entry in self.presets(profile):
             if str(entry["id"]) == wanted or entry["name"].casefold() == wanted:
                 return entry
         return None
 
-    def save_preset(self, name: str, settings: dict[str, Any], preset_id: int | None = None) -> int:
+    def save_preset(
+        self, name: str, settings: dict[str, Any], preset_id: int | None = None, actor: Actor | None = None
+    ) -> int:
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
         with self.db.transaction() as conn:
             if preset_id is not None:
-                updated = conn.execute(
-                    "UPDATE presets SET name = ?, settings = ? WHERE id = ?", (name, json.dumps(settings), preset_id)
-                ).rowcount
-                if updated:
+                before = conn.execute(
+                    "SELECT * FROM presets WHERE id = ? AND profile_id = ?", (preset_id, pid)
+                ).fetchone()
+                if before is not None:
+                    conn.execute(
+                        "UPDATE presets SET name = ?, settings = ? WHERE id = ?",
+                        (name, json.dumps(settings), preset_id),
+                    )
+                    old = {"name": before["name"], "settings": json.loads(before["settings"])}
+                    new = {"name": name, "settings": settings}
+                    if old != new:
+                        self._log(conn, actor, CHANGE_PRESET, f"preset:{preset_id}", name, old, new, pid=pid)
                     return preset_id
-            position = conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM presets").fetchone()[0]
+            position = conn.execute(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM presets WHERE profile_id = ?", (pid,)
+            ).fetchone()[0]
             cursor = conn.execute(
-                "INSERT INTO presets (name, settings, position) VALUES (?, ?, ?)",
-                (name, json.dumps(settings), position),
+                "INSERT INTO presets (name, settings, position, profile_id) VALUES (?, ?, ?, ?)",
+                (name, json.dumps(settings), position, pid),
             )
-            return int(cursor.lastrowid)
+            created = int(cursor.lastrowid)
+            self._log(
+                conn,
+                actor,
+                CHANGE_PRESET,
+                f"preset:{created}",
+                name,
+                None,
+                {"name": name, "settings": settings, "position": position},
+                pid=pid,
+            )
+            return created
 
-    def delete_preset(self, preset_id: int) -> None:
+    def delete_preset(self, preset_id: int, actor: Actor | None = None) -> None:
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
         with self.db.transaction() as conn:
+            before = conn.execute("SELECT * FROM presets WHERE id = ? AND profile_id = ?", (preset_id, pid)).fetchone()
+            if before is None:
+                return
             conn.execute("DELETE FROM presets WHERE id = ?", (preset_id,))
+            self._log(
+                conn,
+                actor,
+                CHANGE_PRESET,
+                f"preset:{preset_id}",
+                before["name"],
+                {"name": before["name"], "settings": json.loads(before["settings"]), "position": before["position"]},
+                None,
+                pid=pid,
+            )
 
     # ------------------------------------------------------------------ sessions
 
@@ -873,6 +1452,7 @@ class Library:
                 "auto_items": json.loads(row["auto_items"]),
                 "autoplay_before": None if row["autoplay_before"] is None else bool(row["autoplay_before"]),
                 "started_at": row["started_at"],
+                "profile_id": row["profile_id"] if row["profile_id"] is not None else self.main_profile,
             }
             for row in rows
         ]
@@ -884,13 +1464,15 @@ class Library:
         preset_id: int | None,
         auto_items: list[str],
         autoplay_before: bool | None,
+        profile: int | None = None,
     ) -> None:
         with self.db.transaction() as conn:
             conn.execute(
-                """INSERT INTO sessions (queue_id, settings, preset_id, auto_items, autoplay_before, started_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO sessions (queue_id, settings, preset_id, auto_items, autoplay_before, started_at,
+                   profile_id) VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (queue_id) DO UPDATE SET settings = excluded.settings, preset_id = excluded.preset_id,
-                   auto_items = excluded.auto_items, autoplay_before = excluded.autoplay_before""",
+                   auto_items = excluded.auto_items, autoplay_before = excluded.autoplay_before,
+                   profile_id = excluded.profile_id""",
                 (
                     queue_id,
                     json.dumps(settings),
@@ -898,6 +1480,7 @@ class Library:
                     json.dumps(auto_items),
                     None if autoplay_before is None else int(autoplay_before),
                     int(self._clock()),
+                    self._pid(profile),
                 ),
             )
 
@@ -912,19 +1495,28 @@ class Library:
     # --------------------------------------------------------------------- plays
 
     def add_play(
-        self, song_id: int, played_at: int, player: str, seconds: int, completed: bool, origin: str = "live"
+        self,
+        song_id: int,
+        played_at: int,
+        player: str,
+        seconds: int,
+        completed: bool,
+        origin: str = "live",
+        profile: int | None = None,
     ) -> None:
         with self.db.transaction() as conn:
             conn.execute(
-                "INSERT INTO plays (song_id, played_at, player, seconds, completed, origin) VALUES (?, ?, ?, ?, ?, ?)",
-                (song_id, int(played_at), player, int(seconds), int(completed), origin),
+                """INSERT INTO plays (song_id, played_at, player, seconds, completed, origin, profile_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (song_id, int(played_at), player, int(seconds), int(completed), origin, self._pid(profile)),
             )
 
 
 # Where an added date comes from, the better first
 _SOURCE_RANK = {SOURCE_IMPORT: 3, SOURCE_BACKEND: 2, SOURCE_SEEN: 1}
 
-_UNLINKED = "(in_library = 0 AND (rating IS NOT NULL OR favorite = 1 OR added_source = 'apple'))"
+# Songs the backend no longer has, with something of the main profile worth keeping (needs s. and ps.)
+_UNLINKED = "(s.in_library = 0 AND (ps.rating IS NOT NULL OR ps.favorite = 1 OR ps.added_source = 'apple'))"
 
 
 def _identifiers(track: BackendTrack) -> list[tuple[str, str]]:
@@ -945,13 +1537,63 @@ def _durations_match(known: int, reported: int) -> bool:
     return abs(int(known) - int(reported)) <= DURATION_TOLERANCE
 
 
-def _song_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _song_dict(row: sqlite3.Row, state: dict[str, Any]) -> dict[str, Any]:
     song = dict(row)
     song["artists"] = json.loads(song["artists"])
     song["genres"] = json.loads(song["genres"])
-    song["in_library"] = bool(song["in_library"])
+    song["in_backend"] = bool(song["in_library"])
+    song["in_library"] = bool(state["in_library"])
+    song["rating"] = state["rating"]
+    song["rating_at"] = state["rating_at"]
+    song["favorite"] = bool(state["favorite"])
+    song["favorite_at"] = state["favorite_at"]
+    song["added_at"] = state["added_at"]
+    song["added_source"] = state["added_source"]
+    song["removed_at"] = state["removed_at"]
+    return song
+
+
+def _joined_song_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """A song read together with one profile's row (columns of profile_songs joined in)."""
+    song = dict(row)
+    song["artists"] = json.loads(song["artists"])
+    song["genres"] = json.loads(song["genres"])
+    song["in_backend"] = bool(song["in_library"])
+    song["in_library"] = bool(song.pop("profile_library") or 0)
     song["favorite"] = bool(song["favorite"])
     return song
+
+
+def _change_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "at": row["at"],
+        "user_id": row["user_id"],
+        "profile_id": row["profile_id"],
+        "origin": row["origin"],
+        "kind": row["kind"],
+        "subject": row["subject"],
+        "label": row["label"],
+        "old": None if row["old"] is None else json.loads(row["old"]),
+        "new": None if row["new"] is None else json.loads(row["new"]),
+        "parent_id": row["parent_id"],
+        "undone_by": row["undone_by"],
+        "parts": row["parts"],
+    }
+
+
+def _song_label(song: sqlite3.Row) -> str:
+    """How a song is named in the change log: first artist and title."""
+    try:
+        artists = json.loads(song["artists"])
+    except (TypeError, ValueError):
+        artists = []
+    first = artists[0] if artists else ""
+    return f"{first} – {song['title']}" if first else str(song["title"])
+
+
+def _clip(name: str) -> str:
+    return " ".join(str(name or "").split())[:PROFILE_NAME_MAX]
 
 
 def _chunks(values: list[Any], size: int = 500) -> Iterable[list[Any]]:

@@ -12,6 +12,7 @@ from homeassistant.helpers import config_validation as cv
 import voluptuous as vol
 
 from .const import DOMAIN
+from .core.models import ORIGIN_ACTION, ORIGIN_AUTOMATION, Actor
 from .manager import MixtapeError, MixtapeManager, stars_to_rating
 
 ATTR_SONG_ID = "song_id"
@@ -21,6 +22,7 @@ ATTR_FAVORITE = "favorite"
 ATTR_PRESET = "preset"
 ATTR_SETTINGS = "settings"
 ATTR_DIRECTION = "direction"
+ATTR_PROFILE = "profile"
 
 SERVICE_RATE = "rate"
 SERVICE_SET_FAVORITE = "set_favorite"
@@ -35,6 +37,7 @@ ATTR_FORMAT = "format"
 ADJUST_STEP = 0.5
 
 _SONG = {vol.Optional(ATTR_SONG_ID): cv.positive_int}
+_PROFILE = {vol.Optional(ATTR_PROFILE): vol.Any(cv.positive_int, cv.string)}
 
 
 def _manager(hass: HomeAssistant) -> MixtapeManager:
@@ -68,14 +71,41 @@ def _queues(manager: MixtapeManager, call: ServiceCall) -> list[str]:
     return queues
 
 
-async def _songs(manager: MixtapeManager, call: ServiceCall) -> list[int]:
-    """The songs an action means: one by id, or what plays on the named players."""
+async def _songs(manager: MixtapeManager, call: ServiceCall) -> list[tuple[int, str | None]]:
+    """The songs an action means, each with its player: one by id, or what plays on the named players."""
     if ATTR_SONG_ID in call.data:
-        return [call.data[ATTR_SONG_ID]]
+        return [(call.data[ATTR_SONG_ID], None)]
     queues = _queues(manager, call)
     if not queues:
         raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_target")
-    return [await manager.async_song_for_queue(queue_id) for queue_id in queues]
+    return [(await manager.async_song_for_queue(queue_id), queue_id) for queue_id in queues]
+
+
+async def _actor(hass: HomeAssistant, manager: MixtapeManager, call: ServiceCall, queue_id: str | None) -> Actor:
+    """Who acts and in which profile.
+
+    The profile named in the action, else the person who called it, else whom the player plays for.
+    Only admins and automations may act in another person's profile.
+    """
+    user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
+    if user is not None and user.system_generated:
+        user = None
+    origin = ORIGIN_ACTION if user is not None else ORIGIN_AUTOMATION
+    own = await manager.async_profile_for_user(user) if user is not None else None
+    if (wanted := call.data.get(ATTR_PROFILE)) is not None:
+        profile = manager.find_profile(wanted)
+        if profile is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="unknown_profile",
+                translation_placeholders={"detail": str(wanted)},
+            )
+        if user is not None and not user.is_admin and profile != own:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="not_allowed")
+        return Actor(profile, user.id if user else None, origin)
+    if own is not None and user is not None:
+        return Actor(own, user.id, origin)
+    return Actor(manager.player_profile(queue_id) if queue_id else manager.main_profile, None, origin)
 
 
 @callback
@@ -88,16 +118,17 @@ def async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_rating")
         rating = None if call.data.get(ATTR_CLEAR) else stars_to_rating(call.data[ATTR_STARS])
         try:
-            for song_id in await _songs(manager, call):
-                await manager.async_rate(song_id, rating)
+            for song_id, queue_id in await _songs(manager, call):
+                await manager.async_rate(song_id, rating, await _actor(hass, manager, call, queue_id))
         except MixtapeError as err:
             raise _error(err) from err
 
     async def set_favorite(call: ServiceCall) -> None:
         manager = _manager(hass)
         try:
-            for song_id in await _songs(manager, call):
-                await manager.async_set_favorite(song_id, call.data[ATTR_FAVORITE])
+            for song_id, queue_id in await _songs(manager, call):
+                actor = await _actor(hass, manager, call, queue_id)
+                await manager.async_set_favorite(song_id, call.data[ATTR_FAVORITE], actor)
         except MixtapeError as err:
             raise _error(err) from err
 
@@ -105,7 +136,10 @@ def async_register_services(hass: HomeAssistant) -> None:
         manager = _manager(hass)
         try:
             for queue_id in _require_queues(manager, call):
-                await manager.async_start_rotation(queue_id, call.data.get(ATTR_PRESET), call.data.get(ATTR_SETTINGS))
+                actor = await _actor(hass, manager, call, queue_id)
+                await manager.async_start_rotation(
+                    queue_id, call.data.get(ATTR_PRESET), call.data.get(ATTR_SETTINGS), profile=actor.profile_id
+                )
         except MixtapeError as err:
             raise _error(err) from err
 
@@ -113,9 +147,16 @@ def async_register_services(hass: HomeAssistant) -> None:
         manager = _manager(hass)
         try:
             for queue_id in _require_queues(manager, call):
-                if manager.engine.session(queue_id) is None:
+                session = manager.engine.session(queue_id)
+                if session is None:
                     raise MixtapeError("rotation_not_running")
-                await manager.async_start_rotation(queue_id, call.data.get(ATTR_PRESET), call.data.get(ATTR_SETTINGS))
+                # Without a profile named, the running Rotation stays with its own
+                profile = (
+                    (await _actor(hass, manager, call, queue_id)).profile_id if ATTR_PROFILE in call.data else None
+                )
+                await manager.async_start_rotation(
+                    queue_id, call.data.get(ATTR_PRESET), call.data.get(ATTR_SETTINGS), profile=profile
+                )
         except MixtapeError as err:
             raise _error(err) from err
 
@@ -141,8 +182,10 @@ def async_register_services(hass: HomeAssistant) -> None:
         await _manager(hass).async_sync()
 
     async def export(call: ServiceCall) -> ServiceResponse:
-        """Write all songs into a file and say where it is."""
-        return await _manager(hass).async_export(call.data[ATTR_FORMAT])
+        """Write all songs of a profile into a file and say where it is."""
+        manager = _manager(hass)
+        actor = await _actor(hass, manager, call, None)
+        return await manager.async_export(call.data[ATTR_FORMAT], actor.profile_id)
 
     def _require_queues(manager: MixtapeManager, call: ServiceCall) -> list[str]:
         queues = _queues(manager, call)
@@ -161,15 +204,23 @@ def async_register_services(hass: HomeAssistant) -> None:
         entity_schema(
             {
                 **_SONG,
+                **_PROFILE,
                 vol.Optional(ATTR_STARS): vol.All(vol.Coerce(float), vol.Range(min=0, max=5)),
                 vol.Optional(ATTR_CLEAR, default=False): cv.boolean,
             }
         ),
     )
     hass.services.async_register(
-        DOMAIN, SERVICE_SET_FAVORITE, set_favorite, entity_schema({**_SONG, vol.Required(ATTR_FAVORITE): cv.boolean})
+        DOMAIN,
+        SERVICE_SET_FAVORITE,
+        set_favorite,
+        entity_schema({**_SONG, **_PROFILE, vol.Required(ATTR_FAVORITE): cv.boolean}),
     )
-    rotation = {vol.Optional(ATTR_PRESET): vol.Any(cv.string, cv.positive_int), vol.Optional(ATTR_SETTINGS): dict}
+    rotation = {
+        vol.Optional(ATTR_PRESET): vol.Any(cv.string, cv.positive_int),
+        vol.Optional(ATTR_SETTINGS): dict,
+        **_PROFILE,
+    }
     hass.services.async_register(DOMAIN, SERVICE_START_ROTATION, start_rotation, entity_schema(rotation))
     hass.services.async_register(DOMAIN, SERVICE_SET_ROTATION, set_rotation, entity_schema(rotation))
     hass.services.async_register(
@@ -184,6 +235,6 @@ def async_register_services(hass: HomeAssistant) -> None:
         DOMAIN,
         SERVICE_EXPORT,
         export,
-        vol.Schema({vol.Optional(ATTR_FORMAT, default="json"): vol.In(["json", "csv"])}),
+        vol.Schema({vol.Optional(ATTR_FORMAT, default="json"): vol.In(["json", "csv"]), **_PROFILE}),
         supports_response=SupportsResponse.OPTIONAL,
     )

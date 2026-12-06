@@ -29,11 +29,19 @@ Mixtape braucht Music Assistant 2.10 oder neuer. Es spricht direkt mit Music Ass
 
 ## Der Sensor
 
-`sensor.cloudless_mixtape_mediathek` zeigt die Zahl der Songs in der Mediathek. Die Attribute sagen, ob Mixtape verbunden ist, wann die Mediathek zuletzt abgeglichen wurde, wie viele Songs ein Herz oder eine Bewertung tragen, wie viele bewertete Songs gerade nicht in der Mediathek stehen und wie viele Wiedergaben protokolliert sind.
+`sensor.cloudless_mixtape_mediathek` zeigt die Zahl der Songs in der Mediathek von Music Assistant. Die Attribute sagen, ob Mixtape verbunden ist, wann die Mediathek zuletzt abgeglichen wurde, wie viele Songs ein Herz oder eine Bewertung tragen, wie viele bewertete Songs gerade nicht in der Mediathek stehen und wie viele Wiedergaben protokolliert sind.
+
+## Profile
+
+Jede Person, die sich bei Home Assistant anmeldet, hat ein eigenes Profil: Bewertungen, Herzen, Wiedergaben, Presets, die Einstellungen zum Bewerten und eine eigene Mediathek. Der Eigentümer von Home Assistant hat das Hauptprofil. Seine Mediathek und seine Herzen sind die von Music Assistant und werden mit ihm abgeglichen; die Mediatheken der anderen Profile liegen in Mixtape und kommen nie beim Konto des Anbieters an. Ein Benutzer, der nur für einen gemeinsamen Bildschirm steht, kann als bestehendes Profil handeln.
+
+Ein Player spielt für die Person, die dort die Musik gestartet hat, sonst für das Profil, das als sein Standard eingestellt ist, sonst für das Hauptprofil. Wiedergaben, der Sensor des Players und Sprachbefehle ohne Person folgen diesem Profil.
+
+Mixtape führt ein Änderungsprotokoll über jede Bewertung, jedes Herz, Preset, jede Einstellung, Verknüpfung und Änderung an einer Mediathek: wann, wer, in welchem Profil und woher, auch wenn die Änderung aus Music Assistant oder vom Anbieter kam. Einträge bleiben ein Jahr.
 
 ## Aktionen
 
-Alle Aktionen haben einen Media-Player von Music Assistant als Ziel.
+Alle Aktionen haben einen Media-Player von Music Assistant als Ziel. `rate`, `set_favorite`, `start_rotation`, `set_rotation` und `export` nehmen zusätzlich ein `profile` mit Name oder ID; ohne es handeln sie für die Person, die sie auslöst, oder für das Profil, für das der Player spielt. In einem fremden Profil handeln nur Admins und Automationen.
 
 | Aktion | Was sie tut |
 | --- | --- |

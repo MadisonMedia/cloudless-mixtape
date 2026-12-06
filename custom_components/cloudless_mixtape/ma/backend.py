@@ -209,6 +209,9 @@ class MusicAssistantBackend:
                 return f"{provider}://{media_type}/{mapping['item_id']}"
         return None
 
+    async def track(self, uri: str) -> BackendTrack | None:
+        return parse_track(await self._command("music/item_by_uri", uri=uri), library_only=False)
+
     async def remove_from_library(self, media_type: str, item_id: str) -> None:
         await self._command(
             "music/library/remove_item",
