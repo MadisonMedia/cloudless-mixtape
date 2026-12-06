@@ -128,4 +128,4 @@ Mixtape belongs to the Cloudless family, together with [Crescendo](https://githu
 
 ## License
 
-MIT
+MIT. The player card contains [Lit](https://lit.dev) (BSD 3-Clause) and icons from [Material Design Icons](https://pictogrammers.com/library/mdi/) (Apache 2.0); see [NOTICE.md](NOTICE.md).

@@ -916,9 +916,26 @@ export const playerStyles = css`
   .device.self {
     background: color-mix(in srgb, var(--mx-accent) 16%, rgba(255, 255, 255, 0.06));
   }
-  .device.grouped {
-    border-color: color-mix(in srgb, var(--mx-accent) 45%, transparent);
-    box-shadow: inset 3px 0 0 var(--mx-accent);
+  .device-group {
+    display: grid;
+    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, var(--mx-accent) 55%, transparent);
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .device-group .device {
+    border-radius: 0;
+    border: 0;
+    background: transparent;
+  }
+  .device-group .device + .device {
+    border-top: 1px solid var(--mx-line);
+  }
+  .device-group .device.here {
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .device-group .device.self {
+    background: color-mix(in srgb, var(--mx-accent) 14%, transparent);
   }
   .device-tag {
     display: inline-flex;
