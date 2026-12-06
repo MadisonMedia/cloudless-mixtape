@@ -987,10 +987,131 @@ export const playerStyles = css`
     padding-right: 6px;
     min-height: 32px;
   }
-  .device .volume .ic {
+  .device .volume .ic,
+  .group-volume .ic {
     width: 20px;
     height: 20px;
     color: var(--mx-sub);
+  }
+  .device .volume .mute {
+    all: unset;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    margin-left: -6px;
+    border-radius: 50%;
+    cursor: pointer;
+  }
+  .device .volume .mute[aria-pressed="true"] .ic {
+    color: var(--mx-accent);
+  }
+  .device .volume input {
+    flex: 1;
+    min-width: 0;
+  }
+  /* a member of the group: name, volume and buttons on one line */
+  .device.member {
+    display: grid;
+    grid-template-columns: minmax(90px, 38%) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding-block: 4px;
+  }
+  .device.member .volume {
+    min-height: 40px;
+    padding-right: 0;
+  }
+  .device.member .device-name {
+    font-size: 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: block;
+  }
+  .group-volume {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 14px 10px;
+    border-top: 1px solid var(--mx-line);
+    background: rgba(255, 255, 255, 0.04);
+  }
+  .group-volume input {
+    flex: 1;
+    min-width: 0;
+  }
+  .group-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--mx-sub);
+    white-space: nowrap;
+  }
+  .gone-toggle {
+    all: unset;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--mx-sub);
+    cursor: pointer;
+  }
+  .gone-toggle .ic {
+    width: 20px;
+    height: 20px;
+    transition: transform calc(var(--mx-t) * 0.25s) var(--mx-ease);
+  }
+  .gone-toggle .ic.turn {
+    transform: rotate(180deg);
+  }
+  /* a small equalizer in front of what plays */
+  .eq {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    width: 12px;
+    height: 11px;
+    margin-right: 6px;
+    vertical-align: -1px;
+  }
+  .eq i {
+    flex: 1;
+    height: 100%;
+    border-radius: 1px;
+    background: var(--mx-accent);
+    transform-origin: bottom;
+    animation: mx-eq 0.9s ease-in-out infinite;
+  }
+  .eq i:nth-child(2) {
+    animation-delay: -0.3s;
+  }
+  .eq i:nth-child(3) {
+    animation-delay: -0.6s;
+  }
+  @keyframes mx-eq {
+    0%,
+    100% {
+      transform: scaleY(0.3);
+    }
+    50% {
+      transform: scaleY(1);
+    }
+  }
+  .lite .eq i {
+    animation: none;
+    transform: scaleY(0.7);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .eq i {
+      animation: none;
+      transform: scaleY(0.7);
+    }
   }
   .tabs {
     overflow-x: auto;
