@@ -402,6 +402,13 @@ async def ws_groups_use(hass: HomeAssistant, connection: Any, msg: dict[str, Any
     return None
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/groups/dissolve", vol.Required("leader"): str})
+async def ws_groups_dissolve(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Split a group up on purpose."""
+    await manager.groups.async_dissolve(msg["leader"])
+    return None
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/groups/delete", vol.Required("group_id"): str})
 async def ws_groups_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """Forget a kept group. The answer is the group, to take it back."""
@@ -563,6 +570,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_groups,
         ws_groups_save,
         ws_groups_delete,
+        ws_groups_dissolve,
         ws_groups_use,
         ws_groups_activate,
         ws_groups_adopt,

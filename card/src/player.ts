@@ -1015,7 +1015,11 @@ export class MixtapePlayer extends LitElement {
     const byId = new Map(all.map((player) => [player.entity_id!, player]));
     const entityOf = (player: PlayerState) => hass.states[player.entity_id!];
     const nameOf = (player: PlayerState) => entityOf(player).attributes.friendly_name ?? player.name;
-    const reachableOf = (player: PlayerState) => player.available && entityOf(player)?.state !== "unavailable";
+    // HA knows first when a speaker comes or goes; Mixtape's own note can lag behind for a player in a group
+    const reachableOf = (player: PlayerState) => {
+      const state = entityOf(player)?.state;
+      return state ? state !== "unavailable" && state !== "unknown" : player.available;
+    };
     const busyOf = (player: PlayerState) => reachableOf(player) && (player.state === "playing" || player.state === "paused");
     const mine = current?.entity_id ? hass.states[current.entity_id] : undefined;
     const canGroup = !!mine && ((mine.attributes.supported_features ?? 0) & FEATURE_GROUPING) > 0;
@@ -1438,8 +1442,13 @@ export class MixtapePlayer extends LitElement {
   private _renderGroupActions(t: Translate, group: PlayerState[]): TemplateResult {
     const leader = group[0];
     const dissolve = () => {
-      for (const player of group.slice(1)) this._unjoin(player.entity_id!);
       this._savingGroup = null;
+      // An active kept group is split up by Mixtape, so it does not hold on to its speakers
+      if ((this._snapshot?.active_groups ?? []).some((entry) => entry.leader === leader.entity_id)) {
+        void this._ws({ type: "cloudless_mixtape/groups/dissolve", leader: leader.entity_id });
+        return;
+      }
+      for (const player of group.slice(1)) this._unjoin(player.entity_id!);
     };
     const rotation = async () => {
       const running = !!leader.rotation;

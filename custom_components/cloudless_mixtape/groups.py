@@ -216,6 +216,17 @@ class GroupKeeper:
                 await self._unjoin(member)
         self.schedule()
 
+    async def async_dissolve(self, leader: str) -> None:
+        """Split a group up on purpose: everyone leaves the leader, and the group is no longer active."""
+        async with self._lock:
+            members = [m for m in self.live(leader) if m != leader]
+            self._end(leader)
+            await self._save()
+        for member in members:
+            await self._unjoin(member)
+        self.watch()
+        async_dispatcher_send(self.hass, self.manager.signal)
+
     async def async_rejoin(self, leader: str, member: str) -> None:
         """Bring back a member that plays something else meanwhile."""
         entry = self.active.get(leader)
@@ -308,12 +319,18 @@ class GroupKeeper:
                 live = self.live(leader)
                 seen = self._seen.get(leader, set(live))
                 wanted = entry["members"]
-                # dissolved: the leader is alone, and someone who can still be reached left it
+                # The leader stands alone because reachable members left it: they are no longer wanted.
+                # Only when nobody else is wanted any more (not even a speaker that is away) is it over;
+                # a deliberate split goes through async_dissolve.
                 left = [m for m in seen if m != leader and m not in live and self.reachable(m)]
                 if len(live) == 1 and left and not any(self._joining_now(m) for m in left):
-                    self._end(leader)
+                    for member in left:
+                        if member in wanted:
+                            wanted.remove(member)
                     changed = True
-                    continue
+                    if wanted == [leader] or not [m for m in wanted if m != leader]:
+                        self._end(leader)
+                        continue
                 # someone came in by hand (not one we just asked to leave)
                 for member in live:
                     self._joining.pop(member, None)

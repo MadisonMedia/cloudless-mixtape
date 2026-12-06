@@ -216,3 +216,32 @@ async def test_a_member_that_cannot_be_reached_can_be_taken_out(
     put(hass, C, "idle")
     await settle(hass)
     assert [call.data["group_members"] for call in joins] == [[B]]
+
+
+async def test_taking_out_the_last_reachable_member_keeps_the_group_while_one_is_away(
+    hass: HomeAssistant, keeper, joins, unjoins, hass_ws_client
+) -> None:
+    put(hass, C, "unavailable")
+    group_id = await save(hass, hass_ws_client, [A, B, C])
+    await ws(hass, hass_ws_client, "groups/activate", group_id=group_id)
+    put(hass, A, "playing", [A, B])
+    await settle(hass)
+    # B leaves by hand: A stands alone, but C still belongs to the group, so it stays, with a change
+    put(hass, A, "playing")
+    await settle(hass)
+    entry = active(keeper)[A]
+    assert set(entry["members"]) == {A, C}
+    assert entry["removed"] == [B]
+
+
+async def test_dissolving_on_purpose_ends_the_group_and_lets_everyone_go(
+    hass: HomeAssistant, keeper, joins, unjoins, hass_ws_client
+) -> None:
+    put(hass, C, "unavailable")
+    group_id = await save(hass, hass_ws_client, [A, B, C])
+    await ws(hass, hass_ws_client, "groups/activate", group_id=group_id)
+    put(hass, A, "playing", [A, B])
+    await settle(hass)
+    assert (await ws(hass, hass_ws_client, "groups/dissolve", leader=A))["success"]
+    assert active(keeper) == {}
+    assert [call.data["entity_id"] for call in unjoins] == [B]

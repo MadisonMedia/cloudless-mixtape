@@ -23,6 +23,7 @@ EVENT_SYNC_COMPLETED = "music_sync_completed"
 EVENT_QUEUE_ADDED = "queue_added"
 EVENT_QUEUE_UPDATED = "queue_updated"
 EVENT_QUEUE_ITEMS_UPDATED = "queue_items_updated"
+EVENT_PLAYER_UPDATED = "player_updated"  # also tells when a player comes and goes; its queue may stay silent
 
 # Pictures only Music Assistant can serve go through a view of the integration
 IMAGE_PATH = "/api/cloudless_mixtape/image/{}"

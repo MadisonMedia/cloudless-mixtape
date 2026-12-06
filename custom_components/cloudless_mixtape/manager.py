@@ -69,6 +69,7 @@ from .ma.backend import (
     EVENT_ADDED,
     EVENT_DELETED,
     EVENT_PLAYED,
+    EVENT_PLAYER_UPDATED,
     EVENT_QUEUE_ADDED,
     EVENT_QUEUE_ITEMS_UPDATED,
     EVENT_QUEUE_UPDATED,
@@ -313,6 +314,10 @@ class MixtapeManager:
             if self._sync_handle is not None:
                 self._sync_handle.cancel()
             self._sync_handle = self.hass.loop.call_later(SYNC_DEBOUNCE, self._start_sync)
+        elif event == EVENT_PLAYER_UPDATED and isinstance(data, dict):
+            # A player in a group plays from its leader's queue, so its own queue never reports
+            # that it came back. The player event does.
+            self._player_available(str(data.get("player_id") or object_id or ""), data.get("available"))
         elif event in (EVENT_QUEUE_ADDED, EVENT_QUEUE_UPDATED):
             if (queue := parse_queue(data)) is not None:
                 self._background(self._async_queue_changed(queue))
@@ -413,6 +418,14 @@ class MixtapeManager:
                 except (BackendError, RotationError) as err:
                     _LOGGER.warning("Could not write the playlist of the preset %s: %s", preset["name"], err)
         return written
+
+    @callback
+    def _player_available(self, player_id: str, available: Any) -> None:
+        queue = self.queues.get(player_id)
+        if queue is None or not isinstance(available, bool) or queue.available == available:
+            return
+        queue.available = available
+        async_dispatcher_send(self.hass, self.signal)
 
     async def _async_queue_changed(self, queue: QueueInfo, process: bool = True) -> None:
         known = self.queues.get(queue.queue_id)

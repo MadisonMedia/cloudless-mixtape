@@ -347,3 +347,15 @@ async def test_subscription_survives_a_reload(hass: HomeAssistant, playing, entr
     assert latest is not None
     kitchen = next(player for player in latest["players"] if player["player_id"] == "kitchen")
     assert kitchen["song"]["rating"] == 100
+
+
+async def test_a_player_coming_back_is_noticed_without_its_queue(
+    hass: HomeAssistant, playing, fake_ma: FakeMusicAssistant
+) -> None:
+    # A player in a group plays from its leader's queue; only the player event tells it is back
+    fake_ma.emit("player_updated", "kitchen", {"player_id": "kitchen", "available": False})
+    await settle(hass)
+    assert playing.player_state("kitchen")["available"] is False
+    fake_ma.emit("player_updated", "kitchen", {"player_id": "kitchen", "available": True})
+    await settle(hass)
+    assert playing.player_state("kitchen")["available"] is True
