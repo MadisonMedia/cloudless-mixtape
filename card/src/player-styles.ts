@@ -975,6 +975,9 @@ export const playerStyles = css`
     font-weight: 600;
     color: var(--mx-sub);
   }
+  .device-group.single .block-name:last-child {
+    padding-bottom: 12px;
+  }
   .device-group.single .hero-volume {
     padding: 0 14px 6px;
   }
@@ -1101,8 +1104,11 @@ export const playerStyles = css`
   .slider input {
     flex: 1;
     min-width: 0;
-    /* the wrapper decides when the slider moves; the keyboard still reaches the input */
-    pointer-events: none;
+  }
+  cloudless-mixtape-steady.steady {
+    flex: 1;
+    min-width: 0;
+    min-height: 36px;
   }
   .bubble {
     position: absolute;
@@ -1224,6 +1230,16 @@ export const playerStyles = css`
   }
   .saved-name:active {
     background: rgba(255, 255, 255, 0.08);
+  }
+  .device .sub.warn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: #ffcf70;
+  }
+  .device .sub.warn .ic {
+    width: 15px;
+    height: 15px;
   }
   .group-warning {
     display: flex;

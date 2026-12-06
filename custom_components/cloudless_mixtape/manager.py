@@ -85,7 +85,9 @@ _LOGGER = logging.getLogger(__name__)
 RECONNECT_MIN = 5
 RECONNECT_MAX = 300
 SYNC_DEBOUNCE = 20  # seconds after Music Assistant finished its own sync
-PROCESS_DELAY = 0.5  # seconds Rotation waits for a queue to settle
+# Seconds Rotation waits before it touches a queue that changed. After a skip, Music Assistant
+# restarts its stream; changing the queue in that moment can make it play the old song again.
+PROCESS_DELAY = 4.0
 QUEUE_LIMIT = 200  # upcoming items a player surface gets at most
 EXPORT_DIR = "export"
 LYRICS_KEPT = 30

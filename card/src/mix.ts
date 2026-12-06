@@ -3,6 +3,7 @@
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
 import { keyed } from "lit/directives/keyed.js";
+import "./steady";
 
 import { intervalWords, translator, type Key, type Translate } from "./i18n";
 import { icon } from "./icons";
@@ -390,15 +391,17 @@ export class MixtapeMix extends LitElement {
     const value = Number(this._draft![key]);
     return html`<div class="field">
       <div class="head"><label for=${key}>${t(key)}</label><span class="sub">${value.toLocaleString(this.hass?.language)}</span></div>
-      <input
-        id=${key}
-        type="range"
-        min=${min}
-        max=${max}
-        step=${step}
-        .value=${String(value)}
-        @input=${(event: Event) => this._set({ [key]: Number((event.target as HTMLInputElement).value) })}
-      />
+      <cloudless-mixtape-steady class="steady">
+        <input
+          id=${key}
+          type="range"
+          min=${min}
+          max=${max}
+          step=${step}
+          .value=${String(value)}
+          @input=${(event: Event) => this._set({ [key]: Number((event.target as HTMLInputElement).value) })}
+        />
+      </cloudless-mixtape-steady>
       ${low && high ? html`<div class="ends"><span>${t(low)}</span><span>${t(high)}</span></div>` : nothing}
     </div>`;
   }
