@@ -939,6 +939,20 @@ export const playerStyles = css`
     gap: 8px;
     padding: 10px 8px 4px 14px;
   }
+  .block-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--mx-accent);
+  }
+  .block-label .ic {
+    width: 14px;
+    height: 14px;
+  }
   .block-title {
     display: grid;
     min-width: 0;
@@ -1183,8 +1197,7 @@ export const playerStyles = css`
   .saved-group.on {
     border-color: var(--mx-accent);
   }
-  .saved-name,
-  .saved-more {
+  .saved-name {
     all: unset;
     display: inline-flex;
     align-items: center;
@@ -1195,19 +1208,15 @@ export const playerStyles = css`
     font-weight: 600;
   }
   .saved-name {
-    padding: 0 10px 0 12px;
+    padding: 0 14px 0 12px;
+    -webkit-touch-callout: none;
+    user-select: none;
   }
-  .saved-more {
-    padding: 0 8px;
-    border-left: 1px solid var(--mx-line);
-  }
-  .saved-name .ic,
-  .saved-more .ic {
+  .saved-name .ic {
     width: 18px;
     height: 18px;
   }
-  .saved-name:active,
-  .saved-more:active {
+  .saved-name:active {
     background: rgba(255, 255, 255, 0.08);
   }
   .group-menu {

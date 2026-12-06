@@ -272,6 +272,16 @@ export class MixtapeSettings extends LitElement {
             )}
         </select>
       </div>
+      <div class="row">
+        <span>${t("pref_room_headings")}</span>
+        <button
+          class="switch ${prefs.room_headings ? "on" : ""}"
+          role="switch"
+          aria-checked=${prefs.room_headings ? "true" : "false"}
+          aria-label=${t("pref_room_headings")}
+          @click=${() => setPref("room_headings", !prefs.room_headings)}
+        ></button>
+      </div>
       <p class="sub">${t("prefs_hint")}</p>
     </div>`;
   }

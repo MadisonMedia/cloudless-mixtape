@@ -1166,10 +1166,12 @@ export class MixtapePlayer extends LitElement {
       const playing = leader.state === "playing";
       const busy = busyOf(leader);
       const key = group ? group.map((player) => player.entity_id).join(",") : "";
+      const kept = group ? this._keptGroup(group) : undefined;
       const control = (service: string) => (top ? this._media(service) : call(service, { entity_id: leader.entity_id }));
       return html`<div class="block-head ${!top && leader.song ? "with-cover" : ""}">
           ${!top && leader.song ? coverOf(leader) : nothing}
           <div class="block-title">
+            ${kept ? html`<span class="block-label">${icon("devGroup")}${kept.name}</span>` : nothing}
             <span class="block-song">${playing ? eq : nothing}${leader.song ? leader.song.title : t("nothing_playing")}</span>
             ${leader.song ? html`<span class="sub">${leader.song.artists.join(", ")}</span>` : nothing}
           </div>
@@ -1178,14 +1180,24 @@ export class MixtapePlayer extends LitElement {
               ? html`${action(playing ? "pause" : "play", t(playing ? "pause" : "play"), () => control("media_play_pause"))}
                 ${action("next", t("next"), () => control("media_next_track"))}`
               : nothing}
-            ${group ? action("save", t("group_save"), () => this._startSaving(key)) : nothing}
+            ${group
+              ? html`<button
+                  class="btn small"
+                  aria-label=${t("group_options")}
+                  title=${t("group_options")}
+                  aria-expanded=${this._savingGroup === key ? "true" : "false"}
+                  @click=${() => this._startSaving(key, kept)}
+                >
+                  ${icon("more")}
+                </button>`
+              : nothing}
             ${!top ? action("remoteTv", t("control"), () => this._control(leader)) : nothing}
           </span>
         </div>
         ${group
           ? html`<cloudless-mixtape-fold
               .open=${this._savingGroup === key}
-              .content=${() => this._renderGroupName(t, group)}
+              .content=${() => (kept ? this._renderGroupMenu(t, kept) : this._renderGroupName(t, group))}
             ></cloudless-mixtape-fold>`
           : nothing}`;
     };
@@ -1246,7 +1258,7 @@ export class MixtapePlayer extends LitElement {
           roomList,
           (room) => room.area || "-",
           (room) =>
-            html`${roomList.length > 1 || room.area ? html`<h4 class="room-head">${room.name}</h4>` : nothing}
+            html`${getPrefs().room_headings && (roomList.length > 1 || room.area) ? html`<h4 class="room-head">${room.name}</h4>` : nothing}
             ${repeat(room.players, (player) => player.entity_id!, (player) => row(player, index++, "free"))}`,
         )}
         ${gone.length
@@ -1330,9 +1342,18 @@ export class MixtapePlayer extends LitElement {
 
   // ----------------------------------------------------------------- kept groups
 
-  private _startSaving(key: string): void {
+  private _startSaving(key: string, kept?: SavedGroup): void {
     this._savingGroup = this._savingGroup === key ? null : key;
     this._groupName = "";
+    if (kept) this._renameText = kept.name;
+  }
+
+  /** The kept group with exactly these players, if there is one. */
+  private _keptGroup(group: PlayerState[]): SavedGroup | undefined {
+    const ids = new Set(group.map((player) => player.entity_id));
+    return (this._snapshot?.saved_groups ?? []).find(
+      (saved) => saved.members.length === ids.size && saved.members.every((id) => ids.has(id)),
+    );
   }
 
   private _renderGroupName(t: Translate, group: PlayerState[]): TemplateResult {
@@ -1371,19 +1392,25 @@ export class MixtapePlayer extends LitElement {
           saved,
           (group) => group.id,
           (group) => html`<span class="saved-group ${group.id === this._groupMenu ? "on" : ""}">
-            <button class="saved-name" @click=${() => this._restoreGroup(group)} title=${t("group_restore")}>
-              ${icon("devGroup")}<span>${group.name}</span>
-            </button>
             <button
-              class="saved-more"
-              aria-label=${t("more_actions")}
+              class="saved-name"
+              title=${t("group_restore_hint")}
+              aria-haspopup="menu"
               aria-expanded=${group.id === this._groupMenu ? "true" : "false"}
+              @pointerdown=${(event: PointerEvent) => this._chipDown(event, group)}
+              @pointerup=${() => window.clearTimeout(this._chipTimer)}
+              @pointerleave=${() => window.clearTimeout(this._chipTimer)}
+              @pointercancel=${() => window.clearTimeout(this._chipTimer)}
+              @contextmenu=${(event: Event) => {
+                event.preventDefault();
+                this._openChipMenu(group);
+              }}
               @click=${() => {
-                this._groupMenu = this._groupMenu === group.id ? null : group.id;
-                this._renameText = group.name;
+                if (Date.now() < this._chipPressed) return;
+                this._restoreGroup(group);
               }}
             >
-              ${icon("more")}
+              ${icon("devGroup")}<span>${group.name}</span>
             </button>
           </span>`,
         )}
@@ -1394,18 +1421,41 @@ export class MixtapePlayer extends LitElement {
       ></cloudless-mixtape-fold>`;
   }
 
+  private _chipTimer = 0;
+  /** Until when a click is the end of a long press and must not bring the group together. */
+  private _chipPressed = 0;
+
+  private _chipDown(event: PointerEvent, group: SavedGroup): void {
+    if (event.button !== 0) return;
+    window.clearTimeout(this._chipTimer);
+    this._chipTimer = window.setTimeout(() => {
+      this._chipPressed = Date.now() + 600;
+      navigator.vibrate?.(10);
+      this._openChipMenu(group);
+    }, 500);
+  }
+
+  private _openChipMenu(group: SavedGroup): void {
+    this._groupMenu = this._groupMenu === group.id ? null : group.id;
+    this._renameText = group.name;
+  }
+
   private _renderGroupMenu(t: Translate, group: SavedGroup): TemplateResult {
     const names = group.members.map((id) => this._hass?.states[id]?.attributes.friendly_name ?? id).join(", ");
     const rename = async () => {
       const name = this._renameText.trim();
       if (!name || name === group.name) return;
       const done = await this._ws({ type: "cloudless_mixtape/groups/save", group_id: group.id, name, members: group.members });
-      if (done) this._groupMenu = null;
+      if (done) {
+        this._groupMenu = null;
+        this._savingGroup = null;
+      }
     };
     const remove = async () => {
       const done = await this._ws({ type: "cloudless_mixtape/groups/delete", group_id: group.id });
       if (!done) return;
       this._groupMenu = null;
+      this._savingGroup = null;
       this._showToast({
         text: t("group_deleted", { name: group.name }),
         undo: () =>
