@@ -15,6 +15,7 @@ import json
 import sqlite3
 import time
 from typing import Any
+from urllib.parse import quote, unquote
 
 from .database import Database
 from .models import (
@@ -34,7 +35,7 @@ from .models import (
     LibraryStats,
     UpsertResult,
 )
-from .normalize import album_key, artist_key, artists_compatible, normalize_isrc, title_key
+from .normalize import album_key, artist_key, artists_compatible, normalize_isrc, search_words, title_key
 
 SETTING_RATING_MODE = "rating_mode"
 SETTING_FAVORITE_THRESHOLD = "favorite_threshold"
@@ -468,7 +469,7 @@ class Library:
         conn.execute(
             """UPDATE songs SET title = ?, artists = ?, album = ?, version = ?, duration = ?, genres = ?,
                title_key = ?, artist_key = ?, album_key = ?, in_library = 1,
-               released = ?, released_source = ?, updated_at = ?
+               released = ?, released_source = ?, image = COALESCE(?, image), updated_at = ?
                WHERE id = ?""",
             (
                 track.title,
@@ -482,6 +483,7 @@ class Library:
                 alkey,
                 released,
                 released_source,
+                track.image,
                 now,
                 song_id,
             ),
@@ -839,12 +841,12 @@ class Library:
 
         Only for profiles whose library is not the backend's: the backend tells what is in the main library.
         """
-        return self.set_many_in_library([song_id], in_library, actor) == 1
+        return bool(self.set_many_in_library([song_id], in_library, actor))
 
     def set_many_in_library(
         self, song_ids: Iterable[int], in_library: bool, actor: Actor | None = None, label: str = ""
-    ) -> int:
-        """Put songs into a profile's own library or take them out, e.g. a whole album. Returns how many changed.
+    ) -> list[int]:
+        """Put songs into a profile's own library or take them out, e.g. a whole album. Returns the songs that moved.
 
         Several songs are one entry in the change log, named by `label`, with each song as a part.
         """
@@ -858,7 +860,7 @@ class Library:
             songs = [self._require(conn, song_id) for song_id in song_ids]
             moving = [song for song in songs if bool(self._state(conn, pid, song["id"])["in_library"]) != in_library]
             if not moving:
-                return 0
+                return []
             group = None
             if len(song_ids) > 1:
                 group = self._log(
@@ -873,7 +875,7 @@ class Library:
                 )
             for song in moving:
                 self._put_in_library(conn, pid, song, in_library, now, actor, group)
-            return len(moving)
+            return [song["id"] for song in moving]
 
     def _put_in_library(
         self,
@@ -1024,8 +1026,8 @@ class Library:
                     return None
                 cursor = conn.execute(
                     """INSERT INTO songs (title, artists, album, version, duration, genres, title_key, artist_key,
-                       album_key, released, released_source, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       album_key, released, released_source, image, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         track.title,
                         json.dumps(track.artists, ensure_ascii=False),
@@ -1038,6 +1040,7 @@ class Library:
                         alkey,
                         track.released,
                         SOURCE_BACKEND if track.released else None,
+                        track.image,
                         now,
                         now,
                     ),
@@ -1199,13 +1202,8 @@ class Library:
         pid = self._pid(profile)
         with self.db.lock:
             rows = self.db.conn.execute(
-                """SELECT s.id, s.artist_key, ps.rating, ps.favorite, ps.added_at, s.released, s.genres,
-                   COALESCE(
-                       (SELECT MIN(b.uri) FROM backend_items b INDEXED BY backend_items_song
-                        WHERE b.song_id = s.id AND b.backend = ? AND b.present = 1),
-                       (SELECT substr(i.kind, 4) || '://track/' || i.value FROM identifiers i
-                        INDEXED BY identifiers_song WHERE i.song_id = s.id AND i.kind LIKE 'id:%'
-                        ORDER BY i.kind LIMIT 1)) AS uri,
+                f"""SELECT s.id, s.artist_key, ps.rating, ps.favorite, ps.added_at, s.released, s.genres,
+                   {_PLAY_URI} AS uri,
                    COALESCE(p.completed, 0) AS completed, p.last_played, COALESCE(p.skipped, 0) AS skipped
                    FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
                    LEFT JOIN (SELECT song_id, SUM(completed) AS completed, MAX(played_at) AS last_played,
@@ -1399,6 +1397,118 @@ class Library:
             ).fetchall()
         return sorted({genre for row in rows for genre in json.loads(row["genres"])}, key=str.casefold)
 
+    # ------------------------------------------------------- browsing own ones
+
+    def own_items(
+        self,
+        media_type: str,
+        profile: int | None = None,
+        search: str | None = None,
+        favorite: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """A page of tracks, albums or artists of a profile's library, as lists show them.
+
+        Albums and artists are made from the songs: an album is its title with its first artist.
+        """
+        pid = self._pid(profile)
+        where = ["ps.profile_id = ?", "ps.in_library = 1"]
+        args: list[Any] = [pid]
+        for word in search_words(search or ""):
+            where.append("(s.title_key || ' ' || s.artist_key || ' ' || s.album_key) LIKE ?")
+            args.append(f"%{word}%")
+        joined = f"FROM profile_songs ps JOIN songs s ON s.id = ps.song_id WHERE {' AND '.join(where)}"
+        with self.db.lock:
+            conn = self.db.conn
+            if media_type == "track":
+                rows = conn.execute(
+                    f"""SELECT s.*, ps.rating AS p_rating, ps.favorite AS p_favorite, {_PLAY_URI} AS play_uri {joined}
+                        {"AND ps.favorite = 1" if favorite else ""} ORDER BY s.title_key, s.artist_key LIMIT ? OFFSET ?""",
+                    (self.backend, *args, limit, offset),
+                ).fetchall()
+                return [_own_track(row) for row in rows if row["play_uri"]]
+            if media_type == "album":
+                rows = conn.execute(
+                    f"""SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, MIN(s.album) AS album,
+                        MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image, MIN(substr(s.released, 1, 4)) AS year
+                        {joined} AND s.album_key != '' GROUP BY 1, 2 {"HAVING MAX(ps.favorite) = 1" if favorite else ""}
+                        ORDER BY 1, 2 LIMIT ? OFFSET ?""",
+                    (*args, limit, offset),
+                ).fetchall()
+                return [_own_album(row) for row in rows]
+            if media_type == "artist":
+                rows = conn.execute(
+                    f"""SELECT {_FIRST_ARTIST_KEY} AS artist_key, MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image
+                        {joined} AND {_FIRST_ARTIST} != '' GROUP BY 1
+                        {"HAVING MAX(ps.favorite) = 1" if favorite else ""} ORDER BY 1 LIMIT ? OFFSET ?""",
+                    (*args, limit, offset),
+                ).fetchall()
+                return [_own_artist(row) for row in rows]
+        return []
+
+    def own_children(
+        self, media_type: str, item_id: str, profile: int | None = None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """The songs of an album of a profile's library, or the albums and songs of an artist in it."""
+        pid = self._pid(profile)
+        try:
+            key = json.loads(item_id)
+        except ValueError:
+            key = None
+        if media_type == "album" and isinstance(key, list) and len(key) == 2:
+            condition, args = f"s.album_key = ? AND {_FIRST_ARTIST_KEY} = ?", [key[0], key[1]]
+        elif media_type == "artist" and isinstance(key, str):
+            condition, args = f"{_FIRST_ARTIST_KEY} = ?", [key]
+        else:
+            return {"tracks": []}
+        with self.db.lock:
+            conn = self.db.conn
+            rows = conn.execute(
+                f"""SELECT s.*, ps.rating AS p_rating, ps.favorite AS p_favorite, {_PLAY_URI} AS play_uri
+                    FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                    WHERE ps.profile_id = ? AND ps.in_library = 1 AND {condition}
+                    ORDER BY s.album_key, s.id""",
+                (self.backend, pid, *args),
+            ).fetchall()
+            found: dict[str, list[dict[str, Any]]] = {"tracks": [_own_track(row) for row in rows if row["play_uri"]]}
+            if media_type == "artist":
+                albums = conn.execute(
+                    f"""SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, MIN(s.album) AS album,
+                        MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image, MIN(substr(s.released, 1, 4)) AS year
+                        FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                        WHERE ps.profile_id = ? AND ps.in_library = 1 AND {condition} AND s.album_key != ''
+                        GROUP BY 1, 2 ORDER BY year, 1""",
+                    (pid, *args),
+                ).fetchall()
+                found["albums"] = [_own_album(row) for row in albums]
+        return found
+
+    def songs_of(self, uri: str, profile: int | None = None) -> list[int]:
+        """The songs behind an address of Mixtape's own: an album or artist of a profile's library, or a list."""
+        provider, _, rest = (uri or "").partition("://")
+        media_type, _, item_id = rest.partition("/")
+        if provider != OWN_PROVIDER:
+            return []
+        item_id = unquote(item_id)
+        if media_type == "songs":
+            return [int(part) for part in item_id.split(",") if part.isdigit()]
+        return [entry["song_id"] for entry in self.own_children(media_type, item_id, profile)["tracks"]]
+
+    def play_uris(self, song_ids: Iterable[int]) -> list[str]:
+        """Where songs play from, in the order given; songs without a way to play are left out."""
+        song_ids = list(song_ids)
+        found: dict[int, str] = {}
+        with self.db.lock:
+            for chunk in _chunks(song_ids):
+                marks = ",".join("?" * len(chunk))
+                for row in self.db.conn.execute(
+                    f"SELECT s.id, {_PLAY_URI} AS play_uri FROM songs s WHERE s.id IN ({marks})", (self.backend, *chunk)
+                ):
+                    if row["play_uri"]:
+                        found[row["id"]] = row["play_uri"]
+        return [found[song_id] for song_id in song_ids if song_id in found]
+
     # ------------------------------------------------------------------- presets
 
     def presets(self, profile: int | None = None) -> list[dict[str, Any]]:
@@ -1548,6 +1658,19 @@ class Library:
             )
 
 
+# Where a song plays from: the backend's library, else a provider's catalog. Takes the backend as a parameter.
+_PLAY_URI = """COALESCE(
+    (SELECT MIN(b.uri) FROM backend_items b INDEXED BY backend_items_song
+     WHERE b.song_id = s.id AND b.backend = ? AND b.present = 1),
+    (SELECT substr(i.kind, 4) || '://track/' || i.value FROM identifiers i
+     INDEXED BY identifiers_song WHERE i.song_id = s.id AND i.kind LIKE 'id:%' ORDER BY i.kind LIMIT 1))"""
+
+# The first artist of a song, as a name and as a key to group by
+_FIRST_ARTIST = "COALESCE(json_extract(s.artists, '$[0]'), '')"
+_FIRST_ARTIST_KEY = f"lower({_FIRST_ARTIST})"
+
+OWN_PROVIDER = "mixtape"  # albums and artists of a library that lives in Mixtape
+
 # Where an added date comes from, the better first
 _SOURCE_RANK = {SOURCE_IMPORT: 3, SOURCE_BACKEND: 2, SOURCE_SEEN: 1}
 
@@ -1598,6 +1721,73 @@ def _joined_song_dict(row: sqlite3.Row) -> dict[str, Any]:
     song["in_library"] = bool(song.pop("profile_library") or 0)
     song["favorite"] = bool(song["favorite"])
     return song
+
+
+def own_uri(media_type: str, item_id: str) -> str:
+    return f"{OWN_PROVIDER}://{media_type}/{quote(item_id, safe='')}"
+
+
+def _own_track(row: sqlite3.Row) -> dict[str, Any]:
+    released = row["released"] or ""
+    return {
+        "media_type": "track",
+        "uri": row["play_uri"],
+        "item_id": str(row["id"]),
+        "provider": OWN_PROVIDER,
+        "title": row["title"],
+        "version": row["version"],
+        "artists": json.loads(row["artists"]),
+        "album": row["album"],
+        "duration": row["duration"],
+        "year": int(released[:4]) if released[:4].isdigit() else None,
+        "owner": "",
+        "image": row["image"],
+        "favorite": bool(row["p_favorite"]),
+        "in_library": True,
+        "song_id": row["id"],
+        "rating": row["p_rating"],
+    }
+
+
+def _own_album(row: sqlite3.Row) -> dict[str, Any]:
+    item_id = json.dumps([row["album_key"], row["artist_key"]], ensure_ascii=False)
+    year = row["year"] or ""
+    return {
+        "media_type": "album",
+        "uri": own_uri("album", item_id),
+        "item_id": item_id,
+        "provider": OWN_PROVIDER,
+        "title": row["album"],
+        "version": "",
+        "artists": [row["artist"]] if row["artist"] else [],
+        "album": "",
+        "duration": 0,
+        "year": int(year) if year.isdigit() else None,
+        "owner": "",
+        "image": row["image"],
+        "favorite": False,
+        "in_library": True,
+    }
+
+
+def _own_artist(row: sqlite3.Row) -> dict[str, Any]:
+    item_id = json.dumps(row["artist_key"], ensure_ascii=False)
+    return {
+        "media_type": "artist",
+        "uri": own_uri("artist", item_id),
+        "item_id": item_id,
+        "provider": OWN_PROVIDER,
+        "title": row["artist"],
+        "version": "",
+        "artists": [],
+        "album": "",
+        "duration": 0,
+        "year": None,
+        "owner": "",
+        "image": row["image"],
+        "favorite": False,
+        "in_library": True,
+    }
 
 
 def _change_dict(row: sqlite3.Row) -> dict[str, Any]:

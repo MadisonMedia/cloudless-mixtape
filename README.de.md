@@ -35,6 +35,8 @@ Mixtape braucht Music Assistant 2.10 oder neuer. Es spricht direkt mit Music Ass
 
 Jede Person, die sich bei Home Assistant anmeldet, hat ein eigenes Profil: Bewertungen, Herzen, Wiedergaben, Presets, die Einstellungen zum Bewerten und eine eigene Mediathek. Der Eigentümer von Home Assistant hat das Hauptprofil. Seine Mediathek und seine Herzen sind die von Music Assistant und werden mit ihm abgeglichen; die Mediatheken der anderen Profile liegen in Mixtape und kommen nie beim Konto des Anbieters an. Ein Benutzer, der nur für einen gemeinsamen Bildschirm steht, kann als bestehendes Profil handeln.
 
+In den Einstellungen der Card benennt jede Person ihr Profil und wählt Herz oder Sterne dafür; ein Profil mit eigener Mediathek kann die Songs eines anderen Profils übernehmen. Admins legen fest, als welches Profil jeder Home-Assistant-Benutzer handelt, löschen Profile und bestimmen, für wen jeder Player standardmäßig spielt. Der Tab „Mediathek“ zeigt eine eigene Mediathek aus Mixtape, mit Titeln, Alben und Künstlern.
+
 Ein Player spielt für die Person, die dort die Musik gestartet hat, sonst für das Profil, das als sein Standard eingestellt ist, sonst für das Hauptprofil. Wiedergaben, der Sensor des Players und Sprachbefehle ohne Person folgen diesem Profil.
 
 Mixtape führt ein Änderungsprotokoll über jede Bewertung, jedes Herz, Preset, jede Einstellung, Verknüpfung und Änderung an einer Mediathek: wann, wer, in welchem Profil und woher, auch wenn die Änderung aus Music Assistant oder vom Anbieter kam. Einträge bleiben ein Jahr.

@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -229,7 +229,13 @@ ALTER TABLE sessions ADD COLUMN profile_id INTEGER;
 UPDATE sessions SET profile_id = 1;
 """
 
-_MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4}
+# A cover per song, so libraries that live only in Mixtape show pictures too
+_SCHEMA_V5 = """
+ALTER TABLE songs ADD COLUMN image TEXT;
+CREATE INDEX songs_album ON songs (album_key);
+"""
+
+_MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA_V5}
 
 
 class DatabaseTooNew(Exception):

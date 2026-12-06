@@ -471,7 +471,7 @@ async def ws_library_playlists(
     }
 )
 async def ws_add_to_playlist(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    await manager.async_add_to_playlist(msg["playlist_id"], msg["uris"])
+    await manager.async_add_to_playlist(msg["playlist_id"], msg["uris"], _pid(msg))
     return None
 
 
@@ -576,21 +576,70 @@ async def ws_unlinked(hass: HomeAssistant, connection: Any, msg: dict[str, Any],
 
 @_command({vol.Required("type"): f"{DOMAIN}/profiles"})
 async def ws_profiles(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    """The profiles: all for an admin, otherwise the person's own."""
+    """The profiles. Only admins see who acts as which and which players they are the default of."""
     profiles = await manager.async_profiles()
     if connection.user.is_admin:
         return profiles
-    return [entry for entry in profiles if entry["id"] == _pid(msg)]
+    return [{"id": entry["id"], "name": entry["name"], "main": entry["main"]} for entry in profiles]
 
 
 @_command(
-    {vol.Required("type"): f"{DOMAIN}/profiles/assign", vol.Required("user_id"): str, vol.Required("target"): int},
+    {
+        vol.Required("type"): f"{DOMAIN}/profiles/assign",
+        vol.Required("user_id"): str,
+        vol.Required("target"): vol.Any(None, int),
+    },
     admin=True,
 )
 async def ws_profiles_assign(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    """Let a Home Assistant user act as a profile, e.g. the user of a shared screen as its owner."""
+    """Let a Home Assistant user act as a profile, e.g. the user of a shared screen as its owner.
+
+    Without a target the user gets a profile of their own again, a new one.
+    """
     await manager.async_assign_user(msg["user_id"], msg["target"], msg["_actor"])
     return await manager.async_profiles()
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/profiles/users"}, admin=True)
+async def ws_profiles_users(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Everybody who can sign in to Home Assistant, with the profile they act as."""
+    return await manager.async_users()
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/profiles/rename",
+        vol.Required("target"): int,
+        vol.Required("name"): vol.All(str, vol.Length(min=1, max=60)),
+    }
+)
+async def ws_profiles_rename(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Give a profile another name: one's own, or any for an admin."""
+    if msg["target"] != _pid(msg) and not connection.user.is_admin:
+        raise MixtapeError(websocket_api.ERR_UNAUTHORIZED, "Only admins rename other profiles")
+    await manager.async_rename_profile(msg["target"], msg["name"], msg["_actor"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/profiles/delete", vol.Required("target"): int}, admin=True)
+async def ws_profiles_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Forget a profile with everything it knows. The main profile stays."""
+    await manager.async_delete_profile(msg["target"], msg["_actor"])
+    return await manager.async_profiles()
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/profiles/copy_library",
+        vol.Required("source"): int,
+        vol.Optional("favorites_only", default=False): bool,
+    }
+)
+async def ws_profiles_copy_library(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Take the songs of another profile's library into the own one, without ratings."""
+    return {"songs": await manager.async_copy_library(msg["source"], msg["favorites_only"], msg["_actor"])}
 
 
 @_command(
@@ -629,6 +678,10 @@ def async_register_websocket(hass: HomeAssistant) -> None:
     for command in (
         ws_profiles,
         ws_profiles_assign,
+        ws_profiles_users,
+        ws_profiles_rename,
+        ws_profiles_delete,
+        ws_profiles_copy_library,
         ws_profiles_player_default,
         ws_changes,
         ws_subscribe,

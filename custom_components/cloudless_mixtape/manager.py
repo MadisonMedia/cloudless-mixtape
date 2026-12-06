@@ -40,7 +40,7 @@ from .const import (
 from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
 from .core.database import Database, DatabaseTooNew
 from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
-from .core.library import CHANGE_LIBRARY, SETTING_PRESETS_SEEDED, Library
+from .core.library import CHANGE_LIBRARY, OWN_PROVIDER, SETTING_PRESETS_SEEDED, Library, own_uri
 from .core.lyrics import parse_lrc, strip_lrc
 from .core.models import (
     MEDIA_TYPES,
@@ -436,16 +436,80 @@ class MixtapeManager:
             for entry in self.profiles
         ]
 
-    async def async_assign_user(self, user_id: str, profile: int, actor: Actor) -> None:
-        """Let a Home Assistant user act as another profile, e.g. the user of a shared screen as its owner."""
-        if await self.hass.auth.async_get_user(user_id) is None:
+    async def async_assign_user(self, user_id: str, profile: int | None, actor: Actor) -> None:
+        """Let a Home Assistant user act as another profile, e.g. the user of a shared screen as its owner.
+
+        Without a profile the user gets a new one of their own.
+        """
+        user = await self.hass.auth.async_get_user(user_id)
+        if user is None or user.system_generated:
             raise MixtapeError("unknown_user")
+        if profile is None:
+            profile = await self.hass.async_add_executor_job(
+                self.library.create_profile, self._name_for_user(user), actor
+            )
+            await self.hass.async_add_executor_job(self._seed_presets, profile)
         try:
             await self.hass.async_add_executor_job(self.library.assign_user, user_id, profile, actor)
         except KeyError as err:
             raise MixtapeError("unknown_profile") from err
         await self._async_refresh_settings()
         await self._async_refresh_songs()
+
+    async def async_users(self) -> list[dict[str, Any]]:
+        """Everybody who can sign in, with the profile they act as; None for who never used Mixtape."""
+        return [
+            {
+                "user_id": user.id,
+                "name": self._name_for_user(user),
+                "admin": user.is_admin,
+                "profile": self._user_profiles.get(user.id),
+            }
+            for user in await self.hass.auth.async_get_users()
+            if not user.system_generated and user.is_active
+        ]
+
+    async def async_rename_profile(self, profile: int, name: str, actor: Actor) -> None:
+        try:
+            await self.hass.async_add_executor_job(self.library.name_profile, profile, name, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_profile") from err
+        await self._async_refresh_settings()
+
+    async def async_delete_profile(self, profile: int, actor: Actor) -> None:
+        """Forget a profile with what it knows. Its people get a new profile of their own when they come back."""
+        for queue_id in self.engine.active_queues:
+            session = self.engine.session(queue_id)
+            if session is not None and session.profile_id == profile:
+                await self.engine.stop(queue_id)
+        try:
+            await self.hass.async_add_executor_job(self.library.delete_profile, profile, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_profile") from err
+        except ValueError as err:
+            raise MixtapeError("main_profile", str(err)) from err
+        for key, current in (
+            (SETTING_PLAYER_PROFILES, self.player_owners),
+            (SETTING_PLAYER_DEFAULTS, self.player_defaults),
+        ):
+            kept = {queue: owner for queue, owner in current.items() if owner != profile}
+            if kept != current:
+                await self.hass.async_add_executor_job(self.library.set_setting, key, kept)
+        await self._async_refresh_settings()
+        await self._async_refresh_songs()
+
+    async def async_copy_library(self, source: int, favorites_only: bool, actor: Actor) -> int:
+        """Take another profile's songs into a library of its own, without ratings."""
+        target = actor.profile_id or self.main_profile
+        if target == self.main_profile:
+            raise MixtapeError("unsupported", "The main library is the backend's")
+        if self.find_profile(source) is None:
+            raise MixtapeError("unknown_profile")
+        copied = await self.hass.async_add_executor_job(
+            self.library.copy_library, source, target, favorites_only, actor
+        )
+        await self._async_refresh_songs()
+        return copied
 
     # ------------------------------------------------------------------- events
 
@@ -787,6 +851,7 @@ class MixtapeManager:
         backend = self._queue_backend(queue_id)
         if not uris:
             return []
+        uris = await self._async_playable(uris, profile)
         if mode == "play" and position is None:
             await self._async_claim(queue_id, profile)
         try:
@@ -879,9 +944,14 @@ class MixtapeManager:
         offset: int,
         profile: int | None = None,
     ) -> dict[str, Any]:
-        """A page of the library."""
+        """A page of a profile's library. A library that lives in Mixtape is read from there; playlists are shared."""
         if media_type not in MEDIA_TYPES:
             raise MixtapeError("unknown_media_type")
+        if not self._is_main_profile(profile) and media_type != "playlist":
+            items = await self.hass.async_add_executor_job(
+                lambda: self.library.own_items(media_type, profile, search, favorite, limit, offset)
+            )
+            return {"items": items, "offset": offset, "more": len(items) >= limit}
         try:
             entries = await self._browse_backend().browse(
                 media_type, search=(search or "").strip() or None, favorite=favorite or None, limit=limit, offset=offset
@@ -898,7 +968,22 @@ class MixtapeManager:
             found = await self._browse_backend().search(query.strip(), limit)
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
-        return {media_type: await self._async_entries(entries, profile) for media_type, entries in found.items()}
+        result = {media_type: await self._async_entries(entries, profile) for media_type, entries in found.items()}
+        if self._is_main_profile(profile):
+            return result
+        # A library of its own: what it has comes first, the backend's library counts as the catalog
+        for media_type in ("track", "album", "artist"):
+            own = await self.hass.async_add_executor_job(
+                lambda kind=media_type: self.library.own_items(kind, profile, query, False, limit, 0)
+            )
+            songs = {entry.get("song_id") for entry in own if entry.get("song_id")}
+            rest = [
+                {**entry, "in_library": False} if media_type != "track" else entry
+                for entry in result.get(media_type, [])
+                if not (media_type == "track" and entry.get("song_id") in songs)
+            ]
+            result[media_type] = [*own, *rest]
+        return result
 
     async def async_children(
         self, media_type: str, item_id: str, provider: str, profile: int | None = None
@@ -906,6 +991,8 @@ class MixtapeManager:
         """The tracks of an album or a playlist, or the albums and tracks of an artist."""
         if media_type not in ("album", "playlist", "artist"):
             raise MixtapeError("unknown_media_type")
+        if provider == OWN_PROVIDER:
+            return await self.hass.async_add_executor_job(self.library.own_children, media_type, item_id, profile)
         try:
             found = await self._browse_backend().children(media_type, item_id, provider)
         except BackendError as err:
@@ -920,7 +1007,23 @@ class MixtapeManager:
             raise MixtapeError("backend_failed", str(err)) from err
         return await self._async_entries([entry for entry in found if entry.editable])
 
-    async def async_add_to_playlist(self, playlist_id: str, uris: list[str]) -> None:
+    async def _async_playable(self, uris: list[str], profile: int | None) -> list[str]:
+        """Addresses the backend can play: albums and artists of a library in Mixtape become their songs."""
+        if not any(uri.startswith(f"{OWN_PROVIDER}://") for uri in uris):
+            return uris
+        playable: list[str] = []
+        for uri in uris:
+            if not uri.startswith(f"{OWN_PROVIDER}://"):
+                playable.append(uri)
+                continue
+            song_ids = await self.hass.async_add_executor_job(self.library.songs_of, uri, profile)
+            playable.extend(await self.hass.async_add_executor_job(self.library.play_uris, song_ids))
+        if not playable:
+            raise MixtapeError("unknown_song")
+        return playable
+
+    async def async_add_to_playlist(self, playlist_id: str, uris: list[str], profile: int | None = None) -> None:
+        uris = await self._async_playable(uris, profile)
         try:
             await self._browse_backend().add_to_playlist(playlist_id, uris)
         except BackendError as err:
@@ -992,6 +1095,9 @@ class MixtapeManager:
     def _is_main(self, actor: Actor | None) -> bool:
         return actor is None or actor.profile_id in (None, self.main_profile)
 
+    def _is_main_profile(self, profile: int | None) -> bool:
+        return profile in (None, self.main_profile)
+
     async def async_add_to_library(self, uri: str, actor: Actor | None = None) -> str | None:
         """Take an item into a library. Returns its library URI, if the backend tells it.
 
@@ -1007,10 +1113,15 @@ class MixtapeManager:
         await self._async_record_library(actor, uri, True)
         return added
 
-    async def _async_own_library(self, uri: str, in_library: bool, actor: Actor) -> int:
-        """Put a track or a whole album into a profile's own library, or take it out. Returns how many songs moved."""
+    async def _async_own_library(self, uri: str, in_library: bool, actor: Actor) -> list[int]:
+        """Put a track or a whole album into a profile's own library, or take it out. Returns the songs that moved."""
         provider, media_type, item_id = split_uri(uri)
-        if media_type == "track":
+        if provider == OWN_PROVIDER:
+            song_ids = await self.hass.async_add_executor_job(self.library.songs_of, uri, actor.profile_id)
+            label = ""
+            if not song_ids:
+                raise MixtapeError("unknown_song")
+        elif media_type == "track":
             song_ids, label = [await self._async_own_song(uri)], ""
         elif media_type == "album":
             try:
@@ -1072,8 +1183,9 @@ class MixtapeManager:
         Returns the URI to take it into the library again.
         """
         if actor is not None and not self._is_main(actor):
-            await self._async_own_library(uri, False, actor)
-            return uri
+            moved = await self._async_own_library(uri, False, actor)
+            # Exactly these songs come back with an undo
+            return own_uri("songs", ",".join(map(str, moved)))
         backend = self._browse_backend()
         provider, media_type, item_id = split_uri(uri)
         if media_type not in ("track", "album"):

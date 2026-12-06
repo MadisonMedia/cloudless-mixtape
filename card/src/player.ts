@@ -785,6 +785,11 @@ export class MixtapePlayer extends LitElement {
                     : (rotation.preset ?? t("rotation"))}</span>
                 </button>`
               : nothing}
+            ${player?.profile && this._snapshot?.profile && player.profile.id !== this._snapshot.profile.id && attributes.media_title
+              ? html`<span class="chip" title=${t("plays_for", { name: player.profile.name })}>
+                  ${icon("account")}<span>${t("plays_for", { name: player.profile.name })}</span>
+                </span>`
+              : nothing}
             ${player?.sleep_until
               ? html`<button class="chip" @click=${() => this._openSheet({ kind: "sleep" })}>
                   ${icon("sleep")}<span><cloudless-mixtape-countdown .until=${player.sleep_until}></cloudless-mixtape-countdown></span>

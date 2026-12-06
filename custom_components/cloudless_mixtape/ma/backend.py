@@ -462,6 +462,9 @@ def parse_track(data: Any, library_only: bool = True) -> BackendTrack | None:
         genres=_genres(metadata.get("genres")),
         added_at=_timestamp(data.get("date_added")),
         released=released,
+        image=_image(data.get("image"))
+        or _first_image(data)
+        or (_image(album.get("image")) or _first_image(album) if isinstance(album, dict) else None),
     )
 
 

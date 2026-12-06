@@ -92,6 +92,31 @@ export interface Rotation {
   preset: string | null;
   settings: MixSettings;
   auto_items: string[];
+  /** The profile Rotation draws for: its library, ratings and plays. */
+  profile_id?: number | null;
+}
+
+/** A person in Mixtape. The main profile's library and hearts are Music Assistant's. */
+export interface ProfileRef {
+  id: number;
+  name: string;
+  main?: boolean;
+}
+
+export interface ProfileInfo extends ProfileRef {
+  main: boolean;
+  /** Home Assistant users that act as this profile; only admins see them. */
+  users?: { user_id: string; name: string }[];
+  /** Players that play for this profile when nobody started what plays. */
+  default_players?: string[];
+}
+
+/** Somebody who can sign in to Home Assistant, with the profile they act as. */
+export interface ProfileUser {
+  user_id: string;
+  name: string;
+  admin: boolean;
+  profile: number | null;
 }
 
 export interface PlayerState {
@@ -106,6 +131,8 @@ export interface PlayerState {
   sleep_until: number | null;
   song: Song | null;
   rotation: Rotation | null;
+  /** Whom the player plays for: who started what plays there, otherwise its default. */
+  profile?: ProfileRef;
   /** Seconds the lyrics run later than the player reports, for players that delay the sound. */
   lyrics_offset?: number;
 }
@@ -120,6 +147,8 @@ export interface Snapshot {
   connected: boolean;
   /** The version of the card the integration serves, as in the `?v=` of its address. */
   frontend_version?: string;
+  /** The profile of who looks: ratings, presets and settings are its own. */
+  profile?: ProfileRef & { main: boolean };
   settings: RatingSettings;
   presets: Preset[];
   saved_groups?: SavedGroup[];

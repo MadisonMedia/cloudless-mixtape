@@ -66,6 +66,11 @@ def artists_compatible(key_a: str, key_b: str) -> bool:
     return tokens_a <= tokens_b or tokens_b <= tokens_a
 
 
+def search_words(query: str) -> list[str]:
+    """The words of a search, folded like the keys, so "Beyoncé" finds "beyonce"."""
+    return _fold(query or "").split()
+
+
 def normalize_isrc(isrc: str) -> str:
     """ISRC in upper case without dashes or spaces."""
     return re.sub(r"[^A-Z0-9]", "", (isrc or "").upper())

@@ -54,6 +54,7 @@ class BackendTrack:
     genres: list[str] = field(default_factory=list)
     added_at: int | None = None  # unix seconds
     released: str | None = None  # "YYYY-MM-DD", "YYYY-MM" or "YYYY"
+    image: str | None = None  # a cover a browser can load
 
 
 @dataclass(slots=True)

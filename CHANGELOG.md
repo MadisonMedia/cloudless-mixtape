@@ -43,6 +43,8 @@ The foundation. Not released yet.
 - Profiles: everybody who signs in to Home Assistant has their own ratings, hearts, plays, presets, rating settings and library. The owner of Home Assistant keeps everything Mixtape knew so far and is the only one whose library and hearts are kept in step with Music Assistant; the libraries of the others live in Mixtape. Further Home Assistant users can act as an existing profile, for example the user of a shared screen.
 - A player plays for whoever started the music on it, otherwise for a default of its own: plays, the sensor and voice commands follow that profile.
 - The actions `rate`, `set_favorite`, `start_rotation`, `set_rotation` and `export` take an optional `profile`. Only admins and automations act in another person's profile.
+- Profiles in the card: the settings show the own profile with its name, and a profile with a library of its own can take over the songs of another profile, all or only the favorites. Admins choose which profile each Home Assistant user acts as, delete profiles and set whom each player plays for by default. Everybody chooses hearts or stars for their own profile.
+- A library of its own in the Library tab: tracks, albums and artists come from Mixtape, with search, covers and hearts; whole albums go in and out, with an exact undo. The player shows whom it plays for when that is somebody else.
 - A change log: every rating, heart, preset, setting, link and change to a library is written down with time, person, profile and where it came from, also changes made in Music Assistant or at the provider. Bigger changes such as a new threshold are one entry with their songs as parts. Entries are kept for a year. The rating history of earlier versions is its start.
 
 ### Changed

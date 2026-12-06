@@ -35,6 +35,8 @@ Mixtape needs Music Assistant 2.10 or newer. It talks to Music Assistant directl
 
 Everybody who signs in to Home Assistant has their own profile: ratings, hearts, plays, presets, the rating settings and a library of their own. The owner of Home Assistant has the main profile. Its library and hearts are those of Music Assistant and are kept in step with it; the libraries of the other profiles live in Mixtape and never reach the provider's account. A user who only stands for a shared screen can act as an existing profile.
 
+In the card's settings everybody names their profile and chooses hearts or stars for it; a profile with a library of its own can take over another profile's songs. Admins choose which profile each Home Assistant user acts as, delete profiles and set whom each player plays for by default. The Library tab shows a library of its own from Mixtape, with tracks, albums and artists.
+
 A player plays for whoever started the music on it, otherwise for the profile set as its default, otherwise for the main profile. Plays, the player's sensor and voice commands without a person follow that profile.
 
 Mixtape keeps a change log of every rating, heart, preset, setting, link and change to a library: when, who, in which profile and where it came from, also when it came from Music Assistant or the provider. Entries are kept for a year.

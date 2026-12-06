@@ -87,7 +87,8 @@ async def test_two_people_rate_apart(
     assert playing.song_view("kitchen", main)["rating"] == 100
 
     # Who sees which profiles, and what was changed
-    assert [entry["id"] for entry in (await send(hass, other, "profiles"))["result"]] == [own]
+    seen = (await send(hass, other, "profiles"))["result"]
+    assert sorted(entry["id"] for entry in seen) == sorted([own, main]) and "users" not in seen[0]
     assert len((await send(hass, admin, "profiles"))["result"]) == 2
     changes = (await send(hass, other, "changes"))["result"]
     assert [(change["kind"], change["new"]["rating"]) for change in changes if change["kind"] == "rating"] == [
@@ -215,3 +216,120 @@ async def test_a_whole_album_into_an_own_library(
     assert {"1", "2"} <= set(fake_ma.tracks)
     main = await hass.async_add_executor_job(playing.library.candidates, playing.main_profile)
     assert len(main) == 2
+
+
+async def test_a_library_of_its_own_in_the_card(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    fake_ma: FakeMusicAssistant,
+    hass_ws_client,
+    hass_read_only_access_token,
+) -> None:
+    fake_ma.add(ma_track(1, "Heroes", ["David Bowie"], album="Heroes", provider_id="a1", year=1977))
+    fake_ma.add(ma_track(2, "Beauty and the Beast", ["David Bowie"], album="Heroes", provider_id="a2", year=1977))
+    fake_ma.add(ma_track(3, "Halo", ["Beyoncé"], album="I Am... Sasha Fierce", provider_id="a3", favorite=True))
+    fake_ma.tracks["1"]["album"]["image"] = {"type": "thumb", "path": "https://img.example/heroes.jpg"}
+    fake_ma.add_queue("kitchen", "Kitchen")
+    er.async_get(hass).async_get_or_create("media_player", "music_assistant", "kitchen", suggested_object_id="kitchen")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+    playing = entry.runtime_data
+    admin = await hass_ws_client(hass)
+    await send(hass, admin, "lookup", uris=[])
+    other = await hass_ws_client(hass, hass_read_only_access_token)
+
+    # Empty at first; then Lena takes over the main profile's favorites and adds an album
+    assert (await send(hass, other, "library/list", media_type="track"))["result"]["items"] == []
+    copied = await send(hass, other, "profiles/copy_library", source=playing.main_profile, favorites_only=True)
+    assert copied["result"] == {"songs": 1}
+    fake_ma.answers["music/albums/album_tracks"] = [fake_ma.tracks["1"], fake_ma.tracks["2"]]
+    assert (await send(hass, other, "library/add", uri="library://album/1"))["success"]
+
+    tracks = (await send(hass, other, "library/list", media_type="track"))["result"]["items"]
+    assert [item["title"] for item in tracks] == ["Beauty and the Beast", "Halo", "Heroes"]
+    assert tracks[2]["image"] == "https://img.example/heroes.jpg" and tracks[2]["uri"] == "library://track/1"
+    assert all(item["in_library"] for item in tracks)
+    albums = (await send(hass, other, "library/list", media_type="album"))["result"]["items"]
+    assert [(item["title"], item["artists"], item["year"]) for item in albums] == [
+        ("Heroes", ["David Bowie"], 1977),
+        ("I Am... Sasha Fierce", ["Beyoncé"], None),
+    ]
+    artists = (await send(hass, other, "library/list", media_type="artist"))["result"]["items"]
+    assert [item["title"] for item in artists] == ["Beyoncé", "David Bowie"]
+    favorites = (await send(hass, other, "library/list", media_type="track", favorite=True))["result"]["items"]
+    assert favorites == []  # hearts were not copied
+    assert [
+        i["title"]
+        for i in (await send(hass, other, "library/list", media_type="track", search="beyonce"))["result"]["items"]
+    ] == ["Halo"]
+
+    # Opening and playing an album of her own
+    heroes = albums[0]
+    opened = await send(hass, other, "library/open", media_type="album", item_id=heroes["item_id"], provider="mixtape")
+    assert [item["title"] for item in opened["result"]["tracks"]] == ["Heroes", "Beauty and the Beast"]
+    bowie = await send(
+        hass, other, "library/open", media_type="artist", item_id=artists[1]["item_id"], provider="mixtape"
+    )
+    assert [item["title"] for item in bowie["result"]["albums"]] == ["Heroes"]
+    response = await send(hass, other, "queue/add", player_id=PLAYER, uris=[heroes["uri"]], mode="play")
+    assert response["success"], response
+    played = [item["media_item"]["uri"] for item in fake_ma.queue_items["kitchen"]]
+    assert played == ["library://track/1", "library://track/2"]
+
+    # Search: what she has comes first, the rest of the house counts as catalog
+    library_album = {
+        "item_id": "1",
+        "provider": "library",
+        "name": "Heroes",
+        "uri": "library://album/1",
+        "media_type": "album",
+    }
+    fake_ma.answers["music/search"] = {"tracks": [fake_ma.tracks["1"]], "albums": [library_album]}
+    found = await send(hass, other, "library/search", query="heroes")
+    assert found["success"], found
+    found = found["result"]
+    assert found["album"][0]["provider"] == "mixtape" and found["album"][0]["in_library"] is True
+    assert found["album"][1]["uri"] == "library://album/1" and found["album"][1]["in_library"] is False
+    assert [item["song_id"] for item in found["track"]] == [2, 1]  # by album name too, and each song once
+
+    # Taking the album out can be undone exactly
+    removed = await send(hass, other, "library/remove", uri=heroes["uri"])
+    restore = removed["result"]["restore_uri"]
+    assert restore.startswith("mixtape://songs/")
+    assert [
+        item["title"] for item in (await send(hass, other, "library/list", media_type="track"))["result"]["items"]
+    ] == ["Halo"]
+    response = await send(hass, other, "library/add", uri=restore)
+    assert response["success"], response
+    assert len((await send(hass, other, "library/list", media_type="track"))["result"]["items"]) == 3
+    # The main profile still sees Music Assistant's library
+    assert len((await send(hass, admin, "library/list", media_type="track"))["result"]["items"]) == 3
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_managing_profiles(
+    hass: HomeAssistant, playing, hass_ws_client, hass_admin_user, hass_read_only_user, hass_read_only_access_token
+) -> None:
+    admin = await hass_ws_client(hass)
+    await send(hass, admin, "lookup", uris=[])
+    other = await hass_ws_client(hass, hass_read_only_access_token)
+    await send(hass, other, "lookup", uris=[])
+    own = playing.cached_profile_for_user(hass_read_only_user.id)
+
+    users = {user["user_id"]: user for user in (await send(hass, admin, "profiles/users"))["result"]}
+    assert users[hass_read_only_user.id]["profile"] == own and users[hass_admin_user.id]["admin"] is True
+    assert (await send(hass, other, "profiles/users"))["success"] is False
+
+    assert (await send(hass, other, "profiles/rename", target=own, name="Lena"))["success"]
+    assert playing.profile_name(own) == "Lena"
+    assert (await send(hass, other, "profiles/rename", target=playing.main_profile, name="Nope"))["success"] is False
+    assert (await send(hass, other, "profiles/copy_library", source=own))["success"]
+    assert (await send(hass, admin, "profiles/copy_library", source=own))["error"]["code"] == "unsupported"
+
+    # A new profile of their own, then the old one goes
+    await send(hass, admin, "profiles/assign", user_id=hass_read_only_user.id, target=None)
+    fresh = playing.cached_profile_for_user(hass_read_only_user.id)
+    assert fresh not in (own, playing.main_profile)
+    result = (await send(hass, admin, "profiles/delete", target=own))["result"]
+    assert own not in [entry["id"] for entry in result]
+    assert (await send(hass, admin, "profiles/delete", target=playing.main_profile))["error"]["code"] == "main_profile"
