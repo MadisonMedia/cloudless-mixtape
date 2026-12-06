@@ -32,3 +32,17 @@ The foundation. Not released yet.
 - Swiping titles in the queue (right: play next, left: remove) and undo after a removal.
 - The action `export` writes all songs with ratings, hearts, dates, identifiers and play counts to a JSON or CSV file in `/config/cloudless_mixtape/export/`.
 - A websocket API for the player card and apps: live state, rating, lookups for list rows, Rotation, presets, the queue and a preview of how often songs come up.
+- Swipe actions in queue and library with visible actions: a short swipe offers buttons, a full swipe acts at once; removing from the library asks first (can be switched off) and can be undone; removed rows stay a moment with Undo. Rows show their actions right away on wide cards, and lists rate through a small rating window.
+- Drag and drop in the queue; "More like this" from similar tracks and the hits of similar artists, from the catalog or only your library, to play at once, next or later; a new playlist from "Add to playlist"; a lyrics offset per player.
+- Animations throughout the card, a short confirmation with Undo for every action, and a notice with "Reload" when the card is older than the integration.
+- Devices tab: the player shown on top with its song, controls and volume, its group with a group volume, other groups as blocks, other players on one line ordered by room, device icons, covers, mute, play and pause, and unreachable players folded away. A device can be marked as this device, so the page starts with it there.
+- Kept groups: saved under a name, brought back with one tap, renamed, edited, with Rotation, a group sleep timer and splitting up in their menu. An active kept group holds its members, also speakers that are away, brings them back when they are free, and shows changes made by hand to keep or reset.
+- The sidebar page fits phones: an app-like tab bar, and the top folds into a slim bar while scrolling.
+- Sliders move only on a clear sideways drag, so scrolling over them changes nothing.
+- Brand icon: a tilted cassette.
+
+### Changed
+
+- Zero stars are gone: zero means not rated, the lowest rating is half a star. Old zero ratings become unrated.
+- Rotation keeps ten songs waiting after the one that plays and refills on every change; songs left from a stopped Rotation are replaced when it starts again. It waits a few seconds after a skip before it touches the queue.
+- Genres are cleaned of blanks, stray quotes and doubles.
