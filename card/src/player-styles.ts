@@ -1241,6 +1241,29 @@ export const playerStyles = css`
     width: 15px;
     height: 15px;
   }
+  .group-change {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    margin: 2px 14px 6px;
+    font-size: 13px;
+    color: var(--mx-sub);
+  }
+  .group-change-text {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
+  .group-change-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .group-change .pill {
+    min-height: 32px;
+    padding: 0 12px;
+    font-size: 13px;
+  }
   .group-warning {
     display: flex;
     align-items: center;

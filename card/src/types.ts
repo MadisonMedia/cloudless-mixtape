@@ -14,6 +14,19 @@ export interface SavedGroup {
   last_used?: number;
 }
 
+/** A kept group that Mixtape holds together right now. */
+export interface ActiveGroup {
+  leader: string;
+  group_id: string;
+  /** Who should be in it, also speakers that cannot be reached. */
+  members: string[];
+  /** Differences to the kept group, made by hand. */
+  added: string[];
+  removed: string[];
+  /** Members that can be reached but play something else meanwhile. */
+  waiting: string[];
+}
+
 export interface Hass {
   states: Record<string, HassEntity>;
   /** The registries the frontend keeps: entity → device and area, device → model and area, area names. */
@@ -110,6 +123,7 @@ export interface Snapshot {
   settings: RatingSettings;
   presets: Preset[];
   saved_groups?: SavedGroup[];
+  active_groups?: ActiveGroup[];
   players: PlayerState[];
 }
 

@@ -64,6 +64,7 @@ from .core.radio import (
 )
 from .core.rotation import normalize_settings
 from .frontend import DATA_CARD_URL, card_version
+from .groups import GroupKeeper
 from .ma.backend import (
     EVENT_ADDED,
     EVENT_DELETED,
@@ -145,6 +146,7 @@ class MixtapeManager:
         self._unsub_playlists: Any = None
         self._playlist_lock = asyncio.Lock()
         self._stopping = False
+        self.groups = GroupKeeper(self)
 
     @property
     def signal(self) -> str:
@@ -161,6 +163,7 @@ class MixtapeManager:
         await self.hass.async_add_executor_job(self._seed_presets)
         self.frontend_version = await self._async_frontend_version()
         await self._async_refresh_settings()
+        await self.groups.async_load()
         await self.engine.load()
         self.entry.async_create_background_task(self.hass, self._async_run(), "cloudless_mixtape_connection")
         minutes = self.entry.options.get(CONF_SYNC_INTERVAL, DEFAULT_SYNC_INTERVAL)
@@ -174,6 +177,7 @@ class MixtapeManager:
 
     async def async_stop(self) -> None:
         self._stopping = True
+        self.groups.stop()
         if self._unsub_interval is not None:
             self._unsub_interval()
         if self._unsub_playlists is not None:
@@ -979,6 +983,7 @@ class MixtapeManager:
         groups.insert(position, group)
         await self.hass.async_add_executor_job(self.library.set_setting, SETTING_SAVED_GROUPS, groups)
         self.saved_groups = groups
+        await self.groups.async_saved_changed(before, group)
         async_dispatcher_send(self.hass, self.signal)
         return group
 
@@ -992,6 +997,29 @@ class MixtapeManager:
         self.saved_groups = groups
         async_dispatcher_send(self.hass, self.signal)
 
+    async def async_activate_group(self, group_id: str) -> str:
+        """Bring a kept group together and hold it together. Returns its leader."""
+        try:
+            return await self.groups.async_activate(group_id)
+        except KeyError as err:
+            raise MixtapeError("bad_group") from err
+        except LookupError as err:
+            raise MixtapeError("group_unreachable") from err
+
+    async def async_group_action(self, action: str, leader: str, member: str | None = None) -> None:
+        """Keep the changes of an active group, reset it to the kept members, or bring a member back."""
+        try:
+            if action == "adopt":
+                await self.groups.async_adopt(leader)
+            elif action == "reset":
+                await self.groups.async_reset(leader)
+            elif action == "drop":
+                await self.groups.async_drop(leader, member or "")
+            else:
+                await self.groups.async_rejoin(leader, member or "")
+        except KeyError as err:
+            raise MixtapeError("bad_group") from err
+
     async def async_delete_group(self, group_id: str) -> dict[str, Any] | None:
         """Forget a kept group. Returns it, so it can be taken back."""
         group = next((entry for entry in self.saved_groups if entry["id"] == group_id), None)
@@ -1000,6 +1028,7 @@ class MixtapeManager:
         groups = [entry for entry in self.saved_groups if entry["id"] != group_id]
         await self.hass.async_add_executor_job(self.library.set_setting, SETTING_SAVED_GROUPS, groups)
         self.saved_groups = groups
+        await self.groups.async_saved_deleted(group_id)
         async_dispatcher_send(self.hass, self.signal)
         return group
 
@@ -1292,6 +1321,7 @@ class MixtapeManager:
             "settings": self.settings,
             "presets": self.presets,
             "saved_groups": self.saved_groups,
+            "active_groups": self.groups.snapshot(),
             "players": [state for queue_id in self.queues if (state := self.player_state(queue_id)) is not None],
         }
 

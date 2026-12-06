@@ -361,6 +361,40 @@ async def ws_groups_save(hass: HomeAssistant, connection: Any, msg: dict[str, An
     return await manager.async_save_group(msg["name"], msg["members"], msg.get("group_id"))
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/groups/activate", vol.Required("group_id"): str})
+async def ws_groups_activate(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Bring a kept group together; Mixtape holds it together from then on."""
+    return {"leader": await manager.async_activate_group(msg["group_id"])}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/groups/adopt", vol.Required("leader"): str})
+async def ws_groups_adopt(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Keep the members an active group has now as the kept group."""
+    await manager.async_group_action("adopt", msg["leader"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/groups/reset", vol.Required("leader"): str})
+async def ws_groups_reset(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Bring an active group back to the kept members."""
+    await manager.async_group_action("reset", msg["leader"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/groups/rejoin", vol.Required("leader"): str, vol.Required("member"): str})
+async def ws_groups_rejoin(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Bring back a member of an active group that plays something else meanwhile."""
+    await manager.async_group_action("rejoin", msg["leader"], msg["member"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/groups/drop", vol.Required("leader"): str, vol.Required("member"): str})
+async def ws_groups_drop(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Take a member out of an active group, also one that cannot be reached."""
+    await manager.async_group_action("drop", msg["leader"], msg["member"])
+    return None
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/groups/use", vol.Required("group_id"): str})
 async def ws_groups_use(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """A kept group plays together now."""
@@ -530,6 +564,11 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_groups_save,
         ws_groups_delete,
         ws_groups_use,
+        ws_groups_activate,
+        ws_groups_adopt,
+        ws_groups_reset,
+        ws_groups_rejoin,
+        ws_groups_drop,
         ws_library_playlists,
         ws_remove_from_playlist,
         ws_create_playlist,

@@ -42,22 +42,6 @@ const FEATURE_GROUPING = 524288;
 const FEATURE_SHUFFLE = 32768;
 const FEATURE_REPEAT = 262144;
 const STORE_LYRICS = "cloudless_mixtape_lyrics";
-const INTENDED_KEY = "cloudless_mixtape_intended_groups";
-
-/** Kept groups brought back with only their leader reachable, remembered across reloads. */
-function readIntended(): [string, string][] {
-  try {
-    const stored = JSON.parse(lsGet(INTENDED_KEY) ?? "[]");
-    return Array.isArray(stored) ? stored.filter((entry) => Array.isArray(entry) && entry.length === 2) : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeIntended(map: Map<string, string>): void {
-  lsSet(INTENDED_KEY, JSON.stringify([...map.entries()]));
-}
-
 const TABS: Tab[] = ["queue", "library", "devices", "mix", "stats", "settings"];
 const TAB_ICONS: Record<Tab, IconName> = {
   queue: "queue",
@@ -1036,9 +1020,20 @@ export class MixtapePlayer extends LitElement {
     const mine = current?.entity_id ? hass.states[current.entity_id] : undefined;
     const canGroup = !!mine && ((mine.attributes.supported_features ?? 0) & FEATURE_GROUPING) > 0;
 
-    // Every group the players report, its leader first; a player stands in one place only
+    // Active kept groups first: Mixtape knows who belongs to them, also speakers that went away
     const groups: PlayerState[][] = [];
     const placed = new Set<string>();
+    const actives = this._snapshot?.active_groups ?? [];
+    const waitingFor = new Map<string, string>(); // member → leader it can be brought back to
+    for (const active of actives) {
+      const ids = [active.leader, ...active.members.filter((id) => id !== active.leader)];
+      const list = ids.map((id) => byId.get(id)).filter((entry): entry is PlayerState => !!entry && !placed.has(entry.entity_id!));
+      if (!list.length || list[0].entity_id !== active.leader) continue;
+      list.forEach((entry) => placed.add(entry.entity_id!));
+      groups.push(list);
+      active.waiting.forEach((id) => waitingFor.set(id, active.leader));
+    }
+    // Then every group the players report, its leader first; a player stands in one place only
     for (const player of all) {
       const ids = entityOf(player).attributes.group_members;
       if (!Array.isArray(ids) || ids.length < 2 || placed.has(ids[0])) continue;
@@ -1046,46 +1041,6 @@ export class MixtapePlayer extends LitElement {
       if (list.length < 2 || list.some((entry) => placed.has(entry.entity_id!))) continue;
       list.forEach((entry) => placed.add(entry.entity_id!));
       groups.push(list);
-    }
-    // A kept group whose other speakers cannot be reached still shows as the group, with them marked
-    const unreachable = (id: string) => {
-      const player = byId.get(id);
-      return !!player && !reachableOf(player);
-    };
-    const completeWith = (group: PlayerState[], kept: SavedGroup | undefined) => {
-      if (!kept) return;
-      for (const id of kept.members) {
-        const player = byId.get(id);
-        if (player && !placed.has(id)) {
-          group.push(player);
-          placed.add(id);
-        }
-      }
-    };
-    for (const group of groups) {
-      const ids = new Set(group.map((player) => player.entity_id!));
-      completeWith(
-        group,
-        (this._snapshot?.saved_groups ?? []).find(
-          (kept) => [...ids].every((id) => kept.members.includes(id)) && kept.members.every((id) => ids.has(id) || unreachable(id)),
-        ),
-      );
-    }
-    for (const [leaderId, keptId] of byId.size ? [...this._intended] : []) {
-      const leader = byId.get(leaderId);
-      const kept = (this._snapshot?.saved_groups ?? []).find((entry) => entry.id === keptId);
-      const still =
-        leader && reachableOf(leader) && kept && kept.members.includes(leaderId) && kept.members.every((id) => id === leaderId || unreachable(id));
-      if (!still) {
-        // the others came back, the leader left, or the group is gone: nothing to hold together any more
-        this._forgetIntended(leaderId);
-        continue;
-      }
-      if (placed.has(leaderId)) continue;
-      const group = [leader];
-      placed.add(leaderId);
-      completeWith(group, kept);
-      if (group.length > 1) groups.push(group);
     }
     const topGroup = current ? groups.find((group) => group.includes(current)) : undefined;
     const otherGroups = groups.filter((group) => group !== topGroup);
@@ -1174,7 +1129,18 @@ export class MixtapePlayer extends LitElement {
       const hasVolume = reachable && Number.isFinite(Number(entityOf(player).attributes.volume_level));
       const name = html`<span class="device-name">${icon(this._deviceIcon(player), "dev-ic")}${nameOf(player)}</span>`;
       let buttons: unknown = nothing;
-      if (reachable && here) {
+      const backTo = place !== "free" ? waitingFor.get(player.entity_id!) : undefined;
+      const activeLeader = place !== "free" ? actives.find((entry) => entry.members.includes(player.entity_id!))?.leader : undefined;
+      if (backTo) {
+        buttons = html`${action("link", t("group_rejoin"), () =>
+          void this._ws({ type: "cloudless_mixtape/groups/rejoin", leader: backTo, member: player.entity_id }),
+        )}
+        ${action("remoteTv", t("control"), () => this._control(player))}`;
+      } else if (!reachable && activeLeader && activeLeader !== player.entity_id) {
+        buttons = action("linkOff", t("ungroup"), () =>
+          void this._ws({ type: "cloudless_mixtape/groups/drop", leader: activeLeader, member: player.entity_id }),
+        );
+      } else if (reachable && here) {
         const leads = topGroup?.[0] === player;
         buttons = topGroup ? action("linkOff", t(leads ? "dissolve_group" : "leave_group"), () => this._unjoin(player.entity_id!)) : nothing;
       } else if (reachable && place !== "free") {
@@ -1194,14 +1160,14 @@ export class MixtapePlayer extends LitElement {
         ${current && busy ? action("bringHere", t("bring_here"), () => this._bringHere(player, current)) : nothing}
         ${action("remoteTv", t("control"), () => this._control(player))}`;
       }
-      const actions = reachable ? html`<span class="device-actions">${buttons}</span>` : html`<span></span>`;
+      const actions = buttons !== nothing ? html`<span class="device-actions">${buttons}</span>` : html`<span></span>`;
       if (here) {
         return html`<div class="device hero mx-row-in ${self ? "self" : ""}" style="--i:${index}" data-flip=${player.entity_id!} aria-current="true">
           <div class="device-text">${name}</div>
           ${actions} ${hasVolume ? html`<div class="hero-volume">${volumeOf(player)}</div>` : nothing}
         </div>`;
       }
-      const note = !reachable ? t("state_off") : place === "free" && busy ? songOf(player) : "";
+      const note = !reachable ? t("state_off") : backTo ? t("plays_elsewhere") : place === "free" && busy ? songOf(player) : "";
       const twoLines = place === "free" && busy;
       const cover = twoLines ? coverOf(player) : nothing;
       return html`<div
@@ -1283,6 +1249,28 @@ export class MixtapePlayer extends LitElement {
       </div>`;
     };
 
+    // A kept group changed by hand says how, and offers to keep the change or go back
+    const groupChange = (group: PlayerState[]) => {
+      const active = actives.find((entry) => entry.leader === group[0]?.entity_id);
+      if (!active || (!active.added.length && !active.removed.length)) return nothing;
+      const kept = (this._snapshot?.saved_groups ?? []).find((saved) => saved.id === active.group_id);
+      if (!kept) return nothing;
+      const label = (id: string) => {
+        const player = byId.get(id);
+        return player ? nameOf(player) : (hass.states[id]?.attributes.friendly_name ?? id);
+      };
+      const parts = [...active.added.map((id) => `+ ${label(id)}`), ...active.removed.map((id) => `− ${label(id)}`)];
+      return html`<div class="group-change">
+        <span class="group-change-text">${t("group_changed")}: ${parts.join(" · ")}</span>
+        <span class="group-change-actions">
+          <button class="pill quiet" @click=${() => this._groupChange(active.leader, "adopt", kept.name)}>
+            <span>${t("group_adopt", { name: kept.name })}</span>
+          </button>
+          <button class="pill quiet" @click=${() => this._groupChange(active.leader, "reset", kept.name)}><span>${t("group_reset_button")}</span></button>
+        </span>
+      </div>`;
+    };
+
     let index = 0;
     // The block on top: the player shown here, alone or with its group
     const topBlock = () => {
@@ -1290,7 +1278,7 @@ export class MixtapePlayer extends LitElement {
       if (topGroup) {
         const members = [current, ...topGroup.filter((player) => player !== current)];
         return html`<div class="device-group here-block" role="group" aria-label=${t("group_tag")}>
-          ${head(topGroup[0], topGroup, true)} ${groupWarning(topGroup)} ${groupVolume(topGroup)}
+          ${head(topGroup[0], topGroup, true)} ${groupChange(topGroup)} ${groupWarning(topGroup)} ${groupVolume(topGroup)}
           ${repeat(members, (player) => player.entity_id!, (player) => row(player, index++, "top"))}
         </div>`;
       }
@@ -1307,7 +1295,7 @@ export class MixtapePlayer extends LitElement {
     // Other groups: the same build, a little quieter
     const groupBlock = (group: PlayerState[]) =>
       html`<div class="device-group other" role="group" aria-label=${t("group_tag")} data-flip=${"g:" + group[0].entity_id}>
-        ${head(group[0], group, false)} ${groupWarning(group)} ${groupVolume(group)}
+        ${head(group[0], group, false)} ${groupChange(group)} ${groupWarning(group)} ${groupVolume(group)}
         ${repeat(group, (player) => player.entity_id!, (player) => row(player, index++, "group", group[0].entity_id!))}
       </div>`;
 
@@ -1330,10 +1318,11 @@ export class MixtapePlayer extends LitElement {
       }))
       .sort((a, b) => Number(!a.area) - Number(!b.area) || a.name.localeCompare(b.name));
     const together = [topGroup, ...otherGroups].filter((group): group is PlayerState[] => !!group?.length);
+    const activeIds = new Set(actives.map((active) => active.group_id));
     const isTogether = (kept: SavedGroup) =>
+      activeIds.has(kept.id) ||
       together.some((group) => group.length === kept.members.length && group.every((player) => kept.members.includes(player.entity_id!)));
     const allKept = this._snapshot?.saved_groups ?? [];
-    this._noteKeptInUse(allKept.filter(isTogether));
     const saved = allKept.filter((kept) => !isTogether(kept)).sort((a, b) => (b.last_used ?? 0) - (a.last_used ?? 0) || a.name.localeCompare(b.name));
 
     return html`${saved.length ? this._renderSavedGroups(t, saved) : nothing}
@@ -1437,6 +1426,8 @@ export class MixtapePlayer extends LitElement {
 
   /** The kept group with exactly these players, if there is one. */
   private _keptGroup(group: PlayerState[]): SavedGroup | undefined {
+    const active = (this._snapshot?.active_groups ?? []).find((entry) => entry.leader === group[0]?.entity_id);
+    if (active) return (this._snapshot?.saved_groups ?? []).find((saved) => saved.id === active.group_id);
     const ids = new Set(group.map((player) => player.entity_id));
     return (this._snapshot?.saved_groups ?? []).find(
       (saved) => saved.members.length === ids.size && saved.members.every((id) => ids.has(id)),
@@ -1554,26 +1545,6 @@ export class MixtapePlayer extends LitElement {
       ></cloudless-mixtape-fold>`;
   }
 
-  /** A kept group brought back while only its leader could be reached: leader → kept group id. Kept per device. */
-  private _intended = new Map<string, string>(readIntended());
-
-  private _forgetIntended(leader: string): void {
-    if (!this._intended.delete(leader)) return;
-    writeIntended(this._intended);
-  }
-
-  /** Kept groups seen playing together; each new one is noted once as just used. */
-  private _keptInUse = new Set<string>();
-
-  private _noteKeptInUse(active: SavedGroup[]): void {
-    const ids = new Set(active.map((group) => group.id));
-    for (const id of ids) {
-      if (this._keptInUse.has(id)) continue;
-      queueMicrotask(() => void this._hass?.callWS({ type: "cloudless_mixtape/groups/use", group_id: id }).catch(() => undefined));
-    }
-    this._keptInUse = ids;
-  }
-
   private _chipTimer = 0;
   /** Until when a click is the end of a long press and must not bring the group together. */
   private _chipPressed = 0;
@@ -1677,33 +1648,18 @@ export class MixtapePlayer extends LitElement {
     </div>`;
   }
 
-  /** Bring a kept group together: the one that plays leads, otherwise the first; nothing is split up. */
-  private _restoreGroup(group: SavedGroup): void {
+  /** Bring a kept group together; Mixtape holds it together from then on, also with speakers that went away. */
+  private async _restoreGroup(group: SavedGroup): Promise<void> {
     const t = translator(this._hass);
-    const states = this._hass?.states ?? {};
-    const usable = group.members.filter((id) => states[id] && states[id].state !== "unavailable");
-    if (!usable.length) {
-      this._showToast({ text: t("group_unreachable", { name: group.name }) });
-      return;
-    }
-    const leader = usable.find((id) => states[id].state === "playing") ?? usable[0];
-    if (usable.length === 1) {
-      // Nothing to join yet: the group shows with its missing speakers marked
-      this._intended.set(leader, group.id);
-      writeIntended(this._intended);
-      this.requestUpdate();
-      this._showToast({ text: t("group_restored", { name: group.name }) });
-      return;
-    }
-    const present: string[] = Array.isArray(states[leader].attributes.group_members) ? states[leader].attributes.group_members : [];
-    const missing = usable.filter((id) => id !== leader && !present.includes(id));
-    if (!missing.length) {
-      this._showToast({ text: t("group_already", { name: group.name }) });
-      return;
-    }
-    this._hass!.callService("media_player", "join", { entity_id: leader, group_members: missing })
-      .then(() => this._showToast({ text: t("group_restored", { name: group.name }) }))
-      .catch((err) => this._fail(err));
+    const done = await this._ws({ type: "cloudless_mixtape/groups/activate", group_id: group.id });
+    if (done) this._showToast({ text: t("group_restored", { name: group.name }) });
+  }
+
+  /** An active group's changes by hand: keep them for the kept group, or go back to it. */
+  private async _groupChange(leader: string, action: "adopt" | "reset", name: string): Promise<void> {
+    const t = translator(this._hass);
+    const done = await this._ws({ type: `cloudless_mixtape/groups/${action}`, leader });
+    if (done) this._showToast({ text: t(action === "adopt" ? "group_adopted" : "group_reset", { name }) });
   }
 
   private _control(player: PlayerState): void {

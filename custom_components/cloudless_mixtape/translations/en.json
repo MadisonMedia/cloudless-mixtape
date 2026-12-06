@@ -216,6 +216,9 @@
     },
     "bad_group": {
       "message": "A group needs a name and at least two players."
+    },
+    "group_unreachable": {
+      "message": "None of the devices of this group can be reached."
     }
   }
 }
