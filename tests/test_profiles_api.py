@@ -189,3 +189,29 @@ async def test_a_shared_screen_acts_as_its_owner(
         latest = message["event"]
     assert latest is not None and latest["profile"]["id"] == playing.main_profile
     assert latest["players"][0]["song"]["rating"] == 100
+
+
+async def test_a_whole_album_into_an_own_library(
+    hass: HomeAssistant, playing, fake_ma: FakeMusicAssistant, hass_ws_client, hass_read_only_access_token
+) -> None:
+    await send(hass, await hass_ws_client(hass), "lookup", uris=[])  # the admin takes the main profile
+    other = await hass_ws_client(hass, hass_read_only_access_token)
+    catalog = ma_track("c3", "Starman", ["David Bowie"], album="Ziggy Stardust", isrc="GBX3")
+    catalog.update(provider="apple_music--abc", uri="apple_music--abc://track/c3")
+    fake_ma.answers["music/albums/album_tracks"] = [fake_ma.tracks["1"], fake_ma.tracks["2"], catalog]
+    fake_ma.answers["music/item_by_uri"] = lambda args: catalog if args["uri"].endswith("/c3") else None
+
+    response = await send(hass, other, "library/add", uri="apple_music--abc://album/z1")
+    assert response["success"], response
+    own = next(entry["id"] for entry in playing.profiles if not entry["main"])
+    candidates = await hass.async_add_executor_job(playing.library.candidates, own)
+    assert len(candidates) == 3
+    (change,) = [c for c in (await send(hass, other, "changes"))["result"] if c["kind"] == "library"]
+    assert change["parts"] == 3 and change["label"] == "David Bowie – Ziggy Stardust"
+
+    assert (await send(hass, other, "library/remove", uri="library://album/9"))["success"]
+    assert await hass.async_add_executor_job(playing.library.candidates, own) == []
+    # Music Assistant's library and the main profile are untouched
+    assert {"1", "2"} <= set(fake_ma.tracks)
+    main = await hass.async_add_executor_job(playing.library.candidates, playing.main_profile)
+    assert len(main) == 2

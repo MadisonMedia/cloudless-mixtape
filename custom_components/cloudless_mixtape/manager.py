@@ -998,9 +998,7 @@ class MixtapeManager:
         The main profile's library is the backend's, at the provider too. Other profiles keep theirs in Mixtape.
         """
         if actor is not None and not self._is_main(actor):
-            song_id = await self._async_own_song(uri)
-            await self.hass.async_add_executor_job(self.library.set_in_library, song_id, True, actor)
-            await self._async_refresh_songs()
+            await self._async_own_library(uri, True, actor)
             return uri
         try:
             added = await self._browse_backend().add_to_library(uri)
@@ -1008,6 +1006,33 @@ class MixtapeManager:
             raise MixtapeError("backend_failed", str(err)) from err
         await self._async_record_library(actor, uri, True)
         return added
+
+    async def _async_own_library(self, uri: str, in_library: bool, actor: Actor) -> int:
+        """Put a track or a whole album into a profile's own library, or take it out. Returns how many songs moved."""
+        provider, media_type, item_id = split_uri(uri)
+        if media_type == "track":
+            song_ids, label = [await self._async_own_song(uri)], ""
+        elif media_type == "album":
+            try:
+                tracks = (await self._browse_backend().children("album", item_id, provider)).get("tracks", [])
+            except BackendError as err:
+                raise MixtapeError("backend_failed", str(err)) from err
+            if not tracks:
+                raise MixtapeError("unknown_song")
+            known = await self.async_lookup([entry.uri for entry in tracks])
+            song_ids = [
+                known[entry.uri]["song_id"] if entry.uri in known else await self._async_own_song(entry.uri)
+                for entry in tracks
+            ]
+            named = next((entry for entry in tracks if entry.album), None)
+            label = _album_label(named) if named is not None else uri
+        else:
+            raise MixtapeError("unsupported")
+        moved = await self.hass.async_add_executor_job(
+            self.library.set_many_in_library, song_ids, in_library, actor, label
+        )
+        await self._async_refresh_songs()
+        return moved
 
     async def _async_own_song(self, uri: str) -> int:
         """The song behind a track URI; a track Mixtape does not know yet is asked for and noted."""
@@ -1047,9 +1072,7 @@ class MixtapeManager:
         Returns the URI to take it into the library again.
         """
         if actor is not None and not self._is_main(actor):
-            song_id = await self._async_own_song(uri)
-            await self.hass.async_add_executor_job(self.library.set_in_library, song_id, False, actor)
-            await self._async_refresh_songs()
+            await self._async_own_library(uri, False, actor)
             return uri
         backend = self._browse_backend()
         provider, media_type, item_id = split_uri(uri)
@@ -1717,6 +1740,11 @@ def _cell(key: str, value: Any) -> Any:
     if key.endswith("_at") or key == "last_played":
         return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S")
     return value
+
+
+def _album_label(entry: MediaEntry) -> str:
+    """How an album is named in the change log: its first artist and its title."""
+    return f"{entry.artists[0]} – {entry.album}" if entry.artists else entry.album
 
 
 def _track_key(track: BackendTrack | None) -> tuple[str, str] | None:

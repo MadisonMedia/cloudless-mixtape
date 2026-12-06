@@ -839,41 +839,77 @@ class Library:
 
         Only for profiles whose library is not the backend's: the backend tells what is in the main library.
         """
+        return self.set_many_in_library([song_id], in_library, actor) == 1
+
+    def set_many_in_library(
+        self, song_ids: Iterable[int], in_library: bool, actor: Actor | None = None, label: str = ""
+    ) -> int:
+        """Put songs into a profile's own library or take them out, e.g. a whole album. Returns how many changed.
+
+        Several songs are one entry in the change log, named by `label`, with each song as a part.
+        """
         actor = actor or Actor()
         pid = self._pid(actor.profile_id)
         if pid == self.main_profile:
             raise ValueError("The main library is the backend's")
+        song_ids = list(dict.fromkeys(song_ids))
         now = int(self._clock())
         with self.db.transaction() as conn:
-            song = self._require(conn, song_id)
-            state = self._state(conn, pid, song_id)
-            if bool(state["in_library"]) == in_library:
-                return False
-            if in_library:
-                conn.execute(
-                    """INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
-                       VALUES (?, ?, 1, ?, ?)
-                       ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
-                       added_at = COALESCE(profile_songs.added_at, excluded.added_at),
-                       added_source = COALESCE(profile_songs.added_source, excluded.added_source)""",
-                    (pid, song_id, now, SOURCE_SEEN),
+            songs = [self._require(conn, song_id) for song_id in song_ids]
+            moving = [song for song in songs if bool(self._state(conn, pid, song["id"])["in_library"]) != in_library]
+            if not moving:
+                return 0
+            group = None
+            if len(song_ids) > 1:
+                group = self._log(
+                    conn,
+                    actor,
+                    CHANGE_LIBRARY,
+                    "songs",
+                    label,
+                    {"in_library": not in_library, "songs": len(moving)},
+                    {"in_library": in_library, "songs": len(moving)},
+                    pid=pid,
                 )
-            else:
-                conn.execute(
-                    "UPDATE profile_songs SET in_library = 0, removed_at = ? WHERE profile_id = ? AND song_id = ?",
-                    (now, pid, song_id),
-                )
-            self._log(
-                conn,
-                actor,
-                CHANGE_LIBRARY,
-                f"song:{song_id}",
-                _song_label(song),
-                {"in_library": bool(state["in_library"])},
-                {"in_library": in_library},
-                pid=pid,
+            for song in moving:
+                self._put_in_library(conn, pid, song, in_library, now, actor, group)
+            return len(moving)
+
+    def _put_in_library(
+        self,
+        conn: sqlite3.Connection,
+        pid: int,
+        song: sqlite3.Row,
+        in_library: bool,
+        now: int,
+        actor: Actor,
+        parent: int | None,
+    ) -> None:
+        if in_library:
+            conn.execute(
+                """INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
+                   VALUES (?, ?, 1, ?, ?)
+                   ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
+                   added_at = COALESCE(profile_songs.added_at, excluded.added_at),
+                   added_source = COALESCE(profile_songs.added_source, excluded.added_source)""",
+                (pid, song["id"], now, SOURCE_SEEN),
             )
-            return True
+        else:
+            conn.execute(
+                "UPDATE profile_songs SET in_library = 0, removed_at = ? WHERE profile_id = ? AND song_id = ?",
+                (now, pid, song["id"]),
+            )
+        self._log(
+            conn,
+            actor,
+            CHANGE_LIBRARY,
+            f"song:{song['id']}",
+            _song_label(song),
+            {"in_library": not in_library},
+            {"in_library": in_library},
+            parent,
+            pid,
+        )
 
     # -------------------------------------------------------------------- lookup
 
