@@ -1028,8 +1028,10 @@ export class MixtapePlayer extends LitElement {
         ? leader && leader !== player.entity_id
           ? t("grouped_with", { name: this._hass!.states[leader]?.attributes.friendly_name ?? leader })
           : t("controlling")
-        : grouped && reachable && current && (current.state === "playing" || current.state === "paused")
-          ? t("plays_along")
+        : grouped
+          ? reachable
+            ? ""
+            : t("state_off")
           : t(`state_${state}`);
       return html`<div
         class="device mx-row-in ${here ? "here" : ""} ${self ? "self" : ""} ${reachable ? "" : "gone"}"
@@ -1043,7 +1045,7 @@ export class MixtapePlayer extends LitElement {
                 ? html`<span class="device-tag">${icon("phone")}${t("this_device")}</span>`
                 : nothing}</span
             >
-            <span class="sub">${status}${song ? ` · ${song}` : ""}</span>
+            ${status || song ? html`<span class="sub">${status}${song ? ` · ${song}` : ""}</span>` : nothing}
           </div>
           ${!reachable
             ? nothing
@@ -1059,7 +1061,7 @@ export class MixtapePlayer extends LitElement {
                 ${!here && current && !grouped && (player.state === "playing" || player.state === "paused")
                   ? action("bringHere", t("bring_here"), () => this._bringHere(player, current))
                   : nothing}
-                ${!here ? action("switchTo", t("control"), () => this._control(player)) : nothing}
+                ${!here ? action("remoteTv", t("control"), () => this._control(player)) : nothing}
               </span>`}
         </div>
         ${reachable && Number.isFinite(volume)
