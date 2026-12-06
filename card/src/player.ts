@@ -42,6 +42,22 @@ const FEATURE_GROUPING = 524288;
 const FEATURE_SHUFFLE = 32768;
 const FEATURE_REPEAT = 262144;
 const STORE_LYRICS = "cloudless_mixtape_lyrics";
+const INTENDED_KEY = "cloudless_mixtape_intended_groups";
+
+/** Kept groups brought back with only their leader reachable, remembered across reloads. */
+function readIntended(): [string, string][] {
+  try {
+    const stored = JSON.parse(lsGet(INTENDED_KEY) ?? "[]");
+    return Array.isArray(stored) ? stored.filter((entry) => Array.isArray(entry) && entry.length === 2) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeIntended(map: Map<string, string>): void {
+  lsSet(INTENDED_KEY, JSON.stringify([...map.entries()]));
+}
+
 const TABS: Tab[] = ["queue", "library", "devices", "mix", "stats", "settings"];
 const TAB_ICONS: Record<Tab, IconName> = {
   queue: "queue",
@@ -1055,14 +1071,21 @@ export class MixtapePlayer extends LitElement {
         ),
       );
     }
-    if (current?.entity_id && !placed.has(current.entity_id)) {
-      const kept = (this._snapshot?.saved_groups ?? []).find((entry) => entry.id === this._intended.get(current.entity_id!));
-      if (kept && kept.members.includes(current.entity_id) && kept.members.every((id) => id === current.entity_id || unreachable(id))) {
-        const group = [current];
-        placed.add(current.entity_id);
-        completeWith(group, kept);
-        if (group.length > 1) groups.push(group);
+    for (const [leaderId, keptId] of byId.size ? [...this._intended] : []) {
+      const leader = byId.get(leaderId);
+      const kept = (this._snapshot?.saved_groups ?? []).find((entry) => entry.id === keptId);
+      const still =
+        leader && reachableOf(leader) && kept && kept.members.includes(leaderId) && kept.members.every((id) => id === leaderId || unreachable(id));
+      if (!still) {
+        // the others came back, the leader left, or the group is gone: nothing to hold together any more
+        this._forgetIntended(leaderId);
+        continue;
       }
+      if (placed.has(leaderId)) continue;
+      const group = [leader];
+      placed.add(leaderId);
+      completeWith(group, kept);
+      if (group.length > 1) groups.push(group);
     }
     const topGroup = current ? groups.find((group) => group.includes(current)) : undefined;
     const otherGroups = groups.filter((group) => group !== topGroup);
@@ -1209,7 +1232,14 @@ export class MixtapePlayer extends LitElement {
       const key = group ? group.map((player) => player.entity_id).join(",") : "";
       const kept = group ? this._keptGroup(group) : undefined;
       const control = (service: string) => (top ? this._media(service) : call(service, { entity_id: leader.entity_id }));
-      return html`<div class="block-head ${!top && leader.song ? "with-cover" : ""}">
+      return html`<div
+          class="block-head ${!top && leader.song ? "with-cover" : ""}"
+          @contextmenu=${(event: Event) => {
+            if (!group) return;
+            event.preventDefault();
+            if (this._savingGroup !== key) this._startSaving(key, kept);
+          }}
+        >
           ${!top && leader.song ? coverOf(leader) : nothing}
           <div class="block-title">
 
@@ -1524,8 +1554,13 @@ export class MixtapePlayer extends LitElement {
       ></cloudless-mixtape-fold>`;
   }
 
-  /** A kept group brought back while only its leader could be reached: leader → kept group id. */
-  private _intended = new Map<string, string>();
+  /** A kept group brought back while only its leader could be reached: leader → kept group id. Kept per device. */
+  private _intended = new Map<string, string>(readIntended());
+
+  private _forgetIntended(leader: string): void {
+    if (!this._intended.delete(leader)) return;
+    writeIntended(this._intended);
+  }
 
   /** Kept groups seen playing together; each new one is noted once as just used. */
   private _keptInUse = new Set<string>();
@@ -1652,12 +1687,12 @@ export class MixtapePlayer extends LitElement {
       return;
     }
     const leader = usable.find((id) => states[id].state === "playing") ?? usable[0];
-    const lost = group.members.length - usable.length;
     if (usable.length === 1) {
       // Nothing to join yet: the group shows with its missing speakers marked
       this._intended.set(leader, group.id);
+      writeIntended(this._intended);
       this.requestUpdate();
-      this._showToast({ text: t("group_restored_lost", { name: group.name, n: lost }) });
+      this._showToast({ text: t("group_restored", { name: group.name }) });
       return;
     }
     const present: string[] = Array.isArray(states[leader].attributes.group_members) ? states[leader].attributes.group_members : [];
@@ -1667,7 +1702,7 @@ export class MixtapePlayer extends LitElement {
       return;
     }
     this._hass!.callService("media_player", "join", { entity_id: leader, group_members: missing })
-      .then(() => this._showToast({ text: t(lost ? "group_restored_lost" : "group_restored", { name: group.name, n: lost }) }))
+      .then(() => this._showToast({ text: t("group_restored", { name: group.name }) }))
       .catch((err) => this._fail(err));
   }
 
