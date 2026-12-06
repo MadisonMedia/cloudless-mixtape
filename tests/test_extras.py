@@ -195,10 +195,9 @@ async def test_radio_brings_hits_of_similar_artists_and_artists_take_turns(
 
     response = await ws(hass, hass_ws_client, "radio", player_id=PLAYER, mode="end")
     assert response["success"], response
+    # the picks are shuffled, so find them by their size rather than by one track that may be cut off
     _, args = next(
-        entry
-        for entry in fake_ma.commands
-        if entry[0] == "player_queues/play_media" and "apple_music://track/s1" in entry[1]["media"]
+        entry for entry in fake_ma.commands if entry[0] == "player_queues/play_media" and len(entry[1]["media"]) > 10
     )
     media = args["media"]
     # One similar track, three hits of each of eight similar artists and two more of the song's own
