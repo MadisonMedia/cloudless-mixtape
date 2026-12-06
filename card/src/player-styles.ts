@@ -1219,6 +1219,37 @@ export const playerStyles = css`
   .saved-name:active {
     background: rgba(255, 255, 255, 0.08);
   }
+  .group-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 4px 14px 8px;
+  }
+  .member-pick {
+    display: grid;
+    gap: 2px;
+  }
+  .member-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .member-option input {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--mx-accent);
+  }
+  .member-option .ic {
+    width: 18px;
+    height: 18px;
+    color: var(--mx-sub);
+  }
+  .edit-members {
+    justify-self: start;
+  }
   .group-menu {
     display: grid;
     gap: 6px;

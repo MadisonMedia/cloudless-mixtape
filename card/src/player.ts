@@ -131,6 +131,8 @@ export class MixtapePlayer extends LitElement {
   /** The kept group whose menu is open, and the name typed to rename it. */
   @state() private _groupMenu: string | null = null;
   @state() private _renameText = "";
+  /** The players picked while the members of a kept group are edited. */
+  @state() private _editMembers: Set<string> | null = null;
   private _scrollBody: HTMLElement | null = null;
   private _ignoreScrollUntil = 0;
   private _scrollFrame = 0;
@@ -1197,7 +1199,8 @@ export class MixtapePlayer extends LitElement {
         ${group
           ? html`<cloudless-mixtape-fold
               .open=${this._savingGroup === key}
-              .content=${() => (kept ? this._renderGroupMenu(t, kept) : this._renderGroupName(t, group))}
+              .content=${() =>
+                html`${this._renderGroupActions(t, group)}${kept ? this._renderGroupMenu(t, kept) : this._renderGroupName(t, group)}`}
             ></cloudless-mixtape-fold>`
           : nothing}`;
     };
@@ -1248,7 +1251,10 @@ export class MixtapePlayer extends LitElement {
         players: players.sort((a, b) => (order[a.state] ?? 2) - (order[b.state] ?? 2) || nameOf(a).localeCompare(nameOf(b))),
       }))
       .sort((a, b) => Number(!a.area) - Number(!b.area) || a.name.localeCompare(b.name));
-    const saved = this._snapshot?.saved_groups ?? [];
+    const together = [topGroup, ...otherGroups].filter((group): group is PlayerState[] => !!group?.length);
+    const saved = (this._snapshot?.saved_groups ?? []).filter(
+      (kept) => !together.some((group) => group.length === kept.members.length && group.every((player) => kept.members.includes(player.entity_id!))),
+    );
 
     return html`${saved.length ? this._renderSavedGroups(t, saved) : nothing}
       <div class="devices">
@@ -1343,6 +1349,7 @@ export class MixtapePlayer extends LitElement {
   // ----------------------------------------------------------------- kept groups
 
   private _startSaving(key: string, kept?: SavedGroup): void {
+    this._editMembers = null;
     this._savingGroup = this._savingGroup === key ? null : key;
     this._groupName = "";
     if (kept) this._renameText = kept.name;
@@ -1354,6 +1361,31 @@ export class MixtapePlayer extends LitElement {
     return (this._snapshot?.saved_groups ?? []).find(
       (saved) => saved.members.length === ids.size && saved.members.every((id) => ids.has(id)),
     );
+  }
+
+  /** What can be done with a group that plays together: split it up, or start Rotation on it. */
+  private _renderGroupActions(t: Translate, group: PlayerState[]): TemplateResult {
+    const leader = group[0];
+    const dissolve = () => {
+      for (const player of group.slice(1)) this._unjoin(player.entity_id!);
+      this._savingGroup = null;
+    };
+    const rotation = async () => {
+      const running = !!leader.rotation;
+      const done = await this._ws(
+        running
+          ? { type: "cloudless_mixtape/rotation/stop", player_id: leader.player_id }
+          : { type: "cloudless_mixtape/rotation/start", player_id: leader.player_id, upcoming: "auto" },
+      );
+      if (done) {
+        this._savingGroup = null;
+        this._showToast({ text: t(running ? "rotation_stopped" : "rotation_started_on", { name: leader.name }) });
+      }
+    };
+    return html`<div class="group-actions">
+      <button class="pill" @click=${rotation}>${icon("shuffle")}<span>${t(leader.rotation ? "rotation_stop" : "rotation_start")}</span></button>
+      <button class="pill" @click=${dissolve}>${icon("linkOff")}<span>${t("dissolve_group")}</span></button>
+    </div>`;
   }
 
   private _renderGroupName(t: Translate, group: PlayerState[]): TemplateResult {
@@ -1436,6 +1468,7 @@ export class MixtapePlayer extends LitElement {
   }
 
   private _openChipMenu(group: SavedGroup): void {
+    this._editMembers = null;
     this._groupMenu = this._groupMenu === group.id ? null : group.id;
     this._renameText = group.name;
   }
@@ -1462,8 +1495,43 @@ export class MixtapePlayer extends LitElement {
           void this._ws({ type: "cloudless_mixtape/groups/save", group_id: group.id, name: group.name, members: group.members }),
       });
     };
+    const editing = this._editMembers;
+    const saveMembers = async () => {
+      if (!editing || editing.size < 2) return;
+      const done = await this._ws({ type: "cloudless_mixtape/groups/save", group_id: group.id, name: group.name, members: [...editing] });
+      if (done) {
+        this._editMembers = null;
+        this._showToast({ text: t("group_saved", { name: group.name }) });
+      }
+    };
+    const everyone = (this._snapshot?.players ?? []).filter((player) => player.entity_id && this._hass?.states[player.entity_id]);
     return html`<div class="group-menu">
       <p class="sub">${names}</p>
+      ${editing
+        ? html`<div class="member-pick">
+            ${everyone.map(
+              (player) => html`<label class="member-option">
+                <input
+                  type="checkbox"
+                  .checked=${editing.has(player.entity_id!)}
+                  @change=${(event: Event) => {
+                    const next = new Set(editing);
+                    if ((event.target as HTMLInputElement).checked) next.add(player.entity_id!);
+                    else next.delete(player.entity_id!);
+                    this._editMembers = next;
+                  }}
+                />
+                ${icon(this._deviceIcon(player), "dev-ic")}<span>${this._hass?.states[player.entity_id!]?.attributes.friendly_name ?? player.name}</span>
+              </label>`,
+            )}
+            <div class="group-name">
+              <button class="pill primary" ?disabled=${editing.size < 2} @click=${saveMembers}><span>${t("save")}</span></button>
+              <button class="pill quiet" @click=${() => (this._editMembers = null)}><span>${t("cancel")}</span></button>
+            </div>
+          </div>`
+        : html`<button class="pill quiet edit-members" @click=${() => (this._editMembers = new Set(group.members))}>
+            ${icon("devGroup")}<span>${t("edit_members")}</span>
+          </button>`}
       <div class="group-name">
         <input
           type="text"
