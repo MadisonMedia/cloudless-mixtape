@@ -1072,6 +1072,169 @@ export const playerStyles = css`
     flex: 1;
     min-width: 0;
   }
+  /* a slider with its value in a bubble while it is dragged */
+  .slider {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+  }
+  .slider input {
+    flex: 1;
+    min-width: 0;
+  }
+  .bubble {
+    position: absolute;
+    bottom: calc(100% - 2px);
+    left: calc(9px + (100% - 18px) * var(--p, 0) / 100);
+    padding: 2px 8px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+    color: var(--mx-on-accent);
+    background: var(--mx-accent);
+    pointer-events: none;
+    opacity: 0;
+    transform: translate(-50%, 4px) scale(0.7);
+    transition:
+      opacity calc(var(--mx-t) * 0.15s),
+      transform calc(var(--mx-t) * 0.2s) var(--mx-ease);
+  }
+  .slider.drag .bubble {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  /* the kind of device before its name */
+  .device-name .dev-ic,
+  .block-name .dev-ic,
+  .dev-ic {
+    display: inline-block;
+    width: 18px;
+    height: 18px;
+    margin-right: 8px;
+    vertical-align: -3px;
+    color: var(--mx-sub);
+    flex: none;
+  }
+  .device.hero .dev-ic {
+    width: 20px;
+    height: 20px;
+    color: var(--mx-text);
+  }
+  .device-text .dt {
+    display: grid;
+    min-width: 0;
+  }
+  .device-text.with-cover {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .dev-cover {
+    flex: none;
+    width: 40px;
+    height: 40px;
+    border-radius: 8px;
+    object-fit: cover;
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .block-head.with-cover {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .block-name .dev-ic {
+    width: 16px;
+    height: 16px;
+    margin-right: 6px;
+  }
+  /* groups that are not shown here: the same build, quieter */
+  .device-group.other {
+    border-color: var(--mx-line);
+    background: rgba(255, 255, 255, 0.05);
+  }
+  .device-group.other .block-song {
+    font-size: 14.5px;
+  }
+  .room-head {
+    margin: 10px 4px 0;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--mx-sub);
+  }
+  /* kept groups */
+  .saved-groups {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .saved-group {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    border: 1px solid var(--mx-line);
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+    transition: border-color calc(var(--mx-t) * 0.2s);
+  }
+  .saved-group.on {
+    border-color: var(--mx-accent);
+  }
+  .saved-name,
+  .saved-more {
+    all: unset;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .saved-name {
+    padding: 0 10px 0 12px;
+  }
+  .saved-more {
+    padding: 0 8px;
+    border-left: 1px solid var(--mx-line);
+  }
+  .saved-name .ic,
+  .saved-more .ic {
+    width: 18px;
+    height: 18px;
+  }
+  .saved-name:active,
+  .saved-more:active {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .group-menu {
+    display: grid;
+    gap: 6px;
+    margin-bottom: 10px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+  .group-menu .sub {
+    margin: 0;
+  }
+  .group-name {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    padding: 4px 14px 8px;
+  }
+  .group-menu .group-name {
+    padding: 0;
+  }
+  .group-name input {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
   .device .volume {
     min-height: 40px;
     padding-right: 0;

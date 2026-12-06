@@ -213,6 +213,9 @@
     },
     "no_name": {
       "message": "Gib einen Namen an."
+    },
+    "bad_group": {
+      "message": "Eine Gruppe braucht einen Namen und mindestens zwei Player."
     }
   }
 }

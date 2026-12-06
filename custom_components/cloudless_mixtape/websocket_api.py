@@ -342,6 +342,31 @@ async def ws_lyrics_offset(hass: HomeAssistant, connection: Any, msg: dict[str, 
     return {"seconds": await manager.async_set_lyrics_offset(_queue(manager, msg["player_id"]), msg["seconds"])}
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/groups"})
+async def ws_groups(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Groups of players kept under a name."""
+    return manager.saved_groups
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/groups/save",
+        vol.Required("name"): vol.All(str, vol.Length(min=1, max=60)),
+        vol.Required("members"): vol.All([str], vol.Length(min=2, max=32)),
+        vol.Optional("group_id"): str,
+    }
+)
+async def ws_groups_save(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Keep a group of players under a name. With an id it changes that group."""
+    return await manager.async_save_group(msg["name"], msg["members"], msg.get("group_id"))
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/groups/delete", vol.Required("group_id"): str})
+async def ws_groups_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Forget a kept group. The answer is the group, to take it back."""
+    return await manager.async_delete_group(msg["group_id"])
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/library/playlists"})
 async def ws_library_playlists(
     hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
@@ -494,6 +519,9 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_sleep,
         ws_lyrics,
         ws_lyrics_offset,
+        ws_groups,
+        ws_groups_save,
+        ws_groups_delete,
         ws_library_playlists,
         ws_remove_from_playlist,
         ws_create_playlist,

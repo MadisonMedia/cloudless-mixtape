@@ -6,8 +6,18 @@ export interface HassEntity {
   attributes: Record<string, any>;
 }
 
+export interface SavedGroup {
+  id: string;
+  name: string;
+  members: string[];
+}
+
 export interface Hass {
   states: Record<string, HassEntity>;
+  /** The registries the frontend keeps: entity → device and area, device → model and area, area names. */
+  entities?: Record<string, { device_id?: string | null; area_id?: string | null }>;
+  devices?: Record<string, { area_id?: string | null; model?: string | null; manufacturer?: string | null; name?: string | null }>;
+  areas?: Record<string, { name: string }>;
   language: string;
   user?: { is_admin: boolean };
   connection: {
@@ -97,6 +107,7 @@ export interface Snapshot {
   frontend_version?: string;
   settings: RatingSettings;
   presets: Preset[];
+  saved_groups?: SavedGroup[];
   players: PlayerState[];
 }
 

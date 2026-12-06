@@ -213,6 +213,9 @@
     },
     "no_name": {
       "message": "Enter a name."
+    },
+    "bad_group": {
+      "message": "A group needs a name and at least two players."
     }
   }
 }

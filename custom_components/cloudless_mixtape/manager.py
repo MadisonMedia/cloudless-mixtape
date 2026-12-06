@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 import time
 from typing import Any
+import uuid
 
 from aiohttp import ClientError, ClientTimeout
 from homeassistant.config_entries import ConfigEntry
@@ -96,6 +97,8 @@ SIMILAR_LIMIT = 25  # similar tracks "More like this" asks for
 RADIO_CALL_TIMEOUT = 8  # seconds one question of "More like this" may take
 SETTING_LYRICS_OFFSETS = "lyrics_offsets"  # seconds per queue, for speakers that play late
 LYRICS_OFFSET_MAX = 10.0
+SETTING_SAVED_GROUPS = "saved_groups"  # groups of players kept under a name, e.g. "Downstairs"
+GROUP_NAME_MAX = 60
 SOURCE_CATALOG = "catalog"
 RADIO_PLAY = "play"
 RADIO_NEXT = "next"
@@ -121,6 +124,7 @@ class MixtapeManager:
         self.revisions: dict[str, int] = {}  # counts the changes to the items of a queue
         self.sleep_until: dict[str, float] = {}  # when the sleep timer of a queue runs out
         self.lyrics_offsets: dict[str, float] = {}  # seconds the lyrics of a queue move later
+        self.saved_groups: list[dict[str, Any]] = []  # [{"id", "name", "members": [entity_id]}]
         self.frontend_version: str | None = None  # the card the browsers get, as in its ?v=
         self._lyrics: dict[tuple[str, bool], dict[str, Any]] = {}  # the last lyrics that were asked for
         self.settings: dict[str, Any] = {}
@@ -959,6 +963,30 @@ class MixtapeManager:
         async_dispatcher_send(self.hass, self.signal)
         return seconds
 
+    async def async_save_group(self, name: str, members: list[str], group_id: str | None = None) -> dict[str, Any]:
+        """Keep a group of players under a name, or change one that is kept already."""
+        group = _clean_group({"id": group_id or uuid.uuid4().hex[:10], "name": name, "members": members})
+        if group is None:
+            raise MixtapeError("bad_group")
+        groups = [entry for entry in self.saved_groups if entry["id"] != group["id"]]
+        position = next((i for i, entry in enumerate(self.saved_groups) if entry["id"] == group["id"]), len(groups))
+        groups.insert(position, group)
+        await self.hass.async_add_executor_job(self.library.set_setting, SETTING_SAVED_GROUPS, groups)
+        self.saved_groups = groups
+        async_dispatcher_send(self.hass, self.signal)
+        return group
+
+    async def async_delete_group(self, group_id: str) -> dict[str, Any] | None:
+        """Forget a kept group. Returns it, so it can be taken back."""
+        group = next((entry for entry in self.saved_groups if entry["id"] == group_id), None)
+        if group is None:
+            return None
+        groups = [entry for entry in self.saved_groups if entry["id"] != group_id]
+        await self.hass.async_add_executor_job(self.library.set_setting, SETTING_SAVED_GROUPS, groups)
+        self.saved_groups = groups
+        async_dispatcher_send(self.hass, self.signal)
+        return group
+
     async def async_lyrics(self, queue_id: str, online: bool) -> dict[str, Any]:
         """The lyrics of the song on a queue: from the backend, otherwise from LRCLIB if that is allowed."""
         backend = self._queue_backend(queue_id)
@@ -1073,6 +1101,8 @@ class MixtapeManager:
         self.lyrics_offsets = {
             str(key): float(value) for key, value in (offsets or {}).items() if isinstance(value, (int, float))
         }
+        groups = await self.hass.async_add_executor_job(self.library.get_setting, SETTING_SAVED_GROUPS, [])
+        self.saved_groups = [group for raw in groups or [] if (group := _clean_group(raw)) is not None]
         async_dispatcher_send(self.hass, self.signal)
 
     async def _async_frontend_version(self) -> str:
@@ -1245,8 +1275,24 @@ class MixtapeManager:
             "frontend_version": self.frontend_version,
             "settings": self.settings,
             "presets": self.presets,
+            "saved_groups": self.saved_groups,
             "players": [state for queue_id in self.queues if (state := self.player_state(queue_id)) is not None],
         }
+
+
+def _clean_group(raw: Any) -> dict[str, Any] | None:
+    """A kept group as it may be stored: a name, an id and at least two media players, each once."""
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "").strip()[:GROUP_NAME_MAX]
+    group_id = str(raw.get("id") or "").strip()
+    members: list[str] = []
+    for member in raw.get("members") or []:
+        if isinstance(member, str) and member.startswith("media_player.") and member not in members:
+            members.append(member)
+    if not name or not group_id or len(members) < 2:
+        return None
+    return {"id": group_id, "name": name, "members": members}
 
 
 class MixtapeError(Exception):

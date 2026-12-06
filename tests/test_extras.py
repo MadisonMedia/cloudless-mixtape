@@ -360,3 +360,43 @@ async def test_lyrics_offset_per_player(hass: HomeAssistant, playing, hass_ws_cl
 async def test_snapshot_names_the_card_version(hass: HomeAssistant, playing) -> None:
     version = playing.snapshot()["frontend_version"]
     assert isinstance(version, str) and len(version) == 10
+
+
+async def test_groups_are_kept_under_a_name(hass: HomeAssistant, playing, hass_ws_client) -> None:
+    assert playing.snapshot()["saved_groups"] == []
+    response = await ws(
+        hass,
+        hass_ws_client,
+        "groups/save",
+        name="  Erdgeschoss ",
+        members=["media_player.kitchen", "media_player.bath", "media_player.kitchen", "light.lamp"],
+    )
+    assert response["success"], response
+    group = response["result"]
+    assert (group["name"], group["members"]) == ("Erdgeschoss", ["media_player.kitchen", "media_player.bath"])
+    assert playing.snapshot()["saved_groups"] == [group]
+
+    # one player is not a group
+    response = await ws(hass, hass_ws_client, "groups/save", name="Solo", members=["media_player.kitchen", "light.x"])
+    assert response["error"]["code"] == "bad_group"
+
+    # renaming keeps the id and the place
+    second = (await ws(hass, hass_ws_client, "groups/save", name="Oben", members=["media_player.a", "media_player.b"]))[
+        "result"
+    ]
+    renamed = (
+        await ws(hass, hass_ws_client, "groups/save", group_id=group["id"], name="Unten", members=group["members"])
+    )["result"]
+    assert [entry["name"] for entry in (await ws(hass, hass_ws_client, "groups"))["result"]] == ["Unten", "Oben"]
+    assert renamed["id"] == group["id"]
+
+    # kept across a restart
+    await hass.config_entries.async_reload(playing.entry.entry_id)
+    await settle(hass)
+    assert [entry["id"] for entry in playing.entry.runtime_data.saved_groups] == [group["id"], second["id"]]
+
+    # deleting answers with the group, so it can be taken back
+    response = await ws(hass, hass_ws_client, "groups/delete", group_id=second["id"])
+    assert response["result"] == second
+    assert [entry["id"] for entry in playing.entry.runtime_data.saved_groups] == [group["id"]]
+    assert (await ws(hass, hass_ws_client, "groups/delete", group_id="nope"))["result"] is None
