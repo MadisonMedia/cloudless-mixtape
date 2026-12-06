@@ -1098,17 +1098,14 @@ export class MixtapePlayer extends LitElement {
           </span>`;
       const volume = hasVolume ? volumeOf(player) : nothing;
       if (here) {
-        const song = busy ? songOf(player) : "";
         return html`<div class="device hero mx-row-in ${self ? "self" : ""}" style="--i:${index}" data-flip=${player.entity_id!} aria-current="true">
-          <div class="device-text">
-            <span class="device-name">${entity.attributes.friendly_name ?? player.name}</span>
-            <span class="sub">${player.state === "playing" ? eq : nothing}${song || t("controlling")}</span>
-          </div>
+          <div class="device-text"><span class="device-name">${entity.attributes.friendly_name ?? player.name}</span></div>
           ${actions} ${hasVolume ? html`<div class="hero-volume">${volumeOf(player)}</div>` : nothing}
         </div>`;
       }
+      const twoLines = !inBlock && busy;
       return html`<div
-        class="device mx-row-in ${self ? "self" : ""} ${reachable ? "" : "gone"}"
+        class="device mx-row-in ${twoLines ? "two-lines" : ""} ${self ? "self" : ""} ${reachable ? "" : "gone"}"
         style="--i:${index}"
         data-flip=${player.entity_id!}
         aria-current=${here ? "true" : "false"}
@@ -1130,7 +1127,7 @@ export class MixtapePlayer extends LitElement {
       if (levels.length < 2) return nothing;
       const mean = levels.reduce((sum, entry) => sum + entry.level, 0) / levels.length;
       return html`<div class="volume group-volume">
-        <span class="group-label">${icon("speakers")}${t("group_volume")}</span>
+        ${icon("speakers")}
         <input
           type="range"
           min="0"
@@ -1149,22 +1146,47 @@ export class MixtapePlayer extends LitElement {
         />
       </div>`;
     };
+    // The block on top: what plays and quick controls, then the group or the single player
+    const block = (group: PlayerState[]) => {
+      if (!current?.entity_id) return nothing;
+      const entity = this._hass!.states[current.entity_id];
+      const playing = current.state === "playing";
+      const busy = playing || current.state === "paused";
+      const head = html`<div class="block-head">
+        <div class="block-title">
+          <span class="block-song">${playing ? eq : nothing}${current.song ? current.song.title : t("nothing_playing")}</span>
+          ${current.song ? html`<span class="sub">${current.song.artists.join(", ")}</span>` : nothing}
+        </div>
+        ${busy || current.song
+          ? html`<span class="device-actions">
+              ${action(playing ? "pause" : "play", t(playing ? "pause" : "play"), () => this._media("media_play_pause"))}
+              ${action("next", t("next"), () => this._media("media_next_track"))}
+            </span>`
+          : nothing}
+      </div>`;
+      if (group.length) {
+        return html`<div class="device-group" role="group" aria-label=${t("group_tag")}>
+          ${head} ${groupVolume(group)} ${repeat(group, (player) => player.entity_id!, (player) => row(player, index++, true))}
+        </div>`;
+      }
+      const reachable = reachableOf(current);
+      const hasVolume = reachable && Number.isFinite(Number(entity?.attributes.volume_level));
+      return html`<div class="device-group single ${current.entity_id === device ? "self" : ""}">
+        ${head}
+        <div class="block-name">${entity?.attributes.friendly_name ?? current.name}${reachable ? nothing : html` · ${t("state_off")}`}</div>
+        ${hasVolume ? html`<div class="hero-volume">${volumeOf(current)}</div>` : nothing}
+      </div>`;
+    };
     // The player shown here and the players grouped with it hang together as one block
     const inGroup = (player: PlayerState) => player === current || members.includes(player.entity_id!);
     const group = members.length > 1 ? players.filter(inGroup) : [];
     const before = players.filter((player) => !inGroup(player) && player.entity_id === device);
-    const single = group.length ? [] : players.filter((player) => player === current);
     const others = players.filter((player) => !inGroup(player) && player.entity_id !== device);
     const rest = others.filter(reachableOf);
     const gone = others.filter((player) => !reachableOf(player));
     let index = 0;
     return html`<div class="devices">
-      ${repeat(before, (player) => player.entity_id!, (player) => row(player, index++))}
-      ${group.length
-        ? html`<div class="device-group" role="group" aria-label=${t("group_tag")}>
-            ${repeat(group, (player) => player.entity_id!, (player) => row(player, index++, true))} ${groupVolume(group)}
-          </div>`
-        : repeat(single, (player) => player.entity_id!, (player) => row(player, index++))}
+      ${block(group)} ${repeat(before, (player) => player.entity_id!, (player) => row(player, index++))}
       ${repeat(rest, (player) => player.entity_id!, (player) => row(player, index++))}
       ${gone.length
         ? html`<button class="gone-toggle" aria-expanded=${this._goneOpen ? "true" : "false"} @click=${() => (this._goneOpen = !this._goneOpen)}>

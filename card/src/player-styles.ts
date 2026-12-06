@@ -932,6 +932,41 @@ export const playerStyles = css`
     grid-column: 1 / -1;
     padding-right: 6px;
   }
+  .block-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 8px 4px 14px;
+  }
+  .block-title {
+    display: grid;
+    min-width: 0;
+  }
+  .block-song {
+    font-size: 16px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .block-title .sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .block-name {
+    padding: 6px 14px 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--mx-sub);
+  }
+  .device-group.single .hero-volume {
+    padding: 0 14px 6px;
+  }
+  .device-group.self {
+    background: color-mix(in srgb, var(--mx-accent) 12%, rgba(255, 255, 255, 0.08));
+  }
   .device-group .device.hero {
     border: 0;
     background: color-mix(in srgb, var(--mx-accent) 18%, transparent);
@@ -1044,6 +1079,24 @@ export const playerStyles = css`
   .device-text.wide {
     grid-column: 1 / 3;
   }
+  .device.two-lines {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0;
+    padding-top: 8px;
+  }
+  .device.two-lines .volume {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-right: 6px;
+  }
+  .device.two-lines .device-text.wide {
+    grid-column: 1;
+  }
+  .device.two-lines .sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .device-name {
     display: block;
     overflow: hidden;
@@ -1055,7 +1108,9 @@ export const playerStyles = css`
     align-items: center;
     gap: 10px;
     min-height: 44px;
-    padding: 0 14px 0 14px;
+    padding: 0 20px 6px 14px;
+  }
+  .group-volume + .device {
     border-top: 1px solid var(--mx-line);
   }
   .group-volume input {
