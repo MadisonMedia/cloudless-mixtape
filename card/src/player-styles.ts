@@ -1263,8 +1263,7 @@ export const playerStyles = css`
   }
   .group-name {
     display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
+    gap: 4px;
     align-items: center;
     padding: 4px 14px 8px;
   }
@@ -1272,8 +1271,18 @@ export const playerStyles = css`
     padding: 0;
   }
   .group-name input {
-    flex: 1 1 160px;
+    flex: 1 1 auto;
     min-width: 0;
+    margin-right: 4px;
+  }
+  .group-name .btn.accept:not([disabled]) {
+    color: var(--mx-accent);
+  }
+  .group-name .btn[disabled] {
+    opacity: 0.35;
+  }
+  .group-name .btn.danger {
+    color: #ff6b6b;
   }
   .device .volume {
     min-height: 40px;
@@ -1324,10 +1333,17 @@ export const playerStyles = css`
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--mx-sub);
+    max-width: 42%;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--mx-accent);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .group-label .ic {
+    flex: none;
+    color: var(--mx-accent);
   }
   .gone-toggle {
     all: unset;

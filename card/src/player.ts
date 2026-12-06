@@ -1095,8 +1095,9 @@ export class MixtapePlayer extends LitElement {
         .filter((entry) => Number.isFinite(entry.level));
       if (levels.length < 2) return nothing;
       const mean = levels.reduce((sum, entry) => sum + entry.level, 0) / levels.length;
+      const kept = this._keptGroup(group);
       return html`<div class="volume group-volume">
-        ${icon("speakers")}
+        ${kept ? html`<span class="group-label" title=${t("group_volume")}>${icon("devGroup")}${kept.name}</span>` : icon("speakers")}
         ${slider(Math.round(mean * 100), t("group_volume"), (target) => {
           for (const entry of levels) {
             const level = mean > 0.005 ? Math.min(1, Math.max(0, (entry.level * target) / mean)) : target;
@@ -1173,7 +1174,7 @@ export class MixtapePlayer extends LitElement {
       return html`<div class="block-head ${!top && leader.song ? "with-cover" : ""}">
           ${!top && leader.song ? coverOf(leader) : nothing}
           <div class="block-title">
-            ${kept ? html`<span class="block-label">${icon("devGroup")}${kept.name}</span>` : nothing}
+
             <span class="block-song">${playing ? eq : nothing}${leader.song ? leader.song.title : t("nothing_playing")}</span>
             ${leader.song ? html`<span class="sub">${leader.song.artists.join(", ")}</span>` : nothing}
           </div>
@@ -1411,8 +1412,10 @@ export class MixtapePlayer extends LitElement {
         @input=${(event: Event) => (this._groupName = (event.target as HTMLInputElement).value)}
         @keydown=${(event: KeyboardEvent) => event.key === "Enter" && void save()}
       />
-      <button class="pill primary" ?disabled=${!this._groupName.trim()} @click=${save}><span>${t("save")}</span></button>
-      <button class="pill quiet" @click=${() => (this._savingGroup = null)}><span>${t("cancel")}</span></button>
+      <button class="btn small accept" aria-label=${t("save")} title=${t("save")} ?disabled=${!this._groupName.trim()} @click=${save}>
+        ${icon("check")}
+      </button>
+      <button class="btn small" aria-label=${t("cancel")} title=${t("cancel")} @click=${() => (this._savingGroup = null)}>${icon("close")}</button>
     </div>`;
   }
 
@@ -1541,10 +1544,16 @@ export class MixtapePlayer extends LitElement {
           @input=${(event: Event) => (this._renameText = (event.target as HTMLInputElement).value)}
           @keydown=${(event: KeyboardEvent) => event.key === "Enter" && void rename()}
         />
-        <button class="pill" ?disabled=${!this._renameText.trim() || this._renameText.trim() === group.name} @click=${rename}>
-          <span>${t("rename")}</span>
+        <button
+          class="btn small accept"
+          aria-label=${t("rename")}
+          title=${t("rename")}
+          ?disabled=${!this._renameText.trim() || this._renameText.trim() === group.name}
+          @click=${rename}
+        >
+          ${icon("check")}
         </button>
-        <button class="pill danger" @click=${remove}>${icon("trash")}<span>${t("delete")}</span></button>
+        <button class="btn small danger" aria-label=${t("delete")} title=${t("delete")} @click=${remove}>${icon("trash")}</button>
       </div>
     </div>`;
   }
