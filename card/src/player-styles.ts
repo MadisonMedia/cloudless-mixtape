@@ -912,6 +912,30 @@ export const playerStyles = css`
       border-color calc(var(--mx-t) * 0.25s),
       opacity calc(var(--mx-t) * 0.25s);
   }
+  .device.hero {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0;
+    padding: 10px 8px 6px 14px;
+    border-color: var(--mx-accent);
+    background: color-mix(in srgb, var(--mx-accent) 18%, rgba(255, 255, 255, 0.06));
+  }
+  .device.hero .device-name {
+    font-size: 17px;
+    font-weight: 700;
+  }
+  .device.hero .sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hero-volume {
+    grid-column: 1 / -1;
+    padding-right: 6px;
+  }
+  .device-group .device.hero {
+    border: 0;
+    background: color-mix(in srgb, var(--mx-accent) 18%, transparent);
+  }
   .device.here {
     min-height: 60px;
     border-color: var(--mx-accent);
@@ -1030,7 +1054,9 @@ export const playerStyles = css`
     display: flex;
     align-items: center;
     gap: 10px;
-    min-height: 40px;
+    min-height: 44px;
+    padding: 0 14px 0 14px;
+    border-top: 1px solid var(--mx-line);
   }
   .group-volume input {
     flex: 1;

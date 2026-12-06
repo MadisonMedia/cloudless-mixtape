@@ -1074,6 +1074,7 @@ export class MixtapePlayer extends LitElement {
             : "";
       const playing = reachable && player.state === "playing" && !inBlock;
       const isLeader = here && leader === player.entity_id;
+      const hasVolume = reachable && Number.isFinite(Number(entity.attributes.volume_level));
       const actions = !reachable
         ? html`<span></span>`
         : html`<span class="device-actions">
@@ -1095,10 +1096,19 @@ export class MixtapePlayer extends LitElement {
             ${!here && current && !grouped && busy ? action("bringHere", t("bring_here"), () => this._bringHere(player, current)) : nothing}
             ${!here ? action("remoteTv", t("control"), () => this._control(player)) : nothing}
           </span>`;
-      const hasVolume = reachable && Number.isFinite(Number(entity.attributes.volume_level));
       const volume = hasVolume ? volumeOf(player) : nothing;
+      if (here) {
+        const song = busy ? songOf(player) : "";
+        return html`<div class="device hero mx-row-in ${self ? "self" : ""}" style="--i:${index}" data-flip=${player.entity_id!} aria-current="true">
+          <div class="device-text">
+            <span class="device-name">${entity.attributes.friendly_name ?? player.name}</span>
+            <span class="sub">${player.state === "playing" ? eq : nothing}${song || t("controlling")}</span>
+          </div>
+          ${actions} ${hasVolume ? html`<div class="hero-volume">${volumeOf(player)}</div>` : nothing}
+        </div>`;
+      }
       return html`<div
-        class="device mx-row-in ${here ? "here" : ""} ${self ? "self" : ""} ${reachable ? "" : "gone"}"
+        class="device mx-row-in ${self ? "self" : ""} ${reachable ? "" : "gone"}"
         style="--i:${index}"
         data-flip=${player.entity_id!}
         aria-current=${here ? "true" : "false"}
@@ -1139,15 +1149,6 @@ export class MixtapePlayer extends LitElement {
         />
       </div>`;
     };
-    // The block on top: what the group plays and one slider for all of it
-    const groupHead = (group: PlayerState[]) => {
-      const playing = current?.state === "playing";
-      const song = current ? songOf(current) : "";
-      return html`<div class="group-head">
-        <span class="group-title">${playing ? eq : nothing}${song || t("controlling")}</span>
-        ${groupVolume(group)}
-      </div>`;
-    };
     // The player shown here and the players grouped with it hang together as one block
     const inGroup = (player: PlayerState) => player === current || members.includes(player.entity_id!);
     const group = members.length > 1 ? players.filter(inGroup) : [];
@@ -1161,7 +1162,7 @@ export class MixtapePlayer extends LitElement {
       ${repeat(before, (player) => player.entity_id!, (player) => row(player, index++))}
       ${group.length
         ? html`<div class="device-group" role="group" aria-label=${t("group_tag")}>
-            ${groupHead(group)} ${repeat(group, (player) => player.entity_id!, (player) => row(player, index++, true))}
+            ${repeat(group, (player) => player.entity_id!, (player) => row(player, index++, true))} ${groupVolume(group)}
           </div>`
         : repeat(single, (player) => player.entity_id!, (player) => row(player, index++))}
       ${repeat(rest, (player) => player.entity_id!, (player) => row(player, index++))}
