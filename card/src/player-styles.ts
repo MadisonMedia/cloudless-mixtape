@@ -899,8 +899,11 @@ export const playerStyles = css`
   }
   .device {
     display: grid;
-    gap: 0;
-    padding: 8px 8px 6px 14px;
+    grid-template-columns: minmax(90px, 38%) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    min-height: 52px;
+    padding: 4px 8px 4px 14px;
     border-radius: 14px;
     background: rgba(255, 255, 255, 0.06);
     border: 1px solid transparent;
@@ -910,8 +913,13 @@ export const playerStyles = css`
       opacity calc(var(--mx-t) * 0.25s);
   }
   .device.here {
+    min-height: 60px;
     border-color: var(--mx-accent);
-    background: rgba(255, 255, 255, 0.1);
+    background: color-mix(in srgb, var(--mx-accent) 18%, rgba(255, 255, 255, 0.06));
+  }
+  .device.here .device-name {
+    font-size: 16.5px;
+    font-weight: 700;
   }
   .device.self {
     background: color-mix(in srgb, var(--mx-accent) 16%, rgba(255, 255, 255, 0.06));
@@ -932,28 +940,23 @@ export const playerStyles = css`
     border-top: 1px solid var(--mx-line);
   }
   .device-group .device.here {
-    background: rgba(255, 255, 255, 0.05);
+    background: color-mix(in srgb, var(--mx-accent) 18%, transparent);
+  }
+  .group-head {
+    display: grid;
+    gap: 2px;
+    padding: 10px 14px 2px;
+    border-bottom: 1px solid var(--mx-line);
+  }
+  .group-title {
+    font-size: 14px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .device-group .device.self {
     background: color-mix(in srgb, var(--mx-accent) 14%, transparent);
-  }
-  .device-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    margin-left: 8px;
-    padding: 1px 8px 1px 6px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 600;
-    vertical-align: 2px;
-    white-space: nowrap;
-    color: var(--mx-on-accent);
-    background: var(--mx-accent);
-  }
-  .device-tag .ic {
-    width: 13px;
-    height: 13px;
   }
   .device.gone {
     opacity: 0.5;
@@ -1010,32 +1013,24 @@ export const playerStyles = css`
     flex: 1;
     min-width: 0;
   }
-  /* a member of the group: name, volume and buttons on one line */
-  .device.member {
-    display: grid;
-    grid-template-columns: minmax(90px, 38%) minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 8px;
-    padding-block: 4px;
-  }
-  .device.member .volume {
+  .device .volume {
     min-height: 40px;
     padding-right: 0;
   }
-  .device.member .device-name {
-    font-size: 14px;
+  .device-text.wide {
+    grid-column: 1 / 3;
+  }
+  .device-name {
+    display: block;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    display: block;
   }
   .group-volume {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 6px 14px 10px;
-    border-top: 1px solid var(--mx-line);
-    background: rgba(255, 255, 255, 0.04);
+    min-height: 40px;
   }
   .group-volume input {
     flex: 1;
