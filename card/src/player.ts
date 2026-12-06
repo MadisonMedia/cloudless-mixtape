@@ -994,105 +994,100 @@ export class MixtapePlayer extends LitElement {
 
   private _renderDevices(t: Translate, current: PlayerState | undefined): TemplateResult {
     const order = { playing: 0, paused: 1 } as Record<string, number>;
+    const mine = current?.entity_id ? this._hass?.states[current.entity_id] : undefined;
+    const members: string[] = Array.isArray(mine?.attributes.group_members) ? mine!.attributes.group_members : [];
+    const canGroup = !!mine && ((mine.attributes.supported_features ?? 0) & FEATURE_GROUPING) > 0;
+    const leader = members.length > 1 ? members[0] : null;
+    const device = getPrefs().device_player;
+    // This device first, then the player shown here and its group, then the rest
+    const rank = (player: PlayerState): number =>
+      player.entity_id === device ? 0 : player === current ? 1 : members.includes(player.entity_id!) ? 2 : 3;
     const players = (this._snapshot?.players ?? [])
       .filter((player) => player.entity_id && this._hass?.states[player.entity_id])
       .sort(
         (a, b) =>
-          Number(b === current) - Number(a === current) ||
+          rank(a) - rank(b) ||
           Number(b.available) - Number(a.available) ||
           (order[a.state] ?? 2) - (order[b.state] ?? 2) ||
           a.name.localeCompare(b.name),
       );
     if (!players.length) return html`<p class="sub">${t("no_devices")}</p>`;
-    const mine = current?.entity_id ? this._hass?.states[current.entity_id] : undefined;
-    const members: string[] = Array.isArray(mine?.attributes.group_members) ? mine!.attributes.group_members : [];
-    const canGroup = !!mine && ((mine.attributes.supported_features ?? 0) & FEATURE_GROUPING) > 0;
-    const leader = members.length > 1 ? members[0] : null;
+    const action = (name: IconName, label: string, run: () => void) =>
+      html`<button class="btn small" aria-label=${label} title=${label} @click=${run}>${icon(name)}</button>`;
     return html`<div class="devices">
-      ${players.map((player, index) => {
-        const entity = this._hass!.states[player.entity_id!];
-        const here = player === current;
-        const reachable = player.available && entity.state !== "unavailable";
-        const state = !reachable ? "off" : player.state === "playing" || player.state === "paused" ? player.state : "idle";
-        const volume = Number(entity.attributes.volume_level);
-        const song = player.song && player.state !== "idle" ? `${player.song.title} · ${player.song.artists.join(", ")}` : "";
-        const grouped = !here && members.includes(player.entity_id!);
-        return html`<div class="device mx-row-in ${here ? "here" : ""} ${reachable ? "" : "gone"}" style="--i:${index}">
-          <div class="device-head">
-            <div class="device-text">
-              <span class="device-name">${entity.attributes.friendly_name ?? player.name}</span>
-              <span class="sub"
-                >${here
-                  ? leader && leader !== player.entity_id
-                    ? t("grouped_with", { name: this._hass!.states[leader]?.attributes.friendly_name ?? leader })
-                    : t("controlling")
-                  : grouped
-                    ? t("in_group")
-                    : t(`state_${state}`)}${song ? ` · ${song}` : ""}</span
-              >
-            </div>
-            ${!reachable
-              ? nothing
-              : here
-                ? leader && leader !== player.entity_id
-                  ? html`<span class="device-actions">
-                      <button class="pill" @click=${() => this._unjoin(player.entity_id!)}><span>${t("leave_group")}</span></button>
-                    </span>`
-                  : nothing
+      ${repeat(
+        players,
+        (player) => player.entity_id!,
+        (player, index) => {
+          const entity = this._hass!.states[player.entity_id!];
+          const here = player === current;
+          const self = player.entity_id === device;
+          const reachable = player.available && entity.state !== "unavailable";
+          const state = !reachable ? "off" : player.state === "playing" || player.state === "paused" ? player.state : "idle";
+          const volume = Number(entity.attributes.volume_level);
+          const song = player.song && player.state !== "idle" ? `${player.song.title} · ${player.song.artists.join(", ")}` : "";
+          const grouped = !here && members.includes(player.entity_id!);
+          const status = here
+            ? leader && leader !== player.entity_id
+              ? t("grouped_with", { name: this._hass!.states[leader]?.attributes.friendly_name ?? leader })
+              : t("controlling")
+            : t(`state_${state}`);
+          return html`<div
+            class="device mx-row-in ${here ? "here" : ""} ${grouped ? "grouped" : ""} ${self ? "self" : ""} ${reachable ? "" : "gone"}"
+            style="--i:${index}"
+            data-flip=${player.entity_id!}
+          >
+            <div class="device-head">
+              <div class="device-text">
+                <span class="device-name"
+                  >${entity.attributes.friendly_name ?? player.name}${self
+                    ? html`<span class="device-tag">${icon("phone")}${t("this_device")}</span>`
+                    : grouped
+                      ? html`<span class="device-tag">${icon("link")}${t("group_tag")}</span>`
+                      : nothing}</span
+                >
+                <span class="sub">${status}${song ? ` · ${song}` : ""}</span>
+              </div>
+              ${!reachable
+                ? nothing
                 : html`<span class="device-actions">
-                    ${canGroup && grouped
-                      ? html`<button class="pill" @click=${() => this._unjoin(player.entity_id!)}><span>${t("ungroup")}</span></button>`
+                    ${here && leader && leader !== player.entity_id ? action("linkOff", t("leave_group"), () => this._unjoin(player.entity_id!)) : nothing}
+                    ${!here && canGroup && grouped ? action("linkOff", t("ungroup"), () => this._unjoin(player.entity_id!)) : nothing}
+                    ${!here && canGroup && !grouped && current && player.state === "playing"
+                      ? action("headphones", t("listen_along"), () => this._join(player.entity_id!, current.entity_id!))
                       : nothing}
-                    ${canGroup && !grouped && current && player.state === "playing"
-                      ? html`<button class="pill" @click=${() => this._join(player.entity_id!, current.entity_id!)}><span>${t("listen_along")}</span></button>`
+                    ${!here && canGroup && !grouped && current && player.state !== "playing"
+                      ? action("link", t("group"), () => this._join(current.entity_id!, player.entity_id!))
                       : nothing}
-                    ${canGroup && !grouped && current && player.state !== "playing"
-                      ? html`<button class="pill" @click=${() => this._join(current.entity_id!, player.entity_id!)}><span>${t("group")}</span></button>`
+                    ${!here && current && !grouped && (player.state === "playing" || player.state === "paused")
+                      ? action("bringHere", t("bring_here"), () => this._bringHere(player, current))
                       : nothing}
-                    ${current && !grouped && (player.state === "playing" || player.state === "paused")
-                      ? html`<button class="pill" @click=${() => this._bringHere(player, current)}><span>${t("bring_here")}</span></button>`
-                      : nothing}
-                    <button class="pill" @click=${() => this._control(player)}><span>${t("control")}</span></button>
+                    ${!here ? action("remote", t("control"), () => this._control(player)) : nothing}
                   </span>`}
-            <button
-              class="pill this-device ${getPrefs().device_player === player.entity_id ? "on" : "quiet"}"
-              aria-pressed=${getPrefs().device_player === player.entity_id ? "true" : "false"}
-              title=${t("this_device_hint")}
-              @click=${() => this._setDevicePlayer(player)}
-            >
-              ${icon("speakers")}<span>${t(getPrefs().device_player === player.entity_id ? "this_device_on" : "this_device")}</span>
-            </button>
-          </div>
-          ${reachable && Number.isFinite(volume)
-            ? html`<div class="volume">
-                ${icon(entity.attributes.is_volume_muted ? "volumeOff" : "volume")}
-                <input
-                  type="range"
-                  min="0"
-                  max="100"
-                  aria-label="${t("volume")} ${player.name}"
-                  .value=${String(Math.round(volume * 100))}
-                  @change=${(event: Event) =>
-                    this._hass!
-                      .callService("media_player", "volume_set", {
-                        entity_id: player.entity_id,
-                        volume_level: Number((event.target as HTMLInputElement).value) / 100,
-                      })
-                      .catch((err) => this._fail(err))}
-                />
-              </div>`
-            : nothing}
-        </div>`;
-      })}
+            </div>
+            ${reachable && Number.isFinite(volume)
+              ? html`<div class="volume">
+                  ${icon(entity.attributes.is_volume_muted ? "volumeOff" : "volume")}
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    aria-label="${t("volume")} ${player.name}"
+                    .value=${String(Math.round(volume * 100))}
+                    @change=${(event: Event) =>
+                      this._hass!
+                        .callService("media_player", "volume_set", {
+                          entity_id: player.entity_id,
+                          volume_level: Number((event.target as HTMLInputElement).value) / 100,
+                        })
+                        .catch((err) => this._fail(err))}
+                  />
+                </div>`
+              : nothing}
+          </div>`;
+        },
+      )}
     </div>`;
-  }
-
-  /** Mark a player as this device, or unmark it. The card then starts with it on this device. */
-  private _setDevicePlayer(player: PlayerState): void {
-    const mine = getPrefs().device_player === player.entity_id;
-    setPref("device_player", mine ? null : player.entity_id);
-    if (!mine) this._control(player);
-    this.requestUpdate();
   }
 
   private _control(player: PlayerState): void {

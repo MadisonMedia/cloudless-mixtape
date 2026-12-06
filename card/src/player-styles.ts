@@ -899,8 +899,8 @@ export const playerStyles = css`
   }
   .device {
     display: grid;
-    gap: 4px;
-    padding: 12px 14px;
+    gap: 0;
+    padding: 8px 8px 6px 14px;
     border-radius: 14px;
     background: rgba(255, 255, 255, 0.06);
     border: 1px solid transparent;
@@ -913,6 +913,31 @@ export const playerStyles = css`
     border-color: var(--mx-accent);
     background: rgba(255, 255, 255, 0.1);
   }
+  .device.self {
+    background: color-mix(in srgb, var(--mx-accent) 16%, rgba(255, 255, 255, 0.06));
+  }
+  .device.grouped {
+    border-color: color-mix(in srgb, var(--mx-accent) 45%, transparent);
+    box-shadow: inset 3px 0 0 var(--mx-accent);
+  }
+  .device-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 8px;
+    padding: 1px 8px 1px 6px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    vertical-align: 2px;
+    white-space: nowrap;
+    color: var(--mx-on-accent);
+    background: var(--mx-accent);
+  }
+  .device-tag .ic {
+    width: 13px;
+    height: 13px;
+  }
   .device.gone {
     opacity: 0.5;
   }
@@ -920,11 +945,10 @@ export const playerStyles = css`
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
+    gap: 8px;
   }
   .device-text {
-    flex: 1 1 160px;
+    flex: 1 1 auto;
     min-width: 0;
     display: grid;
   }
@@ -938,8 +962,13 @@ export const playerStyles = css`
     white-space: nowrap;
   }
   .device-actions {
+    flex: none;
     display: flex;
-    gap: 6px;
+    gap: 2px;
+  }
+  .device .volume {
+    padding-right: 6px;
+    min-height: 32px;
   }
   .device .volume .ic {
     width: 20px;
