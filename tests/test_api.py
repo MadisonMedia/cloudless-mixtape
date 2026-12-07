@@ -325,6 +325,14 @@ async def test_transfer_takes_rotation_along(
     fake_ma.emit("queue_added", "bath", dict(fake_ma.queues["bath"]))
     await settle(hass)
     assert (await ws(hass, hass_ws_client, "rotation/start", player_id=PLAYER, preset=2))["success"]
+    await settle(hass)
+
+    def waiting(queue: str) -> list[tuple[str, bool]]:
+        ours = set(playing.engine.session(queue).auto_items)
+        return [(item["media_item"]["uri"], item["queue_item_id"] in ours) for item in fake_ma.queue_items[queue][1:]]
+
+    before = waiting("kitchen")
+    assert any(auto for _, auto in before) and not all(auto for _, auto in before)
 
     response = await ws(hass, hass_ws_client, "transfer", source_player_id=PLAYER, player_id="media_player.bath")
     assert response["success"], response
@@ -333,6 +341,15 @@ async def test_transfer_takes_rotation_along(
     assert fake_ma.queue_items["bath"][0]["name"] == "Heroes"
     assert playing.player_state("kitchen")["rotation"] is None
     assert playing.player_state("bath")["rotation"]["preset_id"] == 2
+    # What Rotation brought along stays Rotation's on the new player, in front of anything it adds
+    after = waiting("bath")
+    assert after[: len(before)] == before and all(auto for _, auto in after[len(before) :])
+
+    response = await ws(hass, hass_ws_client, "transfer", source_player_id="media_player.bath", player_id=PLAYER)
+    assert response["success"], response
+    await settle(hass)
+    back = waiting("kitchen")
+    assert back[: len(after)] == after
 
 
 async def test_export_writes_json_and_csv(hass: HomeAssistant, playing, db_path) -> None:

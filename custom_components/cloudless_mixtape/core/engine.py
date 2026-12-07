@@ -140,8 +140,12 @@ class RotationEngine:
         preset_id: int | None = None,
         upcoming: str = UPCOMING_AUTO,
         profile: int | None = None,
+        adopt: list[str] | None = None,
     ) -> Session:
         """Start Rotation for a profile. A playing song goes on.
+
+        `adopt` names queue items that are Rotation's already, e.g. those that came along from another
+        player: they stay Rotation's, and only what is missing up to QUEUE_TARGET is drawn.
 
         On a fresh start `upcoming` decides about the songs that already wait: keep them in front,
         replace them, or (auto) keep up to QUEUE_TARGET of them and replace a longer list.
@@ -162,6 +166,8 @@ class RotationEngine:
                 session.auto_items = list(previous.auto_items)
             items = await backend.queue_items(queue_id)
             playing = queue.state in ("playing", "paused") and queue.current_index is not None
+            if previous is None and adopt is not None:
+                return await self._adopt(backend, queue, items, session, adopt, playing)
             if previous is None and playing:
                 # What an earlier Rotation left behind is still Rotation's, not the listener's
                 leftover = await self._leftover(queue_id)
@@ -209,6 +215,35 @@ class RotationEngine:
         self._changed(queue_id)
         return session
 
+    async def _adopt(
+        self,
+        backend: MusicBackend,
+        queue: QueueInfo,
+        items: list[QueueEntry],
+        session: Session,
+        adopt: list[str],
+        playing: bool,
+    ) -> Session:
+        """Take over a queue whose Rotation part is known, and top it up. Runs under the queue's lock."""
+        queue_id = session.queue_id
+        present = {item.item_id for item in (_upcoming(queue, items) if playing else items)}
+        session.auto_items = [item_id for item_id in adopt if item_id in present]
+        needed = QUEUE_TARGET - len(_upcoming(queue, items)) if playing else 0
+        if needed > 0:
+            exclude = await self._songs_in(items)
+            picks = await self._draw(session.settings, needed, exclude, session.profile_id)
+            if picks:
+                session.auto_items += await self._enqueue(backend, queue_id, picks, ENQUEUE_ADD, items)
+        await _quietly(backend.set_autoplay(queue_id, False))
+        self._sessions[queue_id] = session
+        await self._save(session)
+        await self._run(
+            self._library.set_setting,
+            SETTING_LAST + queue_id,
+            {"settings": session.settings, "preset_id": session.preset_id},
+        )
+        return session
+
     async def update(self, queue_id: str, settings: dict[str, Any], preset_id: int | None = None) -> Session:
         """Change the settings of a running Rotation. Its part of the queue is drawn anew at once."""
         session = self._sessions.get(queue_id)
@@ -216,16 +251,19 @@ class RotationEngine:
             raise RotationError("Rotation is not running on this queue")
         return await self.start(queue_id, settings, preset_id, profile=session.profile_id)
 
-    async def stop(self, queue_id: str) -> None:
-        """End Rotation. What is in the queue stays and plays out."""
+    async def stop(self, queue_id: str, forget: bool = False) -> None:
+        """End Rotation. What is in the queue stays and plays out.
+
+        With `forget`, its songs are not remembered as leftovers, e.g. because they moved to another player.
+        """
         async with self._lock(queue_id):
             session = self._sessions.pop(queue_id, None)
             if session is None:
                 return
-            await self._end(session)
+            await self._end(session, forget)
         self._changed(queue_id)
 
-    async def _end(self, session: Session) -> None:
+    async def _end(self, session: Session, forget: bool = False) -> None:
         await self._run(self._library.delete_session, session.queue_id)
         # Remember our songs, so a new start on this queue knows them for Rotation's and replaces them
         last = await self.last_used(session.queue_id)
@@ -236,7 +274,7 @@ class RotationEngine:
                 **(last if isinstance(last, dict) else {}),
                 "settings": session.settings,
                 "preset_id": session.preset_id,
-                "auto_items": list(session.auto_items),
+                "auto_items": [] if forget else list(session.auto_items),
             },
         )
         backend = self._get_backend()

@@ -101,7 +101,9 @@ LRCLIB_URL = "https://lrclib.net/api/get"
 LRCLIB_AGENT = "CloudlessMixtape (https://github.com/MadisonMedia/cloudless-mixtape)"
 CHILDREN_LIMIT = 1000  # tracks of a playlist a player surface gets at most
 SIMILAR_LIMIT = 25  # similar tracks "More like this" asks for
-RADIO_CALL_TIMEOUT = 8  # seconds one question of "More like this" may take
+# Seconds one question of "More like this" may take. The first look at an artist's neighbours makes Music
+# Assistant ask the provider, which took 5-10 s per artist in a live test; the questions run side by side.
+RADIO_CALL_TIMEOUT = 20
 SETTING_LYRICS_OFFSETS = "lyrics_offsets"  # seconds per queue, for speakers that play late
 LYRICS_OFFSET_MAX = 10.0
 SETTING_SAVED_GROUPS = "saved_groups"  # groups of players kept under a name, e.g. "Downstairs"
@@ -987,8 +989,14 @@ class MixtapeManager:
         session = self.engine.session(source_id)
         settings, preset_id = (dict(session.settings), session.preset_id) if session else (None, None)
         profile = session.profile_id if session else self.player_owners.get(source_id)
+        before: list[tuple[str, bool]] = []
         if session is not None:
-            await self.engine.stop(source_id)
+            ours = set(session.auto_items)
+            try:
+                before = [(entry.uri, entry.item_id in ours) for entry in await backend.queue_items(source_id)]
+            except BackendError as err:
+                _LOGGER.debug("Could not read the queue before moving it: %s", err)
+            await self.engine.stop(source_id, forget=True)
         try:
             await backend.transfer_queue(source_id, target_id)
         except BackendError as err:
@@ -996,8 +1004,10 @@ class MixtapeManager:
         await self._async_claim(target_id, profile)
         if settings is not None:
             try:
-                # The whole queue came along, with the listener's part in front
-                await self.engine.start(target_id, settings, preset_id, UPCOMING_KEEP, profile)
+                # The whole queue came along: Rotation's part stays Rotation's on the new player
+                after = await backend.queue_items(target_id)
+                adopt = _carried(before, [(entry.item_id, entry.uri) for entry in after])
+                await self.engine.start(target_id, settings, preset_id, UPCOMING_KEEP, profile, adopt=adopt)
             except (RotationError, BackendError) as err:
                 _LOGGER.debug("Rotation did not move along to %s: %s", target_id, err)
 
@@ -1985,6 +1995,21 @@ def _cell(key: str, value: Any) -> Any:
     if key.endswith("_at") or key == "last_played":
         return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S")
     return value
+
+
+def _carried(before: list[tuple[str, bool]], after: list[tuple[str, str]]) -> list[str]:
+    """The items of a moved queue that were Rotation's, matched by their songs from the end.
+
+    `before` is the old queue as (uri, Rotation's), `after` the new one as (item id, uri). The player may
+    have dropped songs that already played, so both are lined up from their ends.
+    """
+    found: list[str] = []
+    for (uri, ours), (item_id, new_uri) in zip(reversed(before), reversed(after), strict=False):
+        if uri != new_uri:
+            break
+        if ours:
+            found.append(item_id)
+    return found[::-1]
 
 
 def _album_label(entry: MediaEntry) -> str:
