@@ -1580,7 +1580,7 @@ var ms=Object.defineProperty;var _s=Object.getOwnPropertyDescriptor;var h=(l,a,e
               </button>`)}
         </div>
       </div>
-      ${this._view==="history"?o`<cloudless-mixtape-history .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-history>`:o`<cloudless-mixtape-stats .hass=${this.hass}></cloudless-mixtape-stats>`}`}_choose(e){this._view=e,he(Wi,e)}};h([x({attribute:!1})],Me.prototype,"hass",2),h([x({attribute:!1})],Me.prototype,"snapshot",2),h([f()],Me.prototype,"_view",2);var X=class extends E{constructor(){super(...arguments);this.snapshot=null;this._range="week";this._kind="";this._origin="";this._everybody=!1;this._entries=null;this._more=!1;this._loading=!1;this._open=new Map;this._pending=null;this._busy=!1;this._key=""}static{this.styles=[J,ie,C`
+      ${this._view==="history"?o`<cloudless-mixtape-history .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-history>`:o`<cloudless-mixtape-stats .hass=${this.hass}></cloudless-mixtape-stats>`}`}_choose(e){this._view=e,he(Wi,e)}};h([x({attribute:!1})],Me.prototype,"hass",2),h([x({attribute:!1})],Me.prototype,"snapshot",2),h([f()],Me.prototype,"_view",2);var X=class extends E{constructor(){super(...arguments);this.snapshot=null;this._range="week";this._kind="";this._origin="";this._everybody=!1;this._entries=null;this._more=!1;this._loading=!1;this._open=new Map;this._pending=null;this._busy=!1;this._key="";this._lastAnchor=null;this._shown=null}static{this.styles=[J,ie,C`
       :host {
         display: block;
         color: var(--mx-text);
@@ -1687,11 +1687,9 @@ var ms=Object.defineProperty;var _s=Object.getOwnPropertyDescriptor;var h=(l,a,e
         padding: 3px 0;
       }
       .confirm {
-        position: sticky;
-        bottom: 0;
         display: grid;
         gap: 8px;
-        margin-top: 12px;
+        margin: 6px 0 10px;
         padding: 12px 14px;
         border-radius: 14px;
         background: rgba(34, 34, 42, 0.98);
@@ -1734,10 +1732,11 @@ var ms=Object.defineProperty;var _s=Object.getOwnPropertyDescriptor;var h=(l,a,e
               ></button>
             </div>`:p}
         ${s&&i?.length?o`<div class="chips">
-              <button class="pill" ?disabled=${this._busy} @click=${()=>this._ask({title:e("undo_shown"),filter:this._query()})}>
+              <button class="pill" ?disabled=${this._busy} @click=${()=>this._ask({title:e("undo_shown"),anchor:"shown",filter:this._query()})}>
                 ${_("undo")}<span>${e("undo_shown")}</span>
               </button>
             </div>`:p}
+        ${this._question(e,"shown")}
       </div>
       ${i?i.length?o`<div class="list">
               ${this._days(e,i)}
@@ -1745,8 +1744,11 @@ var ms=Object.defineProperty;var _s=Object.getOwnPropertyDescriptor;var h=(l,a,e
                     <span>${e(this._loading?"loading":"load_more")}</span>
                   </button>`:p}
             </div>`:o`<p class="sub mx-fade-in">${e("history_empty")}</p>`:o`<p class="sub">${e("loading")}</p>`}
-      <cloudless-mixtape-fold .open=${!!this._pending} .content=${()=>this._renderPending(e)}></cloudless-mixtape-fold>
-    `}_days(e,t){let i=new Map;for(let s of t){let n=this._dayLabel(e,s.at);i.set(n,[...i.get(n)??[],s])}return[...i].map(([s,n])=>o`<h4>${s}</h4>
+    `}_question(e,t){let i=this._pending?.anchor===t;return i&&(this._lastAnchor=t),o`<cloudless-mixtape-fold
+      data-anchor=${String(t)}
+      .open=${i}
+      .content=${()=>this._lastAnchor===t?this._renderPending(e):p}
+    ></cloudless-mixtape-fold>`}_days(e,t){let i=new Map;for(let s of t){let n=this._dayLabel(e,s.at);i.set(n,[...i.get(n)??[],s])}return[...i].map(([s,n])=>o`<h4>${s}</h4>
           ${Q(n,r=>r.id,r=>this._renderEntry(e,r))}`)}_dayLabel(e,t){let i=new Date(t*1e3);i.setHours(0,0,0,0);let s=new Date;s.setHours(0,0,0,0);let n=Math.round((s.getTime()-i.getTime())/Dt);return n===0?e("today"):n===1?e("yesterday"):i.toLocaleDateString(this.hass?.language,{weekday:"short",day:"numeric",month:"long"})}_renderEntry(e,t){let i=this._open.get(t.id),s=!!t.undone_by,n=!s&&t.kind!=="link"&&!(t.kind==="profile"&&(t.old===null||t.new===null)),r=new Date(t.at*1e3).toLocaleTimeString(this.hass?.language,{hour:"2-digit",minute:"2-digit"}),d=t.user_name||e(`origin_${t.origin}`),u=this._everybody&&t.profile_name?` \xB7 ${t.profile_name}`:"";return o`<div class="entry mx-row-in ${s?"undone":""}">
         ${_(Ks[t.kind]??"music")}
         <span class="text">
@@ -1764,16 +1766,17 @@ var ms=Object.defineProperty;var _s=Object.getOwnPropertyDescriptor;var h=(l,a,e
               >
                 ${_("chevron")}
               </button>`:p}
-          ${n?o`<button class="icon-btn" aria-label=${e("undo_change")} title=${e("undo_change")} @click=${()=>this._ask({title:this._what(e,t),ids:[t.id]})}>
+          ${n?o`<button class="icon-btn" aria-label=${e("undo_change")} title=${e("undo_change")} @click=${()=>this._ask({title:this._what(e,t),anchor:t.id,ids:[t.id]})}>
                 ${_("undo")}
               </button>`:p}
         </span>
       </div>
+      ${this._question(e,t.id)}
       ${i!==void 0?o`<div class="parts">
             ${i===null?o`<p class="sub">${e("loading")}</p>`:i.map(m=>o`<div class="entry ${m.undone_by?"undone":""}">
                     <span class="text"><span class="what">${this._what(e,m)}</span><span class="how">${this._how(e,m)}</span></span>
                   </div>`)}
-          </div>`:p}`}_what(e,t){return t.kind==="undo"?e("undo_entry",{n:t.label||"0"}):t.kind==="setting"?e("kind_setting"):t.kind==="library"&&t.subject.startsWith("profile:")?t.new?.copied_from!==void 0?e("library_copied",{name:t.label}):e("kind_library"):t.label||e(`kind_${t.kind}`)}_how(e,t){let i=t.old??{},s=t.new??{};switch(t.kind){case"rating":return`${this._rating(e,t.old)} \u2192 ${this._rating(e,t.new)}`;case"library":{let n=s.songs??i.songs,r=s.in_library===!0;return n?e(r?"songs_in":"songs_out",{n}):e(r?"library_in":"library_out")}case"preset":return e(t.old===null?"preset_created":t.new===null?"preset_deleted":"preset_changed");case"setting":return Object.keys(s).map(n=>`${this._setting(e,n,i[n])} \u2192 ${this._setting(e,n,s[n])}`).join(", ");case"playlist":return e("playlist_added",{n:(s.uris??[]).length});case"link":return e("linked_with",{title:i.label??""});case"profile":return t.subject.startsWith("user:")?e("user_assigned"):t.old===null?e("profile_created"):t.new===null?e("profile_deleted"):`${i.name??""} \u2192 ${s.name??""}`;case"undo":return"";default:return""}}_rating(e,t){if(!t)return e("unrated");let i=[];return t.rating!==null&&t.rating!==void 0&&i.push(`\u2605 ${(t.rating/20).toLocaleString(this.hass?.language)}`),t.favorite&&i.push("\u2665"),i.join(" ")||e("unrated")}_setting(e,t,i){return t==="rating_mode"?e(i==="stars"?"mode_stars":"mode_heart"):t==="favorite_threshold"?e(i===100?"threshold_100":"threshold_80"):t==="half_stars"?`${e("half_stars")}: ${e(i?"on":"off")}`:String(i)}_renderPending(e){let t=this._pending;if(!t)return p;let i=t.preview;if(!i)return o`<div class="confirm"><span>${e("loading")}</span></div>`;let s=i.conflicts.length,n=i.impossible.length;return o`<div class="confirm" role="alertdialog">
+          </div>`:p}`}_what(e,t){return t.kind==="undo"?e("undo_entry",{n:t.label||"0"}):t.kind==="setting"?e("kind_setting"):t.kind==="library"&&t.subject.startsWith("profile:")?t.new?.copied_from!==void 0?e("library_copied",{name:t.label}):e("kind_library"):t.label||e(`kind_${t.kind}`)}_how(e,t){let i=t.old??{},s=t.new??{};switch(t.kind){case"rating":return`${this._rating(e,t.old)} \u2192 ${this._rating(e,t.new)}`;case"library":{let n=s.songs??i.songs,r=s.in_library===!0;return n?e(r?"songs_in":"songs_out",{n}):e(r?"library_in":"library_out")}case"preset":return e(t.old===null?"preset_created":t.new===null?"preset_deleted":"preset_changed");case"setting":return Object.keys(s).map(n=>`${this._setting(e,n,i[n])} \u2192 ${this._setting(e,n,s[n])}`).join(", ");case"playlist":return e("playlist_added",{n:(s.uris??[]).length});case"link":return e("linked_with",{title:i.label??""});case"profile":return t.subject.startsWith("user:")?e("user_assigned"):t.old===null?e("profile_created"):t.new===null?e("profile_deleted"):`${i.name??""} \u2192 ${s.name??""}`;case"undo":return"";default:return""}}_rating(e,t){if(!t)return e("unrated");let i=[];return t.rating!==null&&t.rating!==void 0&&i.push(`\u2605 ${(t.rating/20).toLocaleString(this.hass?.language)}`),t.favorite&&i.push("\u2665"),i.join(" ")||e("unrated")}_setting(e,t,i){return t==="rating_mode"?e(i==="stars"?"mode_stars":"mode_heart"):t==="favorite_threshold"?e(i===100?"threshold_100":"threshold_80"):t==="half_stars"?`${e("half_stars")}: ${e(i?"on":"off")}`:String(i)}_renderPending(e){let t=this._pending??this._shown;if(!t)return p;let i=t.preview;if(!i)return o`<div class="confirm"><span>${e("loading")}</span></div>`;let s=i.conflicts.length,n=i.impossible.length;return o`<div class="confirm" role="alertdialog">
       <strong>${t.title}</strong>
       <span>${i.steps?e("undo_will",{n:i.steps}):e("undo_nothing")}</span>
       ${s?o`<span class="sub">${e("undo_conflicts",{n:s})}</span>`:p}
@@ -1786,7 +1789,7 @@ var ms=Object.defineProperty;var _s=Object.getOwnPropertyDescriptor;var h=(l,a,e
         ${s?o`<button class="pill danger" ?disabled=${this._busy} @click=${()=>this._undo(!0)}><span>${e("undo_anyway")}</span></button>`:p}
         <button class="pill quiet" @click=${()=>this._pending=null}>${e("cancel")}</button>
       </div>
-    </div>`}async _ask(e){this._pending={...e,preview:null};try{let t=await this.hass.callWS(this._undoMessage(e,!1,!0));this._pending?.title===e.title&&(this._pending={...e,preview:t})}catch(t){this._pending=null,this._fail(t)}}_undoMessage(e,t,i){return{type:"cloudless_mixtape/changes/undo",...e.ids?{ids:e.ids}:e.filter??{},...this._everybody&&e.ids?{all:!0}:{},force:t,preview:i}}async _undo(e){let t=this._pending;if(!t||!this.hass)return;let i=$(this.hass);this._busy=!0;try{let s=await this.hass.callWS(this._undoMessage(t,e,!1));this._pending=null,this._toast(s.failed.length?i("undone_failed",{n:s.steps,failed:s.failed.length}):i("undone_done",{n:s.steps})),this._load(!0)}catch(s){this._fail(s)}finally{this._busy=!1}}_fail(e){this._toast($(this.hass)("failed",{detail:e?.message??String(e)}))}_toast(e){this.dispatchEvent(new CustomEvent("mx-toast",{detail:{text:e},bubbles:!0,composed:!0}))}};h([x({attribute:!1})],X.prototype,"hass",2),h([x({attribute:!1})],X.prototype,"snapshot",2),h([f()],X.prototype,"_range",2),h([f()],X.prototype,"_kind",2),h([f()],X.prototype,"_origin",2),h([f()],X.prototype,"_everybody",2),h([f()],X.prototype,"_entries",2),h([f()],X.prototype,"_more",2),h([f()],X.prototype,"_loading",2),h([f()],X.prototype,"_open",2),h([f()],X.prototype,"_pending",2),h([f()],X.prototype,"_busy",2);customElements.get("cloudless-mixtape-history")||customElements.define("cloudless-mixtape-history",X);customElements.get("cloudless-mixtape-insights")||customElements.define("cloudless-mixtape-insights",Me);async function vt(l,a){if(a.rotation||a.state!=="playing"&&a.state!=="paused")return 0;try{let e=await l.callWS({type:"cloudless_mixtape/queue",player_id:a.player_id});return e.total>10?e.total:0}catch{return 0}}var Qs=350,Ys=700,Xs={rating_strength:1,date:"added",peak_days:0,steepness:1,curvature:-1,unrated_stars:3,weight_favorite:3,weight_other:1,weight_new:2,added_since:null,added_last_months:null,released_from:null,released_to:null,min_rating:null,include_unrated:!0,genres:[],repeat_hours:0,repeat_tracks:0,artist_gap:0,only_unrated:!1,playlist:null,skip_learning:!1},Fi=[0,30,182,365,730,1826,3652],Js=[null,1,3,6,12,24,60],ji=[0,2,6,12,24,48,168],K=class extends E{constructor(){super(...arguments);this.snapshot=null;this._draft=null;this._presetId=null;this._preview=null;this._genres=null;this._naming=!1;this._deleting=!1;this._busy=!1;this._playlists=null;this._curveAt=null;this._waiting=null;this._adopted="";this._previewFor="";this._heights=new Map;this._lastWaiting=null}static{this.styles=[J,ie,C`
+    </div>`}async _ask(e){if(this._pending?.anchor===e.anchor){this._pending=null;return}this._pending={...e,preview:null},this._shown=this._pending,this.updateComplete.then(()=>this.renderRoot.querySelector(`[data-anchor="${e.anchor}"]`)?.scrollIntoView({block:"nearest",behavior:"smooth"}));try{let t=await this.hass.callWS(this._undoMessage(e,!1,!0));this._pending?.anchor===e.anchor&&(this._pending={...e,preview:t},this._shown=this._pending,await this.updateComplete,this.renderRoot.querySelector(`[data-anchor="${e.anchor}"]`)?.scrollIntoView({block:"nearest",behavior:"smooth"}))}catch(t){this._pending=null,this._fail(t)}}_undoMessage(e,t,i){return{type:"cloudless_mixtape/changes/undo",...e.ids?{ids:e.ids}:e.filter??{},...this._everybody&&e.ids?{all:!0}:{},force:t,preview:i}}async _undo(e){let t=this._pending;if(!t||!this.hass)return;let i=$(this.hass);this._busy=!0;try{let s=await this.hass.callWS(this._undoMessage(t,e,!1));this._pending=null,this._toast(s.failed.length?i("undone_failed",{n:s.steps,failed:s.failed.length}):i("undone_done",{n:s.steps})),this._load(!0)}catch(s){this._fail(s)}finally{this._busy=!1}}_fail(e){this._toast($(this.hass)("failed",{detail:e?.message??String(e)}))}_toast(e){this.dispatchEvent(new CustomEvent("mx-toast",{detail:{text:e},bubbles:!0,composed:!0}))}};h([x({attribute:!1})],X.prototype,"hass",2),h([x({attribute:!1})],X.prototype,"snapshot",2),h([f()],X.prototype,"_range",2),h([f()],X.prototype,"_kind",2),h([f()],X.prototype,"_origin",2),h([f()],X.prototype,"_everybody",2),h([f()],X.prototype,"_entries",2),h([f()],X.prototype,"_more",2),h([f()],X.prototype,"_loading",2),h([f()],X.prototype,"_open",2),h([f()],X.prototype,"_pending",2),h([f()],X.prototype,"_busy",2);customElements.get("cloudless-mixtape-history")||customElements.define("cloudless-mixtape-history",X);customElements.get("cloudless-mixtape-insights")||customElements.define("cloudless-mixtape-insights",Me);async function vt(l,a){if(a.rotation||a.state!=="playing"&&a.state!=="paused")return 0;try{let e=await l.callWS({type:"cloudless_mixtape/queue",player_id:a.player_id});return e.total>10?e.total:0}catch{return 0}}var Qs=350,Ys=700,Xs={rating_strength:1,date:"added",peak_days:0,steepness:1,curvature:-1,unrated_stars:3,weight_favorite:3,weight_other:1,weight_new:2,added_since:null,added_last_months:null,released_from:null,released_to:null,min_rating:null,include_unrated:!0,genres:[],repeat_hours:0,repeat_tracks:0,artist_gap:0,only_unrated:!1,playlist:null,skip_learning:!1},Fi=[0,30,182,365,730,1826,3652],Js=[null,1,3,6,12,24,60],ji=[0,2,6,12,24,48,168],K=class extends E{constructor(){super(...arguments);this.snapshot=null;this._draft=null;this._presetId=null;this._preview=null;this._genres=null;this._naming=!1;this._deleting=!1;this._busy=!1;this._playlists=null;this._curveAt=null;this._waiting=null;this._adopted="";this._previewFor="";this._heights=new Map;this._lastWaiting=null}static{this.styles=[J,ie,C`
       :host {
         display: block;
         color: var(--mx-text);

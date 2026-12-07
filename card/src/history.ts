@@ -35,6 +35,8 @@ const KIND_ICONS: Record<string, IconName> = {
 /** What a taking back asks about before it runs. */
 interface Pending {
   title: string;
+  /** Where the question shows: under the entry it is about, or under the filters for everything shown. */
+  anchor: number | "shown";
   ids?: number[];
   filter?: Record<string, unknown>;
   preview: UndoResult | null;
@@ -98,6 +100,10 @@ export class MixtapeHistory extends LitElement {
   @state() private _pending: Pending | null = null;
   @state() private _busy = false;
   private _key = "";
+  /** Where the question showed last, so it can fold away with its words in place. */
+  private _lastAnchor: number | "shown" | null = null;
+  /** The last question, kept while it folds away. */
+  private _shown: Pending | null = null;
 
   static override styles = [
     controls,
@@ -209,11 +215,9 @@ export class MixtapeHistory extends LitElement {
         padding: 3px 0;
       }
       .confirm {
-        position: sticky;
-        bottom: 0;
         display: grid;
         gap: 8px;
-        margin-top: 12px;
+        margin: 6px 0 10px;
         padding: 12px 14px;
         border-radius: 14px;
         background: rgba(34, 34, 42, 0.98);
@@ -349,11 +353,12 @@ export class MixtapeHistory extends LitElement {
           : nothing}
         ${bulk && entries?.length
           ? html`<div class="chips">
-              <button class="pill" ?disabled=${this._busy} @click=${() => this._ask({ title: t("undo_shown"), filter: this._query() })}>
+              <button class="pill" ?disabled=${this._busy} @click=${() => this._ask({ title: t("undo_shown"), anchor: "shown", filter: this._query() })}>
                 ${icon("undo")}<span>${t("undo_shown")}</span>
               </button>
             </div>`
           : nothing}
+        ${this._question(t, "shown")}
       </div>
       ${!entries
         ? html`<p class="sub">${t("loading")}</p>`
@@ -367,8 +372,18 @@ export class MixtapeHistory extends LitElement {
                   </button>`
                 : nothing}
             </div>`}
-      <cloudless-mixtape-fold .open=${!!this._pending} .content=${() => this._renderPending(t)}></cloudless-mixtape-fold>
     `;
+  }
+
+  /** The question before taking back, at its place: it folds open there and stays in view. */
+  private _question(t: Translate, anchor: number | "shown"): TemplateResult {
+    const open = this._pending?.anchor === anchor;
+    if (open) this._lastAnchor = anchor;
+    return html`<cloudless-mixtape-fold
+      data-anchor=${String(anchor)}
+      .open=${open}
+      .content=${() => (this._lastAnchor === anchor ? this._renderPending(t) : nothing)}
+    ></cloudless-mixtape-fold>`;
   }
 
   private _days(t: Translate, entries: Change[]): TemplateResult[] {
@@ -426,12 +441,13 @@ export class MixtapeHistory extends LitElement {
               </button>`
             : nothing}
           ${undoable
-            ? html`<button class="icon-btn" aria-label=${t("undo_change")} title=${t("undo_change")} @click=${() => this._ask({ title: this._what(t, entry), ids: [entry.id] })}>
+            ? html`<button class="icon-btn" aria-label=${t("undo_change")} title=${t("undo_change")} @click=${() => this._ask({ title: this._what(t, entry), anchor: entry.id, ids: [entry.id] })}>
                 ${icon("undo")}
               </button>`
             : nothing}
         </span>
       </div>
+      ${this._question(t, entry.id)}
       ${open !== undefined
         ? html`<div class="parts">
             ${open === null
@@ -507,7 +523,7 @@ export class MixtapeHistory extends LitElement {
   // ------------------------------------------------------------ taking back
 
   private _renderPending(t: Translate): TemplateResult | typeof nothing {
-    const pending = this._pending;
+    const pending = this._pending ?? this._shown;
     if (!pending) return nothing;
     const preview = pending.preview;
     if (!preview) return html`<div class="confirm"><span>${t("loading")}</span></div>`;
@@ -534,11 +550,24 @@ export class MixtapeHistory extends LitElement {
   }
 
   private async _ask(pending: Omit<Pending, "preview">): Promise<void> {
+    if (this._pending?.anchor === pending.anchor) {
+      this._pending = null; // a second tap closes the question again
+      return;
+    }
     this._pending = { ...pending, preview: null };
+    this._shown = this._pending;
+    void this.updateComplete.then(() =>
+      this.renderRoot.querySelector(`[data-anchor="${pending.anchor}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" }),
+    );
     try {
       const preview = await this.hass!.callWS<UndoResult>(this._undoMessage(pending, false, true));
       // The question stays for the same changes only
-      if (this._pending?.title === pending.title) this._pending = { ...pending, preview };
+      if (this._pending?.anchor === pending.anchor) {
+        this._pending = { ...pending, preview };
+        this._shown = this._pending;
+        await this.updateComplete;
+        this.renderRoot.querySelector(`[data-anchor="${pending.anchor}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
     } catch (err) {
       this._pending = null;
       this._fail(err);
