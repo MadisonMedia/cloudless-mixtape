@@ -333,3 +333,55 @@ async def test_managing_profiles(
     result = (await send(hass, admin, "profiles/delete", target=own))["result"]
     assert own not in [entry["id"] for entry in result]
     assert (await send(hass, admin, "profiles/delete", target=playing.main_profile))["error"]["code"] == "main_profile"
+
+
+async def test_the_history_and_taking_back(
+    hass: HomeAssistant,
+    playing,
+    fake_ma: FakeMusicAssistant,
+    hass_ws_client,
+    hass_admin_user,
+    hass_read_only_user,
+    hass_read_only_access_token,
+) -> None:
+    admin = await hass_ws_client(hass)
+    other = await hass_ws_client(hass, hass_read_only_access_token)
+    await send(hass, admin, "rate", player_id=PLAYER, rating=100)
+    assert fake_ma.tracks["1"]["favorite"] is True
+    await send(hass, other, "rate", player_id=PLAYER, rating=40)
+    own = playing.cached_profile_for_user(hass_read_only_user.id)
+
+    # The history names who did what; an admin may look at everybody's
+    history = (await send(hass, admin, "changes", kind="rating"))["result"]
+    assert history[0]["profile_name"] == playing.profile_name(playing.main_profile)
+    assert history[0]["user_name"]
+    everybody = (await send(hass, admin, "changes", all=True, kind="rating"))["result"]
+    assert {entry["profile_id"] for entry in everybody} == {own, playing.main_profile}
+
+    # Preview, then taking back: the heart leaves Music Assistant again
+    entry = history[0]
+    preview = (await send(hass, admin, "changes/undo", ids=[entry["id"]], preview=True))["result"]
+    assert preview["steps"] == 1 and preview["group"] is None
+    assert fake_ma.tracks["1"]["favorite"] is True
+    result = (await send(hass, admin, "changes/undo", ids=[entry["id"]]))["result"]
+    assert result["steps"] == 1 and not result["failed"], (result, history[:2])
+    assert fake_ma.tracks["1"]["favorite"] is False
+    assert playing.song_view("kitchen", playing.main_profile)["rating"] is None
+
+    # Somebody else's changes only for admins
+    theirs = next(item for item in everybody if item["profile_id"] == playing.main_profile)
+    response = await send(hass, other, "changes/undo", ids=[theirs["id"]])
+    assert response["error"]["code"] == "unauthorized"
+    assert (await send(hass, other, "changes/undo"))["error"]["code"] == "no_target"
+
+    # An admin who changes Lena's profile gets a notification, kept current
+    await send(hass, admin, "rate", player_id=PLAYER, rating=60, profile=own)
+    await send(hass, admin, "rate", player_id=PLAYER, rating=80, profile=own)
+    notifications = hass.data["persistent_notification"]
+    (note,) = [item for key, item in notifications.items() if key.startswith("cloudless_mixtape_")]
+    assert "2 " in note["message"]
+
+    # How long the log keeps entries
+    assert (await send(hass, other, "changes/days"))["result"] == {"days": 365}
+    assert (await send(hass, other, "changes/days", days=30))["success"] is False
+    assert (await send(hass, admin, "changes/days", days=30))["result"] == {"days": 30}

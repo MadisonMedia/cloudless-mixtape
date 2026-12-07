@@ -45,6 +45,9 @@ def _command(schema: dict[Any, Any], *, admin: bool = False) -> Callable[[Handle
                 profile = await _profile(manager, connection, msg)
                 actor = Actor(profile, connection.user.id, ORIGIN_CARD)
                 connection.send_result(msg["id"], await func(hass, connection, {**msg, "_actor": actor}, manager))
+                if "profile" in msg:
+                    # An admin who changed somebody else's profile: they get to know
+                    await manager.async_note_foreign(connection.user.id, profile)
             except MixtapeError as err:
                 connection.send_error(msg["id"], err.key, str(err))
 
@@ -467,11 +470,12 @@ async def ws_library_playlists(
     {
         vol.Required("type"): f"{DOMAIN}/library/add_to_playlist",
         vol.Required("playlist_id"): str,
+        vol.Optional("name"): str,
         vol.Required("uris"): vol.All([str], vol.Length(min=1, max=500)),
     }
 )
 async def ws_add_to_playlist(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    await manager.async_add_to_playlist(msg["playlist_id"], msg["uris"], _pid(msg))
+    await manager.async_add_to_playlist(msg["playlist_id"], msg["uris"], _pid(msg), msg["_actor"], msg.get("name"))
     return None
 
 
@@ -658,19 +662,78 @@ async def ws_profiles_player_default(
     return None
 
 
+_FILTERS = {
+    vol.Optional("user_id"): str,
+    vol.Optional("origin"): str,
+    vol.Optional("kind"): str,
+    vol.Optional("since"): int,
+    vol.Optional("until"): int,
+}
+
+
+def _filters(msg: dict[str, Any]) -> dict[str, Any]:
+    return {key: msg.get(key) for key in ("user_id", "origin", "kind", "since", "until")}
+
+
+def _scope(connection: Any, msg: dict[str, Any]) -> int | None:
+    """One profile, or for an admin who asks for it every profile."""
+    if msg.get("all") and not connection.user.is_admin:
+        raise MixtapeError(websocket_api.ERR_UNAUTHORIZED, "Only admins see every profile")
+    return None if msg.get("all") else _pid(msg)
+
+
 @_command(
     {
         vol.Required("type"): f"{DOMAIN}/changes",
         vol.Optional("all", default=False): bool,
         vol.Optional("limit", default=100): vol.All(int, vol.Range(min=1, max=500)),
         vol.Optional("before_id"): int,
+        **_FILTERS,
     }
 )
 async def ws_changes(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """The newest entries of the change log: the profile's own, or for an admin all of them."""
-    if msg["all"] and not connection.user.is_admin:
-        raise MixtapeError(websocket_api.ERR_UNAUTHORIZED, "Only admins see every profile")
-    return await manager.async_changes(None if msg["all"] else _pid(msg), msg["limit"], msg.get("before_id"))
+    return await manager.async_changes(_scope(connection, msg), msg["limit"], msg.get("before_id"), _filters(msg))
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/changes/parts", vol.Required("change_id"): int, vol.Optional("all"): bool})
+async def ws_change_parts(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The single changes a bigger one consists of."""
+    return await manager.async_change_parts(msg["change_id"], _scope(connection, msg))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/changes/undo",
+        vol.Optional("ids"): vol.All([int], vol.Length(min=1, max=500)),
+        vol.Optional("all", default=False): bool,
+        vol.Optional("force", default=False): bool,
+        vol.Optional("preview", default=False): bool,
+        **_FILTERS,
+    }
+)
+async def ws_changes_undo(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Take changes back: some by id, or everything the filters find. With `preview` nothing changes yet."""
+    if "ids" not in msg and not any(msg.get(key) is not None for key in ("since", "user_id", "origin", "kind")):
+        raise MixtapeError("no_target", "Name changes or a filter")
+    return await manager.async_undo(
+        msg["_actor"],
+        ids=msg.get("ids"),
+        filters=None if "ids" in msg else _filters(msg),
+        profile=_scope(connection, msg),
+        force=msg["force"],
+        preview=msg["preview"],
+    )
+
+
+@_command(
+    {vol.Required("type"): f"{DOMAIN}/changes/days", vol.Optional("days"): vol.All(int, vol.Range(min=7, max=3650))}
+)
+async def ws_changes_days(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """How many days the change log keeps. Only admins change it."""
+    if "days" in msg and not connection.user.is_admin:
+        raise MixtapeError(websocket_api.ERR_UNAUTHORIZED, "Admin only")
+    return {"days": await manager.async_change_days(msg.get("days"))}
 
 
 @callback
@@ -684,6 +747,9 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_profiles_copy_library,
         ws_profiles_player_default,
         ws_changes,
+        ws_change_parts,
+        ws_changes_undo,
+        ws_changes_days,
         ws_subscribe,
         ws_rate,
         ws_favorite,

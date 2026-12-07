@@ -15,6 +15,7 @@ from typing import Any
 import uuid
 
 from aiohttp import ClientError, ClientTimeout
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_TOKEN, CONF_URL
 from homeassistant.core import HomeAssistant, callback
@@ -40,7 +41,7 @@ from .const import (
 from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
 from .core.database import Database, DatabaseTooNew
 from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
-from .core.library import CHANGE_LIBRARY, OWN_PROVIDER, SETTING_PRESETS_SEEDED, Library, own_uri
+from .core.library import CHANGE_LIBRARY, CHANGE_PLAYLIST, OWN_PROVIDER, SETTING_PRESETS_SEEDED, Library, own_uri
 from .core.lyrics import parse_lrc, strip_lrc
 from .core.models import (
     MEDIA_TYPES,
@@ -266,11 +267,114 @@ class MixtapeManager:
         if isinstance(days, int) and days > 0:
             await self.hass.async_add_executor_job(self.library.prune_changes, int(time.time()) - days * 86400)
 
-    async def async_changes(self, profile: int | None, limit: int, before_id: int | None) -> list[dict[str, Any]]:
-        """The newest entries of the change log, of one profile or of all."""
-        return await self.hass.async_add_executor_job(
-            lambda: self.library.changes(profile=profile, limit=limit, before_id=before_id)
+    async def async_changes(
+        self, profile: int | None, limit: int, before_id: int | None, filters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """The newest entries of the change log, of one profile or of all, with the names of people and profiles."""
+        filters = {key: value for key, value in (filters or {}).items() if value is not None}
+        entries = await self.hass.async_add_executor_job(
+            lambda: self.library.changes(profile=profile, limit=limit, before_id=before_id, **filters)
         )
+        return await self._async_named(entries)
+
+    async def async_change_parts(self, change_id: int, profile: int | None) -> list[dict[str, Any]]:
+        parts = await self.hass.async_add_executor_job(self.library.change_parts, change_id)
+        if profile is not None:
+            parts = [part for part in parts if part["profile_id"] == profile]
+        return await self._async_named(parts)
+
+    async def _async_named(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        names = {user.id: self._name_for_user(user) for user in await self.hass.auth.async_get_users()}
+        return [
+            {
+                **entry,
+                "user_name": names.get(entry["user_id"] or "", ""),
+                "profile_name": self.profile_name(entry["profile_id"]) if entry["profile_id"] else "",
+            }
+            for entry in entries
+        ]
+
+    async def async_undo(
+        self,
+        actor: Actor,
+        *,
+        ids: list[int] | None = None,
+        filters: dict[str, Any] | None = None,
+        profile: int | None = None,
+        force: bool = False,
+        preview: bool = False,
+    ) -> dict[str, Any]:
+        """Take changes back: some by id, or everything a filter finds, of one profile or of all.
+
+        What went to the backend is set back there too. The answer names conflicts, what cannot be
+        taken back, and what failed at the backend.
+        """
+        filters = {key: value for key, value in (filters or {}).items() if value is not None}
+        # Changes named by id are checked, not filtered: somebody else's is refused, not left out
+        entries = await self.hass.async_add_executor_job(
+            lambda: self.library.select_changes(ids=ids, profile=None if ids else profile, **filters)
+        )
+        if profile is not None and any(entry["profile_id"] != profile for entry in entries):
+            raise MixtapeError("unauthorized", "Only admins take back changes of other profiles")
+        result = await self.hass.async_add_executor_job(self.library.undo, entries, actor, force, preview)
+        failed: list[dict[str, Any]] = []
+        if not preview:
+            await self._async_push(result["pushes"])
+            for step in result["outside"]:
+                try:
+                    if step["action"] == "library_add":
+                        await self._async_backend_add(step["uri"])
+                    elif step["action"] == "library_remove":
+                        await self._async_backend_remove(step["uri"])
+                    elif step["action"] == "playlist_remove":
+                        await self.async_remove_from_playlist(step["playlist_id"], step["uris"])
+                except MixtapeError as err:
+                    failed.append({**step, "error": str(err)})
+            await self._async_refresh_settings()
+            await self._async_refresh_songs()
+            await self._async_refresh_stats()
+        return {
+            "entries": result["entries"],
+            "steps": result["steps"],
+            "conflicts": result["conflicts"],
+            "impossible": result["impossible"],
+            "outside": len(result["outside"]),
+            "failed": failed,
+            "group": result["group"],
+        }
+
+    async def async_note_foreign(self, user_id: str, profile: int) -> None:
+        """Somebody changed a profile that is not their own: one notification per person and profile, kept current."""
+        if self.cached_profile_for_user(user_id) == profile:
+            return
+        start = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        count = await self.hass.async_add_executor_job(self.library.changes_by, user_id, profile, start)
+        if not count:
+            return
+        user = await self.hass.auth.async_get_user(user_id)
+        who = self._name_for_user(user) if user else user_id
+        german = (self.hass.config.language or "en").startswith("de")
+        title = "Mixtape: Änderungen in einem fremden Profil" if german else "Mixtape: changes in another profile"
+        message = (
+            f"{who} hat heute {count} Änderung{'en' if count != 1 else ''} im Profil {self.profile_name(profile)} "
+            "vorgenommen. Sie stehen im Verlauf der Mixtape-Card und lassen sich dort zurücknehmen."
+            if german
+            else f"{who} made {count} change{'s' if count != 1 else ''} in the profile {self.profile_name(profile)} "
+            "today. They are in the history of the Mixtape card and can be taken back there."
+        )
+        persistent_notification.async_create(
+            self.hass, message, title, notification_id=f"cloudless_mixtape_{user_id}_{profile}"
+        )
+
+    async def async_change_days(self, days: int | None = None) -> int:
+        """How many days the change log keeps; with a number, set it."""
+        if days is not None:
+            await self.hass.async_add_executor_job(self.library.set_setting, SETTING_CHANGE_DAYS, int(days))
+            await self._async_prune_changes()
+        value = await self.hass.async_add_executor_job(
+            self.library.get_setting, SETTING_CHANGE_DAYS, DEFAULT_CHANGE_DAYS
+        )
+        return int(value) if isinstance(value, int) else DEFAULT_CHANGE_DAYS
 
     async def async_sync(self) -> bool:
         """Compare the whole library with Music Assistant. Returns whether it ran through."""
@@ -1022,12 +1126,28 @@ class MixtapeManager:
             raise MixtapeError("unknown_song")
         return playable
 
-    async def async_add_to_playlist(self, playlist_id: str, uris: list[str], profile: int | None = None) -> None:
+    async def async_add_to_playlist(
+        self,
+        playlist_id: str,
+        uris: list[str],
+        profile: int | None = None,
+        actor: Actor | None = None,
+        name: str | None = None,
+    ) -> None:
         uris = await self._async_playable(uris, profile)
         try:
             await self._browse_backend().add_to_playlist(playlist_id, uris)
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
+        await self.hass.async_add_executor_job(
+            self.library.record,
+            actor or Actor(profile or self.main_profile),
+            CHANGE_PLAYLIST,
+            f"playlist:{playlist_id}",
+            name or playlist_id,
+            None,
+            {"playlist_id": playlist_id, "uris": uris},
+        )
 
     async def async_create_playlist(self, name: str) -> dict[str, Any]:
         """A new playlist with Music Assistant's own provider, the one that can create them."""
@@ -1106,12 +1226,15 @@ class MixtapeManager:
         if actor is not None and not self._is_main(actor):
             await self._async_own_library(uri, True, actor)
             return uri
-        try:
-            added = await self._browse_backend().add_to_library(uri)
-        except BackendError as err:
-            raise MixtapeError("backend_failed", str(err)) from err
+        added = await self._async_backend_add(uri)
         await self._async_record_library(actor, uri, True)
         return added
+
+    async def _async_backend_add(self, uri: str) -> str | None:
+        try:
+            return await self._browse_backend().add_to_library(uri)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
 
     async def _async_own_library(self, uri: str, in_library: bool, actor: Actor) -> list[int]:
         """Put a track or a whole album into a profile's own library, or take it out. Returns the songs that moved."""
@@ -1161,8 +1284,13 @@ class MixtapeManager:
             raise MixtapeError("unknown_song")
         return song_id
 
-    async def _async_record_library(self, actor: Actor | None, uri: str, in_library: bool) -> None:
-        """Note in the change log what went into the main library or out of it at the backend."""
+    async def _async_record_library(
+        self, actor: Actor | None, uri: str, in_library: bool, restore: str | None = None
+    ) -> None:
+        """Note in the change log what went into the main library or out of it at the backend.
+
+        A removal keeps the address that takes the item in again.
+        """
         song_id = await self.hass.async_add_executor_job(self.library.song_for_uri, uri)
         song = await self.hass.async_add_executor_job(self.library.get_song, song_id) if song_id else None
         label = f"{song['artists'][0]} – {song['title']}" if song and song["artists"] else (song or {}).get("title", "")
@@ -1173,7 +1301,7 @@ class MixtapeManager:
             f"song:{song_id}" if song_id else uri,
             label or uri,
             {"in_library": not in_library, "uri": uri},
-            {"in_library": in_library, "uri": uri},
+            {"in_library": in_library, "uri": uri, **({"restore": restore} if restore else {})},
         )
 
     async def async_remove_from_library(self, uri: str, actor: Actor | None = None) -> str | None:
@@ -1186,6 +1314,12 @@ class MixtapeManager:
             moved = await self._async_own_library(uri, False, actor)
             # Exactly these songs come back with an undo
             return own_uri("songs", ",".join(map(str, moved)))
+        restore, library_uri = await self._async_backend_remove(uri)
+        await self._async_record_library(actor, library_uri, False, restore)
+        return restore
+
+    async def _async_backend_remove(self, uri: str) -> tuple[str | None, str]:
+        """Take a track or an album out of the backend's library. Returns the way back and its library URI."""
         backend = self._browse_backend()
         provider, media_type, item_id = split_uri(uri)
         if media_type not in ("track", "album"):
@@ -1205,8 +1339,7 @@ class MixtapeManager:
             await backend.remove_from_library(media_type, item_id)
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
-        await self._async_record_library(actor, library_uri if media_type == "track" else uri, False)
-        return restore
+        return restore, library_uri if media_type == "track" else uri
 
     # ------------------------------------------------------------- player extras
 

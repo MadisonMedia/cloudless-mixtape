@@ -81,6 +81,12 @@ async def _songs(manager: MixtapeManager, call: ServiceCall) -> list[tuple[int, 
     return [(await manager.async_song_for_queue(queue_id), queue_id) for queue_id in queues]
 
 
+async def _note(manager: MixtapeManager, call: ServiceCall, actor: Actor) -> None:
+    """A person who acted in another profile by name: the notification counts it."""
+    if ATTR_PROFILE in call.data and actor.user_id and actor.profile_id is not None:
+        await manager.async_note_foreign(actor.user_id, actor.profile_id)
+
+
 async def _actor(hass: HomeAssistant, manager: MixtapeManager, call: ServiceCall, queue_id: str | None) -> Actor:
     """Who acts and in which profile.
 
@@ -119,7 +125,9 @@ def async_register_services(hass: HomeAssistant) -> None:
         rating = None if call.data.get(ATTR_CLEAR) else stars_to_rating(call.data[ATTR_STARS])
         try:
             for song_id, queue_id in await _songs(manager, call):
-                await manager.async_rate(song_id, rating, await _actor(hass, manager, call, queue_id))
+                actor = await _actor(hass, manager, call, queue_id)
+                await manager.async_rate(song_id, rating, actor)
+                await _note(manager, call, actor)
         except MixtapeError as err:
             raise _error(err) from err
 
@@ -129,6 +137,7 @@ def async_register_services(hass: HomeAssistant) -> None:
             for song_id, queue_id in await _songs(manager, call):
                 actor = await _actor(hass, manager, call, queue_id)
                 await manager.async_set_favorite(song_id, call.data[ATTR_FAVORITE], actor)
+                await _note(manager, call, actor)
         except MixtapeError as err:
             raise _error(err) from err
 

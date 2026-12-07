@@ -111,6 +111,37 @@ export interface ProfileInfo extends ProfileRef {
   default_players?: string[];
 }
 
+/** An entry of the change log. */
+export interface Change {
+  id: number;
+  at: number;
+  user_id: string | null;
+  user_name: string;
+  profile_id: number | null;
+  profile_name: string;
+  origin: string;
+  kind: string;
+  subject: string;
+  label: string;
+  old: Record<string, any> | null;
+  new: Record<string, any> | null;
+  parent_id: number | null;
+  undone_by: number | null;
+  /** How many single changes it consists of. */
+  parts: number;
+}
+
+/** What taking changes back did, or would do. */
+export interface UndoResult {
+  entries: number;
+  steps: number;
+  conflicts: { id: number; label: string; reason: string; current?: unknown }[];
+  impossible: { id: number; label: string; reason: string }[];
+  outside: number;
+  failed: { action: string; error: string }[];
+  group: number | null;
+}
+
 /** Somebody who can sign in to Home Assistant, with the profile they act as. */
 export interface ProfileUser {
   user_id: string;

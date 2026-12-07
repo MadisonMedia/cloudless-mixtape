@@ -46,6 +46,8 @@ The foundation. Not released yet.
 - Profiles in the card: the settings show the own profile with its name, and a profile with a library of its own can take over the songs of another profile, all or only the favorites. Admins choose which profile each Home Assistant user acts as, delete profiles and set whom each player plays for by default. Everybody chooses hearts or stars for their own profile.
 - A library of its own in the Library tab: tracks, albums and artists come from Mixtape, with search, covers and hearts; whole albums go in and out, with an exact undo. The player shows whom it plays for when that is somebody else.
 - A change log: every rating, heart, preset, setting, link and change to a library is written down with time, person, profile and where it came from, also changes made in Music Assistant or at the provider. Bigger changes such as a new threshold are one entry with their songs as parts. Entries are kept for a year. The rating history of earlier versions is its start.
+- The history in the Statistics tab: the change log by day, filtered by time, kind and origin, for admins across all profiles; bigger changes fold open. Single changes, or everything shown, can be taken back after a preview. A value that was changed again since stays unless chosen otherwise; hearts, the library and playlist additions are set back at Music Assistant too. Taking back is an entry itself and can be taken back.
+- A notification when somebody changes another person's profile, one per person and profile, kept current for the day.
 
 ### Changed
 

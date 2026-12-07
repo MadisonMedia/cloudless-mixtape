@@ -12,6 +12,7 @@ import "./steady";
 import "./library";
 import "./lyrics";
 import "./stats";
+import "./history";
 import "./mix";
 import "./rating";
 import type { RateDetail } from "./rating";
@@ -949,7 +950,7 @@ export class MixtapePlayer extends LitElement {
           : this.tab === "settings"
             ? html`<cloudless-mixtape-settings .hass=${this._hass} .snapshot=${this._snapshot}></cloudless-mixtape-settings>`
             : this.tab === "stats"
-              ? html`<cloudless-mixtape-stats .hass=${this._hass}></cloudless-mixtape-stats>`
+              ? html`<cloudless-mixtape-insights .hass=${this._hass} .snapshot=${this._snapshot}></cloudless-mixtape-insights>`
               : this.tab === "library"
               ? nothing
               : this.tab === "devices"
@@ -2780,7 +2781,7 @@ export class MixtapePlayer extends LitElement {
 
   private async _addToPlaylist(playlist: MediaItem, uris: string[]): Promise<void> {
     const t = translator(this._hass);
-    const done = await this._ws({ type: "cloudless_mixtape/library/add_to_playlist", playlist_id: playlist.item_id, uris });
+    const done = await this._ws({ type: "cloudless_mixtape/library/add_to_playlist", playlist_id: playlist.item_id, name: playlist.title, uris });
     this._closeSheet();
     if (!done) return;
     this._showToast({ text: t("added_playlist", { name: playlist.title }), undo: () => void this._takeFromPlaylist(playlist, uris) });
@@ -2800,7 +2801,7 @@ export class MixtapePlayer extends LitElement {
     const t = translator(this._hass);
     const playlist = await this._ws<MediaItem>({ type: "cloudless_mixtape/library/create_playlist", name });
     if (!playlist || playlist === true) return;
-    const done = await this._ws({ type: "cloudless_mixtape/library/add_to_playlist", playlist_id: playlist.item_id, uris });
+    const done = await this._ws({ type: "cloudless_mixtape/library/add_to_playlist", playlist_id: playlist.item_id, name: playlist.title, uris });
     this._closeSheet();
     if (!done) return;
     this._showToast({

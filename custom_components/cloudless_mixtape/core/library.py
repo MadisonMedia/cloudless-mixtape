@@ -21,6 +21,7 @@ from .database import Database
 from .models import (
     ORIGIN_SYNC,
     ORIGIN_SYSTEM,
+    ORIGIN_UNDO,
     RATING_MAX,
     RATING_MODE_HEART,
     RATING_MODE_STARS,
@@ -60,6 +61,7 @@ CHANGE_LINK = "link"
 CHANGE_SETTING = "setting"
 CHANGE_PROFILE = "profile"
 CHANGE_PLAYLIST = "playlist"
+CHANGE_UNDO = "undo"  # a taking back, with what it did as its parts
 
 PROFILE_SOURCE_HA = "ha"
 PROFILE_NAME_MAX = 60
@@ -279,27 +281,30 @@ class Library:
         actor = actor or Actor(target)
         now = int(self._clock())
         with self.db.transaction() as conn:
-            condition = "favorite = 1" if favorites_only else "in_library = 1"
-            added = conn.execute(
-                f"""INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
-                    SELECT ?, song_id, 1, ?, ? FROM profile_songs WHERE profile_id = ? AND {condition}
-                    ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
-                    added_at = COALESCE(profile_songs.added_at, excluded.added_at),
-                    added_source = COALESCE(profile_songs.added_source, excluded.added_source)
-                    WHERE profile_songs.in_library = 0""",
-                (target, now, SOURCE_SEEN, source),
-            ).rowcount
-            self._log(
+            condition = "s.favorite = 1" if favorites_only else "s.in_library = 1"
+            songs = conn.execute(
+                f"""SELECT songs.* FROM profile_songs s JOIN songs ON songs.id = s.song_id
+                    LEFT JOIN profile_songs t ON t.song_id = s.song_id AND t.profile_id = ?
+                    WHERE s.profile_id = ? AND {condition} AND COALESCE(t.in_library, 0) = 0
+                    ORDER BY songs.id""",
+                (target, source),
+            ).fetchall()
+            if not songs:
+                return 0
+            name = conn.execute("SELECT name FROM profiles WHERE id = ?", (source,)).fetchone()
+            group = self._log(
                 conn,
                 actor,
                 CHANGE_LIBRARY,
                 f"profile:{target}",
-                "",
-                None,
-                {"copied_from": source, "favorites_only": favorites_only, "songs": added},
+                name["name"] if name else "",
+                {"in_library": False, "songs": len(songs)},
+                {"in_library": True, "songs": len(songs), "copied_from": source, "favorites_only": favorites_only},
                 pid=target,
             )
-            return added
+            for song in songs:
+                self._put_in_library(conn, target, song, True, now, actor, group)
+            return len(songs)
 
     # ---------------------------------------------------------------- change log
 
@@ -355,6 +360,8 @@ class Library:
         kind: str | None = None,
         limit: int = 200,
         before_id: int | None = None,
+        user_id: str | None = None,
+        origin: str | None = None,
     ) -> list[dict[str, Any]]:
         """Entries of the change log, newest first. Parts of a bigger change are counted, not listed."""
         where = ["c.parent_id IS NULL"]
@@ -365,6 +372,8 @@ class Library:
             ("c.at < ?", until),
             ("c.kind = ?", kind),
             ("c.id < ?", before_id),
+            ("c.user_id = ?", user_id),
+            ("c.origin = ?", origin),
         ):
             if value is not None:
                 where.append(condition)
@@ -383,6 +392,320 @@ class Library:
                 "SELECT c.*, 0 AS parts FROM changes c WHERE parent_id = ? ORDER BY id", (change_id,)
             ).fetchall()
         return [_change_dict(row) for row in rows]
+
+    def select_changes(
+        self,
+        *,
+        ids: Iterable[int] | None = None,
+        profile: int | None = None,
+        user_id: str | None = None,
+        origin: str | None = None,
+        kind: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
+        limit: int = 20000,
+    ) -> list[dict[str, Any]]:
+        """Entries a taking back means, newest first. By id, or everything that matches.
+
+        A change and the entry that took it back cancel out when both match; a change taken back by
+        something that does not match is left alone.
+        """
+        where, args = ["c.parent_id IS NULL"], []
+        if ids is not None:
+            ids = list(ids)
+            if not ids:
+                return []
+            where.append(f"c.id IN ({','.join('?' * len(ids))})")
+            args.extend(ids)
+        for condition, value in (
+            ("c.profile_id = ?", profile),
+            ("c.user_id = ?", user_id),
+            ("c.origin = ?", origin),
+            ("c.kind = ?", kind),
+            ("c.at >= ?", since),
+            ("c.at < ?", until),
+        ):
+            if value is not None:
+                where.append(condition)
+                args.append(value)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""SELECT c.*, (SELECT COUNT(*) FROM changes p WHERE p.parent_id = c.id) AS parts FROM changes c
+                    WHERE {" AND ".join(where)} ORDER BY c.id DESC LIMIT ?""",
+                (*args, limit),
+            ).fetchall()
+        found = [_change_dict(row) for row in rows]
+        chosen = {entry["id"] for entry in found}
+        if ids is not None:
+            return found
+        return [
+            entry
+            for entry in found
+            if not (entry["undone_by"] and entry["undone_by"] in chosen)
+            and not (entry["undone_by"] is None and entry["kind"] == CHANGE_UNDO and _undid(found, entry["id"]))
+            and entry["undone_by"] is None
+        ]
+
+    def undo(
+        self, entries: list[dict[str, Any]], actor: Actor, force: bool = False, preview: bool = False
+    ) -> dict[str, Any]:
+        """Take changes back, newest first, as one entry in the change log that can be taken back too.
+
+        A value that changed again since is a conflict: it stays, unless `force`. Changes that cannot be
+        taken back (a link, a deleted profile) are named. What has to happen outside Mixtape, at the backend,
+        comes back under "outside"; hearts for the backend under "pushes". With `preview` nothing changes.
+        """
+        actor = Actor(actor.profile_id, actor.user_id, ORIGIN_UNDO)
+        now = int(self._clock())
+        result: dict[str, Any] = {
+            "entries": len(entries),
+            "steps": 0,
+            "conflicts": [],
+            "impossible": [],
+            "outside": [],
+            "pushes": [],
+            "group": None,
+        }
+        with self.db.transaction() as conn:
+            group = None
+            if not preview and entries:
+                group = self._log(
+                    conn, actor, CHANGE_UNDO, "", "", None, {"entries": [entry["id"] for entry in entries]}
+                )
+                result["group"] = group
+            state: dict[tuple[Any, ...], Any] = {}
+            touched: set[int] = set()
+            for entry in entries:
+                if entry["undone_by"] is not None:
+                    result["impossible"].append(_brief(entry, "undone"))
+                    continue
+                steps = self._steps(conn, entry)
+                if steps is None:
+                    result["impossible"].append(_brief(entry, "not_undoable"))
+                    continue
+                applied = 0
+                for step in steps:
+                    outcome = self._undo_step(conn, step, state, actor, group, now, force, preview, result)
+                    if outcome == "applied":
+                        applied += 1
+                        if step["kind"] == CHANGE_RATING and step["profile_id"] == self.main_profile:
+                            touched.add(int(step["subject"].split(":")[1]))
+                result["steps"] += applied
+                if not preview and applied:
+                    conn.execute("UPDATE changes SET undone_by = ? WHERE id = ?", (group, entry["id"]))
+                    if entry["kind"] == CHANGE_UNDO:
+                        # What that entry took back counts again
+                        conn.execute("UPDATE changes SET undone_by = NULL WHERE undone_by = ?", (entry["id"],))
+            if not preview:
+                for song_id in sorted(touched):
+                    result["pushes"].extend(self._pushes(conn, song_id))
+                if group is not None and not result["steps"]:
+                    # Nothing was taken back: no entry for it
+                    conn.execute("DELETE FROM changes WHERE id = ?", (group,))
+                    result["group"] = None
+                elif group is not None:
+                    conn.execute("UPDATE changes SET label = ? WHERE id = ?", (str(result["steps"]), group))
+        return result
+
+    def _steps(self, conn: sqlite3.Connection, entry: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """The single changes an entry consists of, newest first; None if it cannot be taken back."""
+        if entry["kind"] in (CHANGE_LINK,):
+            return None
+        if (
+            entry["kind"] == CHANGE_PROFILE
+            and entry["subject"].startswith("profile:")
+            and (entry["old"] is None or entry["new"] is None)
+        ):
+            return None  # a profile that came or went
+        if (
+            entry["kind"] == CHANGE_PROFILE
+            and entry["subject"].startswith("user:")
+            and (entry["old"] or {}).get("profile") is None
+        ):
+            return None  # the user had no profile before
+        parts = conn.execute(
+            "SELECT c.*, 0 AS parts FROM changes c WHERE parent_id = ? ORDER BY id DESC", (entry["id"],)
+        )
+        steps = [_change_dict(row) for row in parts.fetchall()]
+        if entry["kind"] == CHANGE_SETTING or not steps:
+            steps.append(entry)
+        return steps
+
+    def _undo_step(
+        self,
+        conn: sqlite3.Connection,
+        step: dict[str, Any],
+        state: dict[tuple[Any, ...], Any],
+        actor: Actor,
+        group: int | None,
+        now: int,
+        force: bool,
+        preview: bool,
+        result: dict[str, Any],
+    ) -> str:
+        """Take back one change. Returns applied, conflict or impossible."""
+        kind, subject, pid = step["kind"], step["subject"], step["profile_id"]
+        old, new = step["old"], step["new"] or {}
+        act = Actor(pid, actor.user_id, actor.origin)
+
+        def conflict(current: Any) -> str:
+            result["conflicts"].append({**_brief(step, "changed_since"), "current": current})
+            return "conflict"
+
+        if kind == CHANGE_RATING and subject.startswith("song:"):
+            song = conn.execute("SELECT * FROM songs WHERE id = ?", (int(subject[5:]),)).fetchone()
+            if song is None:
+                result["impossible"].append(_brief(step, "gone"))
+                return "impossible"
+            key = ("rating", pid, song["id"])
+            if key not in state:
+                current = self._state(conn, pid, song["id"])
+                state[key] = {"rating": current["rating"], "favorite": bool(current["favorite"])}
+            target = old or {"rating": None, "favorite": False}
+            if state[key] != {"rating": new.get("rating"), "favorite": bool(new.get("favorite"))} and not force:
+                return conflict(state[key])
+            state[key] = {"rating": target["rating"], "favorite": bool(target["favorite"])}
+            if not preview:
+                self._store(conn, pid, song, target["rating"], bool(target["favorite"]), now, act, group)
+            return "applied"
+
+        if kind == CHANGE_LIBRARY and subject.startswith("song:") and pid != self.main_profile:
+            song = conn.execute("SELECT * FROM songs WHERE id = ?", (int(subject[5:]),)).fetchone()
+            if song is None:
+                result["impossible"].append(_brief(step, "gone"))
+                return "impossible"
+            key = ("library", pid, song["id"])
+            if key not in state:
+                state[key] = bool(self._state(conn, pid, song["id"])["in_library"])
+            if state[key] != bool(new.get("in_library")) and not force:
+                return conflict({"in_library": state[key]})
+            state[key] = bool((old or {}).get("in_library"))
+            if not preview:
+                self._put_in_library(conn, pid, song, state[key], now, act, group)
+            return "applied"
+
+        if kind == CHANGE_LIBRARY and pid == self.main_profile and (new.get("uri") or (old or {}).get("uri")):
+            # The main library is the backend's: the manager adds or removes there
+            back_in = bool((old or {}).get("in_library"))
+            uri = (new.get("restore") or (old or {}).get("restore") or new.get("uri")) if back_in else new.get("uri")
+            if not uri:
+                result["impossible"].append(_brief(step, "not_undoable"))
+                return "impossible"
+            result["outside"].append({"action": "library_add" if back_in else "library_remove", "uri": uri})
+            if not preview:
+                self._log(conn, act, CHANGE_LIBRARY, subject, step["label"], new, old, group, pid)
+            return "applied"
+
+        if kind == CHANGE_PLAYLIST:
+            if not new.get("playlist_id") or not new.get("uris"):
+                result["impossible"].append(_brief(step, "not_undoable"))
+                return "impossible"
+            result["outside"].append(
+                {"action": "playlist_remove", "playlist_id": new["playlist_id"], "uris": new["uris"]}
+            )
+            if not preview:
+                self._log(conn, act, CHANGE_PLAYLIST, subject, step["label"], new, None, group, pid)
+            return "applied"
+
+        if kind == CHANGE_PRESET and subject.startswith("preset:"):
+            preset_id = int(subject[7:])
+            key = ("preset", preset_id)
+            if key not in state:
+                row = conn.execute("SELECT * FROM presets WHERE id = ?", (preset_id,)).fetchone()
+                state[key] = None if row is None else {"name": row["name"], "settings": json.loads(row["settings"])}
+            expected = None if step["new"] is None else {"name": new.get("name"), "settings": new.get("settings")}
+            if state[key] != expected and not force:
+                return conflict(state[key])
+            state[key] = None if old is None else {"name": old["name"], "settings": old["settings"]}
+            if not preview:
+                if old is None:
+                    conn.execute("DELETE FROM presets WHERE id = ?", (preset_id,))
+                elif conn.execute("SELECT 1 FROM presets WHERE id = ?", (preset_id,)).fetchone() is None:
+                    conn.execute(
+                        "INSERT INTO presets (id, name, settings, position, profile_id) VALUES (?, ?, ?, ?, ?)",
+                        (preset_id, old["name"], json.dumps(old["settings"]), old.get("position", 0), pid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE presets SET name = ?, settings = ? WHERE id = ?",
+                        (old["name"], json.dumps(old["settings"]), preset_id),
+                    )
+                self._log(conn, act, CHANGE_PRESET, subject, step["label"], step["new"], old, group, pid)
+            return "applied"
+
+        if kind == CHANGE_SETTING and subject == "setting:rating" and old:
+            key = ("setting", pid)
+            if key not in state:
+                state[key] = {
+                    "rating_mode": self.rating_mode_for(pid),
+                    "favorite_threshold": self.threshold_for(pid),
+                    "half_stars": self.half_stars_for(pid),
+                }
+            if any(state[key].get(name) != value for name, value in new.items()) and not force:
+                return conflict({name: state[key].get(name) for name in new})
+            state[key] = {**state[key], **old}
+            if not preview:
+                setting_keys = {
+                    "rating_mode": SETTING_RATING_MODE,
+                    "favorite_threshold": SETTING_FAVORITE_THRESHOLD,
+                    "half_stars": SETTING_HALF_STARS,
+                }
+                for name, value in old.items():
+                    if name in setting_keys:
+                        self._put_profile_setting(conn, pid, setting_keys[name], value)
+                self._log(conn, act, CHANGE_SETTING, subject, step["label"], new, old, group, pid)
+            return "applied"
+
+        if kind == CHANGE_PROFILE and subject.startswith("user:") and old and old.get("profile") is not None:
+            user_id = subject[5:]
+            key = ("user", user_id)
+            if key not in state:
+                row = conn.execute("SELECT profile_id FROM profile_users WHERE user_id = ?", (user_id,)).fetchone()
+                state[key] = None if row is None else int(row["profile_id"])
+            if state[key] != new.get("profile") and not force:
+                return conflict({"profile": state[key]})
+            if conn.execute("SELECT 1 FROM profiles WHERE id = ?", (old["profile"],)).fetchone() is None:
+                result["impossible"].append(_brief(step, "gone"))
+                return "impossible"
+            state[key] = old["profile"]
+            if not preview:
+                conn.execute(
+                    """INSERT INTO profile_users (user_id, profile_id) VALUES (?, ?)
+                       ON CONFLICT (user_id) DO UPDATE SET profile_id = excluded.profile_id""",
+                    (user_id, old["profile"]),
+                )
+                self._log(conn, act, CHANGE_PROFILE, subject, step["label"], new, old, group, old["profile"])
+            return "applied"
+
+        if kind == CHANGE_PROFILE and subject.startswith("profile:") and old and new and "name" in old:
+            profile = int(subject[8:])
+            row = conn.execute("SELECT name FROM profiles WHERE id = ?", (profile,)).fetchone()
+            if row is None:
+                result["impossible"].append(_brief(step, "gone"))
+                return "impossible"
+            key = ("profile_name", profile)
+            state.setdefault(key, row["name"])
+            if state[key] != new.get("name") and not force:
+                return conflict({"name": state[key]})
+            state[key] = old["name"]
+            if not preview:
+                conn.execute("UPDATE profiles SET name = ? WHERE id = ?", (old["name"], profile))
+                self._log(conn, act, CHANGE_PROFILE, subject, old["name"], new, old, group, profile)
+            return "applied"
+
+        result["impossible"].append(_brief(step, "not_undoable"))
+        return "impossible"
+
+    def changes_by(self, user_id: str, profile: int, since: int) -> int:
+        """How many changes a person made in a profile since a moment, for a notification."""
+        with self.db.lock:
+            return int(
+                self.db.conn.execute(
+                    """SELECT COUNT(*) FROM changes WHERE user_id = ? AND profile_id = ? AND at >= ?
+                       AND parent_id IS NULL AND kind != 'undo'""",
+                    (user_id, profile, since),
+                ).fetchone()[0]
+            )
 
     def prune_changes(self, before: int) -> int:
         """Forget change log entries older than a moment. Returns how many went."""
@@ -1806,6 +2129,22 @@ def _change_dict(row: sqlite3.Row) -> dict[str, Any]:
         "undone_by": row["undone_by"],
         "parts": row["parts"],
     }
+
+
+def _brief(entry: dict[str, Any], reason: str) -> dict[str, Any]:
+    """What a result says about a change: which one, about what, and why."""
+    return {
+        "id": entry["id"],
+        "kind": entry["kind"],
+        "label": entry["label"],
+        "profile_id": entry["profile_id"],
+        "reason": reason,
+    }
+
+
+def _undid(found: list[dict[str, Any]], undo_id: int) -> bool:
+    """Whether an entry that took something back is matched together with what it took back."""
+    return any(entry["undone_by"] == undo_id for entry in found)
 
 
 def _song_label(song: sqlite3.Row) -> str:

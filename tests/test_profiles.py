@@ -243,3 +243,99 @@ def test_link_brings_every_profile_along(library: Library) -> None:
     assert library.recent_plays(1, lena) == [(target, "bowie david")]
     assert all(change["subject"] == f"song:{target}" for change in library.changes(kind="rating"))
     assert json.dumps(library.changes(kind="link")[0]["old"]["song_id"]) == str(outside)
+
+
+def test_taking_a_rating_back_and_conflicts(library: Library) -> None:
+    song_id = sync(library, [track("1")])[0].song_id
+    library.set_rating(song_id, 60, Actor(None, "matt"))
+    library.clock["now"] += 10
+    library.set_rating(song_id, 100, Actor(None, "terminal"))
+    _newest, older = library.changes(kind="rating")
+
+    # Taking back the older one: the value changed since, so it stays unless forced
+    result = library.undo([older], Actor(None, "matt"))
+    assert result["steps"] == 0 and result["conflicts"][0]["current"] == {"rating": 100, "favorite": True}
+    assert library.get_song(song_id)["rating"] == 100
+
+    # The newest first, then the older one goes back to unrated, and the heart reaches the backend
+    result = library.undo(library.select_changes(user_id="terminal"), Actor(None, "matt"))
+    assert result["steps"] == 1 and library.get_song(song_id)["rating"] == 60
+    assert [push.favorite for push in result["pushes"]] == [False]
+    preview = library.undo(library.select_changes(ids=[older["id"]]), Actor(None, "matt"), preview=True)
+    assert preview["steps"] == 1 and not preview["conflicts"]  # the failed first try left nothing behind
+    assert library.get_song(song_id)["rating"] == 60
+    assert len(library.changes(kind="undo")) == 1
+
+
+def test_back_to_a_moment_and_taking_back_a_taking_back(library: Library) -> None:
+    ids = [result.song_id for result in sync(library, [track("1"), track("2", "Low")])]
+    library.set_rating(ids[0], 40)
+    moment = library.clock["now"] = library.clock["now"] + 100
+    library.set_rating(ids[0], 80)
+    library.set_favorite(ids[1], True)
+    preset = library.save_preset("Evening", {"steepness": 1})
+
+    result = library.undo(library.select_changes(since=moment), Actor())
+    assert result["steps"] == 3 and not result["conflicts"]
+    assert library.get_song(ids[0])["rating"] == 40 and library.get_song(ids[1])["favorite"] is False
+    assert library.presets() == []
+
+    # The taking back is one entry and can itself be taken back
+    (undo,) = library.changes(kind="undo")
+    assert undo["parts"] == 3
+    library.undo(library.select_changes(ids=[undo["id"]]), Actor())
+    assert library.get_song(ids[0])["rating"] == 80 and library.get_song(ids[1])["favorite"] is True
+    assert library.get_preset(preset)["name"] == "Evening"
+
+    # Everything since the moment again: both takings back cancel out, the three changes count again
+    library.clock["now"] += 10
+    result = library.undo(library.select_changes(since=moment), Actor(), preview=True)
+    assert result["entries"] == 3 and result["steps"] == 3
+
+
+def test_taking_back_bigger_changes(library: Library) -> None:
+    ids = [result.song_id for result in sync(library, [track(str(n), f"Song {n}") for n in range(1, 4)])]
+    for song_id in ids:
+        library.set_rating(song_id, 80)
+    library.set_rating_mode("stars", 100, half_stars=True)
+    assert library.get_song(ids[0])["favorite"] is False
+    (change,) = library.changes(kind="setting")
+    result = library.undo([change], Actor())
+    assert result["steps"] == 4
+    assert (library.rating_mode_for(), library.threshold_for(), library.half_stars_for()) == ("heart", 80, False)
+    assert all(library.get_song(song_id)["favorite"] for song_id in ids)
+
+    # An album into an own library, a library taken over, and a link that cannot be undone
+    lena = library.create_profile("Lena")
+    library.set_many_in_library(ids[:2], True, Actor(lena), "Album")
+    kai = library.create_profile("Kai")
+    assert library.copy_library(library.main_profile, kai) == 3
+    result = library.undo(library.select_changes(kind="library"), Actor())
+    assert result["steps"] == 5
+    assert library.candidates(lena) == [] and library.candidates(kai) == []
+    outside = library.song_for_track(BackendTrack(item_id="", uri="", title="Old", artists=["X"]), True)
+    library.set_rating(outside, 20)
+    target = sync(library, [*[track(str(n), f"Song {n}") for n in range(1, 4)], track("9", "Old", "X")])[3].song_id
+    library.link(outside, target)
+    result = library.undo(library.select_changes(kind="link"), Actor())
+    assert result["impossible"][0]["reason"] == "not_undoable"
+
+
+def test_what_happened_at_the_backend_is_set_back_there(library: Library) -> None:
+    sync(library, [track("1")])
+    library.record(
+        Actor(),
+        "library",
+        "song:1",
+        "David Bowie – Heroes",
+        {"in_library": True, "uri": "library://track/1"},
+        {"in_library": False, "uri": "library://track/1", "restore": "apple_music://track/a1"},
+    )
+    library.record(
+        Actor(), "playlist", "playlist:7", "Party", None, {"playlist_id": "7", "uris": ["library://track/1"]}
+    )
+    result = library.undo(library.select_changes(since=0), Actor())
+    assert result["outside"] == [
+        {"action": "playlist_remove", "playlist_id": "7", "uris": ["library://track/1"]},
+        {"action": "library_add", "uri": "apple_music://track/a1"},
+    ]

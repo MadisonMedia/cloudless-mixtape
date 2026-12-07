@@ -39,7 +39,7 @@ In the card's settings everybody names their profile and chooses hearts or stars
 
 A player plays for whoever started the music on it, otherwise for the profile set as its default, otherwise for the main profile. Plays, the player's sensor and voice commands without a person follow that profile.
 
-Mixtape keeps a change log of every rating, heart, preset, setting, link and change to a library: when, who, in which profile and where it came from, also when it came from Music Assistant or the provider. Entries are kept for a year.
+Mixtape keeps a change log of every rating, heart, preset, setting, link, playlist addition and change to a library: when, who, in which profile and where it came from, also when it came from Music Assistant or the provider. The Statistics tab shows it as the history, filtered by time, kind and origin. Single changes or everything shown can be taken back after a preview; a value changed again since stays unless you choose otherwise, and what reached Music Assistant is set back there too. When somebody changes another person's profile, a notification says so. Entries are kept for a year.
 
 ## Actions
 

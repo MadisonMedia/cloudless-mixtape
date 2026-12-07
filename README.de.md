@@ -39,7 +39,7 @@ In den Einstellungen der Card benennt jede Person ihr Profil und wählt Herz ode
 
 Ein Player spielt für die Person, die dort die Musik gestartet hat, sonst für das Profil, das als sein Standard eingestellt ist, sonst für das Hauptprofil. Wiedergaben, der Sensor des Players und Sprachbefehle ohne Person folgen diesem Profil.
 
-Mixtape führt ein Änderungsprotokoll über jede Bewertung, jedes Herz, Preset, jede Einstellung, Verknüpfung und Änderung an einer Mediathek: wann, wer, in welchem Profil und woher, auch wenn die Änderung aus Music Assistant oder vom Anbieter kam. Einträge bleiben ein Jahr.
+Mixtape führt ein Änderungsprotokoll über jede Bewertung, jedes Herz, Preset, jede Einstellung, Verknüpfung, jedes Hinzufügen zu einer Playlist und jede Änderung an einer Mediathek: wann, wer, in welchem Profil und woher, auch wenn die Änderung aus Music Assistant oder vom Anbieter kam. Der Tab „Statistik“ zeigt es als Verlauf, gefiltert nach Zeitraum, Art und Herkunft. Einzelne Änderungen oder alles Gezeigte lassen sich nach einer Vorschau zurücknehmen; was seitdem noch einmal geändert wurde, bleibt, außer man wählt es anders, und was bei Music Assistant ankam, wird dort ebenfalls zurückgesetzt. Ändert jemand das Profil einer anderen Person, kommt eine Benachrichtigung. Einträge bleiben ein Jahr.
 
 ## Aktionen
 
