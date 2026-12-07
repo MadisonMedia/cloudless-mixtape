@@ -102,6 +102,7 @@ class Candidate:
     completed_plays: int
     last_played: int | None
     skipped_plays: int = 0
+    tags: frozenset[int] = frozenset()
 
 
 @dataclass(slots=True)

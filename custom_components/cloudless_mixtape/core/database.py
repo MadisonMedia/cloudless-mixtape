@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -235,7 +235,39 @@ ALTER TABLE songs ADD COLUMN image TEXT;
 CREATE INDEX songs_album ON songs (album_key);
 """
 
-_MIGRATIONS: dict[int, str] = {1: _SCHEMA_V1, 2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA_V5}
+# Tags: words of one's own, such as "Party" or "Ruhig", that a person puts on songs to pick them in a mix.
+# A shared tag is open to every profile: everybody can put it on songs, and a mix by it plays all of them.
+_SCHEMA_V6 = """
+CREATE TABLE tags (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,  -- whose it is
+    name TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT '',
+    shared INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX tags_name ON tags (profile_id, name COLLATE NOCASE);
+CREATE INDEX tags_shared ON tags (shared);
+
+CREATE TABLE song_tags (
+    tag_id INTEGER NOT NULL REFERENCES tags (id) ON DELETE CASCADE,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    profile_id INTEGER REFERENCES profiles (id) ON DELETE SET NULL,  -- who put it there
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (tag_id, song_id)
+);
+CREATE INDEX song_tags_profile ON song_tags (profile_id);
+CREATE INDEX song_tags_song ON song_tags (song_id);
+"""
+
+_MIGRATIONS: dict[int, str] = {
+    1: _SCHEMA_V1,
+    2: _SCHEMA_V2,
+    3: _SCHEMA_V3,
+    4: _SCHEMA_V4,
+    5: _SCHEMA_V5,
+    6: _SCHEMA_V6,
+}
 
 
 class DatabaseTooNew(Exception):

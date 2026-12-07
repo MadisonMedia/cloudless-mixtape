@@ -22,6 +22,9 @@ DAY = 86400
 YEAR = 365.25 * DAY
 MIN_STARS = 0.5
 
+TAGS_ANY = "any"
+TAGS_ALL = "all"
+
 DATE_ADDED = "added"
 DATE_RELEASED = "released"
 
@@ -46,6 +49,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "genres": [],
     "only_unrated": False,  # a rating round: only songs that have no rating yet
     "playlist": None,  # only songs of this playlist: {"item_id", "provider", "name"}
+    "tags": [],  # only songs with these tags of the profile ...
+    "tags_match": "any",  # ... with one of them, or with all
+    "tags_without": [],  # no songs with any of these tags
     # options, off by default
     "skip_learning": False,  # songs that are skipped often come up less
     "repeat_hours": 0,
@@ -112,9 +118,29 @@ def normalize_settings(raw: dict[str, Any] | None, base: dict[str, Any] | None =
                     if valid
                     else None
                 )
+            elif key in ("tags", "tags_without"):
+                settings[key] = _tag_ids(value)
+            elif key == "tags_match":
+                settings[key] = value if value in (TAGS_ANY, TAGS_ALL) else TAGS_ANY
             elif key == "genres":
                 settings[key] = [str(genre) for genre in value] if isinstance(value, (list, tuple)) else []
+    # A tag cannot be wanted and unwanted at once
+    settings["tags_without"] = [tag for tag in settings["tags_without"] if tag not in settings["tags"]]
     return settings
+
+
+def _tag_ids(value: Any) -> list[int]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    found: list[int] = []
+    for tag in value:
+        try:
+            number = int(tag)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(tag, bool) and number not in found:
+            found.append(number)
+    return found
 
 
 def _parse_date(value: Any) -> float | None:
@@ -197,6 +223,15 @@ def _passes(candidate: Candidate, settings: dict[str, Any], now: float, mode: st
             return False
         if released_to is not None and released > released_to + DAY:
             return False
+    if settings["tags"]:
+        wanted_tags = set(settings["tags"])
+        if settings["tags_match"] == TAGS_ALL:
+            if not wanted_tags <= candidate.tags:
+                return False
+        elif not wanted_tags & candidate.tags:
+            return False
+    if settings["tags_without"] and candidate.tags & set(settings["tags_without"]):
+        return False
     if settings["genres"]:
         wanted = {genre.casefold() for genre in settings["genres"]}
         if not wanted & {genre.casefold() for genre in candidate.genres}:

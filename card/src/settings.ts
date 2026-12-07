@@ -8,10 +8,9 @@ import { controls } from "./styles";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { getPrefs, onPrefs, setPref, type Prefs } from "./prefs";
-import type { Hass, MediaItem, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnlinkedSong } from "./types";
-import { fmtTime } from "./util";
-
-const SEARCH_DELAY = 350;
+import "./former";
+import "./tags";
+import type { Hass, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
 
 export class MixtapeSettings extends LitElement {
   @property({ attribute: false }) hass?: Hass;
@@ -20,10 +19,6 @@ export class MixtapeSettings extends LitElement {
   @state() private _draft: RatingSettings | null = null;
   @state() private _changes: number | null = null;
   @state() private _busy = false;
-  @state() private _unlinked: UnlinkedSong[] | null = null;
-  @state() private _linking: number | null = null;
-  @state() private _query = "";
-  @state() private _found: MediaItem[] | null = null;
   @state() private _prefs: Prefs = getPrefs();
   @state() private _profiles: ProfileInfo[] | null = null;
   @state() private _users: ProfileUser[] | null = null;
@@ -32,9 +27,6 @@ export class MixtapeSettings extends LitElement {
   @state() private _deleting: ProfileInfo | null = null;
   private _stopPrefs?: () => void;
   private _profilesFor: string | null = null;
-
-  private _searchTimer: number | undefined;
-  private _loadingUnlinked = false;
 
   static override styles = [
     controls,
@@ -46,23 +38,6 @@ export class MixtapeSettings extends LitElement {
       }
       p {
         margin: 0;
-      }
-      .songs {
-        display: grid;
-        gap: 2px;
-        margin: 0 -8px;
-      }
-      .song {
-        border-radius: 12px;
-        padding: 6px 8px;
-      }
-      .song.open {
-        background: rgba(255, 255, 255, 0.08);
-      }
-      .song-head {
-        display: flex;
-        align-items: center;
-        gap: 10px;
       }
       .song-text {
         flex: 1;
@@ -77,38 +52,6 @@ export class MixtapeSettings extends LitElement {
       .song-text .by {
         font-size: 12.5px;
         color: var(--mx-sub);
-      }
-      .mark {
-        display: inline-flex;
-        align-items: center;
-        gap: 3px;
-        font-size: 12.5px;
-        color: var(--mx-sub);
-      }
-      .mark .ic {
-        width: 14px;
-        height: 14px;
-        color: var(--mx-accent);
-      }
-      .finder {
-        display: grid;
-        gap: 6px;
-        padding-top: 8px;
-      }
-      .finder input {
-        width: 100%;
-      }
-      .hit {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        width: 100%;
-        padding: 6px 4px;
-        border-radius: 10px;
-        text-align: left;
-      }
-      .hit:hover {
-        background: rgba(255, 255, 255, 0.06);
       }
       .group-inner {
         display: grid;
@@ -234,13 +177,16 @@ export class MixtapeSettings extends LitElement {
           <button class="pill" ?disabled=${this._busy} @click=${() => this._export("csv")}>${icon("download")}<span>CSV</span></button>
         </div>
       </div>
-      ${profile?.main === false
-        ? nothing
-        : html`<div class="group">
-            <h3>${t("unlinked")}</h3>
-            <p class="sub">${t("unlinked_hint")}</p>
-            ${this._renderUnlinked()}
-          </div>`}
+      <div class="group">
+        <h3>${t("tags")}</h3>
+        <p class="sub">${t("tags_hint")}</p>
+        <cloudless-mixtape-tag-manager .hass=${this.hass} .tags=${this.snapshot?.tags}></cloudless-mixtape-tag-manager>
+      </div>
+      <div class="group">
+        <h3>${t("former")}</h3>
+        <p class="sub">${t("former_hint")}</p>
+        <cloudless-mixtape-former .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-former>
+      </div>
       ${admin ? this._renderAdmin(t) : nothing}
     `;
   }
@@ -354,50 +300,6 @@ export class MixtapeSettings extends LitElement {
     </div>`;
   }
 
-  private _renderUnlinked() {
-    const t = translator(this.hass);
-    const songs = this._unlinked;
-    if (!songs) return html`<p class="sub">${t("loading")}</p>`;
-    if (!songs.length) return html`<p class="sub">${t("unlinked_none")}</p>`;
-    const stars = this.snapshot?.settings.rating_mode === "stars";
-    return html`<div class="songs">
-      ${songs.map((song, index) => {
-        const open = this._linking === song.id;
-        return html`<div class="song mx-row-in ${open ? "open" : ""}" style="--i:${index}">
-          <div class="song-head">
-            <span class="song-text"><span>${song.title}</span><span class="by">${song.artists.join(", ")}${song.album ? ` · ${song.album}` : ""}</span></span>
-            ${stars && song.rating !== null
-              ? html`<span class="mark">${icon("star")}${(song.rating / 20).toLocaleString(this.hass?.language)}</span>`
-              : song.favorite
-                ? html`<span class="mark">${icon("heart")}</span>`
-                : nothing}
-            <button class="pill" @click=${() => this._startLink(song)}>${icon("link")}<span>${t("link_to")}</span></button>
-          </div>
-          <cloudless-mixtape-fold
-            .open=${open}
-            .content=${() => html`<div class="finder">
-                <input
-                  type="text"
-                  inputmode="search"
-                  placeholder=${t("link_search")}
-                  aria-label=${t("link_search")}
-                  .value=${this._query}
-                  @input=${(event: Event) => this._search((event.target as HTMLInputElement).value)}
-                />
-                ${(this._found ?? []).map(
-                  (item) =>
-                    html`<button class="hit" @click=${() => this._link(song, item)}>
-                      <span class="song-text"><span>${item.title}${item.version ? ` (${item.version})` : ""}</span><span class="by">${item.artists.join(", ")}${item.album ? ` · ${item.album}` : ""}</span></span>
-                      <span class="sub">${item.duration ? fmtTime(item.duration) : ""}</span>
-                    </button>`,
-                )}
-              </div>`}
-          ></cloudless-mixtape-fold>
-        </div>`;
-      })}
-    </div>`;
-  }
-
   /** How the card behaves on this device: asking before removing, and what a full swipe does. */
   private _renderPrefs(t: Translate) {
     const prefs = this._prefs;
@@ -452,30 +354,15 @@ export class MixtapeSettings extends LitElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
-    void this._loadUnlinked();
     this._stopPrefs = onPrefs(() => (this._prefs = getPrefs()));
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
-    window.clearTimeout(this._searchTimer);
     this._stopPrefs?.();
   }
 
-  private async _loadUnlinked(): Promise<void> {
-    if (!this.hass || this._loadingUnlinked) return;
-    this._loadingUnlinked = true;
-    try {
-      this._unlinked = await this.hass.callWS<UnlinkedSong[]>({ type: "cloudless_mixtape/unlinked" });
-    } catch {
-      this._unlinked = [];
-    } finally {
-      this._loadingUnlinked = false;
-    }
-  }
-
   override updated(): void {
-    if (this._unlinked === null && this.hass) void this._loadUnlinked();
     // Profiles are read again when the own one changed, e.g. after a rename
     const profile = this.snapshot?.profile;
     const stamp = profile ? `${profile.id}|${profile.name}` : null;
@@ -572,49 +459,6 @@ export class MixtapeSettings extends LitElement {
       });
       this._toast(t("profile_saved"));
       void this._loadProfiles();
-    } catch (err: any) {
-      this._toast(t("failed", { detail: err?.message ?? String(err) }));
-    }
-  }
-
-  private _startLink(song: UnlinkedSong): void {
-    if (this._linking === song.id) {
-      this._linking = null;
-      return;
-    }
-    this._linking = song.id;
-    this._search(`${song.artists[0] ?? ""} ${song.title}`.trim());
-  }
-
-  private _search(query: string): void {
-    this._query = query;
-    window.clearTimeout(this._searchTimer);
-    if (query.trim().length < 2) {
-      this._found = [];
-      return;
-    }
-    this._searchTimer = window.setTimeout(async () => {
-      try {
-        const page = await this.hass!.callWS<{ items: MediaItem[] }>({
-          type: "cloudless_mixtape/library/list",
-          media_type: "track",
-          search: query,
-          limit: 12,
-        });
-        if (query === this._query) this._found = page.items;
-      } catch {
-        if (query === this._query) this._found = [];
-      }
-    }, SEARCH_DELAY);
-  }
-
-  private async _link(song: UnlinkedSong, item: MediaItem): Promise<void> {
-    const t = translator(this.hass);
-    try {
-      await this.hass!.callWS({ type: "cloudless_mixtape/link", song_id: song.id, uri: item.uri });
-      this._unlinked = (this._unlinked ?? []).filter((entry) => entry.id !== song.id);
-      this._linking = null;
-      this._toast(t("linked", { title: song.title }));
     } catch (err: any) {
       this._toast(t("failed", { detail: err?.message ?? String(err) }));
     }

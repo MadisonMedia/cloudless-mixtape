@@ -41,6 +41,14 @@ Ein Player spielt für die Person, die dort die Musik gestartet hat, sonst für 
 
 Mixtape führt ein Änderungsprotokoll über jede Bewertung, jedes Herz, Preset, jede Einstellung, Verknüpfung, jedes Hinzufügen zu einer Playlist und jede Änderung an einer Mediathek: wann, wer, in welchem Profil und woher, auch wenn die Änderung aus Music Assistant oder vom Anbieter kam. Der Tab „Statistik“ zeigt es als Verlauf, gefiltert nach Zeitraum, Art und Herkunft. Einzelne Änderungen oder alles Gezeigte lassen sich nach einer Vorschau zurücknehmen; was seitdem noch einmal geändert wurde, bleibt, außer man wählt es anders, und was bei Music Assistant ankam, wird dort ebenfalls zurückgesetzt. Ändert jemand das Profil einer anderen Person, kommt eine Benachrichtigung. Einträge bleiben ein Jahr.
 
+## Tags und frühere Songs
+
+Tags sind eigene Schlagworte wie „Party“, „traurig“ oder „deutsch“, jeweils mit einer Farbe. Du vergibst sie im Bewertungsfenster, im Menü eines Songs, für alle Songs eines Albums, einer Playlist oder eines Künstlers auf einmal, oder für Songs, die du in einer Liste auswählst. Ein Mix im Tab „Mix“ wählt Songs mit einem von mehreren Tags, mit allen oder ohne bestimmte Tags, wie eine Playlist, die sich selbst aktuell hält. Der Tab „Mediathek“ listet deine Tags; jeder öffnet und spielt sich wie eine Playlist.
+
+Jedes Profil hat eigene Tags. Ein Tag lässt sich für alle freigeben: Dann kann jede Person ihn an Songs vergeben, aus ihrer Mediathek oder aus dem Katalog, und ein Mix mit diesem Tag spielt alle Songs, die ihn tragen, egal wer sie markiert hat und ob sie in der eigenen Mediathek stehen. Zum Beispiel „80. Geburtstag“, für den die ganze Familie Lieder sammelt.
+
+Die Einstellungen zeigen deine früheren Songs: Songs außerhalb deiner Mediathek, die du entfernt oder bewertet oder getaggt hast, ohne sie hinzuzufügen. Sie behalten Bewertung, Tags, Daten und Wiedergaben. Von dort lässt sich ein Song anhören, wieder zur Mediathek hinzufügen, mit einem Titel verknüpfen oder endgültig löschen. Knöpfe leeren die Liste von Songs, die vor mehr als 30 Tagen, sechs Monaten oder einem Jahr entfernt wurden, oder ganz; Mixtape fragt vorher und leert sie nie von selbst.
+
 ## Aktionen
 
 Alle Aktionen haben einen Media-Player von Music Assistant als Ziel. `rate`, `set_favorite`, `start_rotation`, `set_rotation` und `export` nehmen zusätzlich ein `profile` mit Name oder ID; ohne es handeln sie für die Person, die sie auslöst, oder für das Profil, für das der Player spielt. In einem fremden Profil handeln nur Admins und Automationen.

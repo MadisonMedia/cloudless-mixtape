@@ -12,14 +12,15 @@ import { flash, flip, measure, motionStyles } from "./motion";
 import { getPrefs, onPrefs, type Prefs } from "./prefs";
 import "./swipe";
 import type { MixtapeSwipe, SwipeAction, SwipeDetail } from "./swipe";
-import type { Hass, MediaItem, MediaPage, MediaType, PlayerState, RatingItem, SearchResult, Snapshot } from "./types";
+import { tagColor, tagDots, tagStyles, type TagsDetail } from "./tags";
+import type { Hass, MediaItem, MediaPage, MediaType, PlayerState, RatingItem, SearchResult, SearchType, Sheet, Snapshot, TagTarget } from "./types";
 import { recentItems } from "./recent";
 import { fmtTime, lsGet, lsSet } from "./util";
 
 type Category = MediaType | "recent";
 
-const CATEGORIES: Category[] = ["recent", "playlist", "album", "artist", "track"];
-const SEARCH_ORDER: MediaType[] = ["track", "album", "artist", "playlist"];
+const CATEGORIES: Category[] = ["recent", "playlist", "tag", "album", "artist", "track"];
+const SEARCH_ORDER: SearchType[] = ["track", "album", "artist", "playlist"];
 const PAGE = 60;
 const SEARCH_DELAY = 350;
 const STORE_CATEGORY = "cloudless_mixtape_library_category";
@@ -76,6 +77,9 @@ export class MixtapeLibrary extends LitElement {
   private _ghostTimers = new Map<string, number>();
   @state() private _wide = false;
   @state() private _prefs: Prefs = getPrefs();
+  /** Picking songs to do something with all of them at once, by URI. */
+  @state() private _selecting = false;
+  @state() private _picked: Map<string, MediaItem> = new Map();
 
   private _listKey = "";
   private _searchTimer: number | undefined;
@@ -95,6 +99,7 @@ export class MixtapeLibrary extends LitElement {
   static override styles = [
     controls,
     motionStyles,
+    tagStyles,
     css`
       :host {
         display: block;
@@ -417,6 +422,75 @@ export class MixtapeLibrary extends LitElement {
       p {
         margin: 0;
       }
+      .art.tagged {
+        background: color-mix(in srgb, var(--tag) 30%, transparent);
+        color: var(--tag);
+      }
+      .art.tagged .ic {
+        opacity: 1;
+      }
+      .list-tools {
+        display: flex;
+        justify-content: flex-end;
+        margin: -4px 0 4px;
+      }
+      .pick {
+        flex: none;
+        width: 24px;
+        height: 24px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        border: 2px solid var(--mx-sub);
+        transition:
+          background-color 0.15s,
+          border-color 0.15s,
+          transform 0.15s;
+      }
+      .pick .ic {
+        width: 16px;
+        height: 16px;
+        opacity: 0;
+        transform: scale(0.4);
+        transition:
+          opacity 0.15s,
+          transform 0.2s var(--mx-ease);
+      }
+      .row.picked {
+        --mx-swipe-bg: color-mix(in srgb, var(--mx-accent) 16%, transparent);
+      }
+      .row.picked .pick {
+        background: var(--mx-accent);
+        border-color: var(--mx-accent);
+        color: var(--mx-on-accent);
+      }
+      .row.picked .pick .ic {
+        opacity: 1;
+        transform: none;
+      }
+      .row.unpickable {
+        opacity: 0.4;
+      }
+      .select-bar {
+        display: grid;
+        gap: 8px;
+        margin: 12px -6px 0;
+        padding: 10px 12px;
+        border-radius: 14px;
+        background: rgba(34, 34, 42, 0.98);
+        border: 1px solid var(--mx-line);
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+        font-size: 14px;
+      }
+      .select-bar .sel-count {
+        font-weight: 650;
+      }
+      .select-bar .chips {
+        flex-wrap: wrap;
+        overflow: visible;
+        margin: 0;
+        padding: 0;
+      }
     `,
   ];
 
@@ -508,7 +582,7 @@ export class MixtapeLibrary extends LitElement {
       const page = await this.hass!.callWS<MediaPage>({
         type: "cloudless_mixtape/library/list",
         media_type: this._category,
-        favorite: this._favorites,
+        favorite: this._category !== "tag" && this._favorites,
         limit: PAGE,
         offset,
       });
@@ -524,6 +598,7 @@ export class MixtapeLibrary extends LitElement {
   }
 
   private async _enter(item: MediaItem): Promise<void> {
+    this._endSelect();
     const detail: Detail = { item, tracks: null, albums: [] };
     this._scrolls.push(this.parentElement?.scrollTop ?? 0);
     this._scrollTo = 0;
@@ -559,7 +634,8 @@ export class MixtapeLibrary extends LitElement {
         </div>`,
       )}
       <cloudless-mixtape-fold class="confirm-fold" .open=${!!this._confirm} .content=${() => this._renderConfirm(t)}></cloudless-mixtape-fold>
-      <cloudless-mixtape-fold class="confirm-fold" .open=${!!this._removing} .content=${() => this._renderRemoving(t)}></cloudless-mixtape-fold>`;
+      <cloudless-mixtape-fold class="confirm-fold" .open=${!!this._removing} .content=${() => this._renderRemoving(t)}></cloudless-mixtape-fold>
+      <cloudless-mixtape-fold class="confirm-fold" .open=${this._selecting} .content=${() => this._renderSelectBar(t)}></cloudless-mixtape-fold>`;
   }
 
   private _renderBrowse(t: Translate): TemplateResult {
@@ -575,9 +651,12 @@ export class MixtapeLibrary extends LitElement {
             placeholder=${t("search_placeholder")}
             aria-label=${t("search_placeholder")}
             .value=${this._query}
-            @input=${(event: Event) => (this._query = (event.target as HTMLInputElement).value)}
+            @input=${(event: Event) => {
+              this._query = (event.target as HTMLInputElement).value;
+              this._endSelect();
+            }}
           />
-          ${this._query ? html`<button aria-label=${t("clear")} @click=${() => (this._query = "")}>${icon("close")}</button>` : nothing}
+          ${this._query ? html`<button aria-label=${t("clear")} @click=${() => ((this._query = ""), this._endSelect())}>${icon("close")}</button>` : nothing}
         </div>
         ${this._searching
           ? nothing
@@ -590,10 +669,11 @@ export class MixtapeLibrary extends LitElement {
               )}
               <button
                 class="pill ${this._favorites ? "on" : ""}"
+                ?hidden=${this._category === "tag"}
                 aria-pressed=${this._favorites ? "true" : "false"}
                 aria-label=${t("only_favorites")}
                 title=${t("only_favorites")}
-                @click=${() => (this._favorites = !this._favorites)}
+                @click=${() => ((this._favorites = !this._favorites), this._endSelect())}
               >
                 ${icon(this._favorites ? "heart" : "heartOutline")}
               </button>
@@ -606,8 +686,9 @@ export class MixtapeLibrary extends LitElement {
   private _renderList(t: Translate): TemplateResult {
     const items = this._items;
     if (!items) return this._renderSkeleton();
-    if (!items.length) return html`<p class="sub mx-fade-in">${t("empty_list")}</p>`;
-    return html`<div class="list">
+    if (!items.length) return html`<p class="sub mx-fade-in">${t(this._category === "tag" ? "tags_none_yet" : "empty_list")}</p>`;
+    return html`${this._category === "track" ? this._selectTools(t) : nothing}
+      <div class="list">
       ${this._rows(t, items, false)}
       ${this._more
         ? html`<button class="pill more" ?disabled=${this._loading} @click=${() => this._page(this._listKey, items.length)}>
@@ -629,12 +710,13 @@ export class MixtapeLibrary extends LitElement {
     const catalog = part(false);
     if (!mine.length && !catalog.length) return html`<p class="sub">${t(this._loading ? "loading" : "empty_list")}</p>`;
     const provider = providerName(catalog[0]?.[1][0]?.provider);
-    const section = (heading: string, groups: (readonly [MediaType, MediaItem[]])[], showLibrary: boolean) =>
+    const section = (heading: string, groups: (readonly [SearchType, MediaItem[]])[], showLibrary: boolean) =>
       groups.length
         ? html`<h3 class="section">${heading}</h3>
             ${groups.map(([type, items]) => html`<h4>${t(`cat_${type}`)}</h4>${this._rows(t, items, showLibrary)}`)}`
         : nothing;
-    return html`<div class="list">
+    return html`${(found.track ?? []).length ? this._selectTools(t) : nothing}
+      <div class="list">
       ${section(t("in_your_library"), mine, false)}
       ${section(provider ? t("in_catalog", { provider }) : t("in_catalog_any"), catalog, true)}
     </div>`;
@@ -643,15 +725,14 @@ export class MixtapeLibrary extends LitElement {
   private _renderDetail(t: Translate, detail: Detail): TemplateResult {
     const { item, tracks, albums } = detail;
     const round = item.media_type === "artist";
+    const songs = (tracks ?? []).filter((entry) => entry.media_type === "track");
     return html`
       <button class="back" @click=${this._back}>${icon("back")}${t("back")}</button>
       <div class="head">
-        ${item.image
-          ? html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" />`
-          : html`<span class="art ${round ? "round" : ""}">${icon("music")}</span>`}
+        ${this._art(item, round)}
         <div class="text">
           <span class="name">${title(item)}</span>
-          <span class="by">${subtitle(item)}</span>
+          <span class="by">${item.media_type === "tag" ? tagLine(t, item) : subtitle(item)}</span>
           ${tracks ? html`<span class="by">${t("count_tracks", { n: tracks.length })}</span>` : nothing}
         </div>
       </div>
@@ -659,6 +740,10 @@ export class MixtapeLibrary extends LitElement {
         <button class="pill primary" ?disabled=${!this.player} @click=${() => this._add(item, "play")}>${icon("play")}<span>${t("play_all")}</span></button>
         <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
         <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "end")}>${icon("addEnd")}<span>${t("add_end")}</span></button>
+        <button class="pill" aria-label=${t("tags_all_songs")} title=${t("tags_all_songs")} ?disabled=${!tracks} @click=${() => this._tagAll(item, songs)}>
+          ${icon("tag")}
+        </button>
+        ${songs.length ? html`<button class="pill ${this._selecting ? "on" : ""}" @click=${this._toggleSelect}>${icon("select")}<span>${t("select")}</span></button>` : nothing}
         <button class="pill" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>${icon("more")}</button>
       </div>
       ${!tracks
@@ -691,12 +776,14 @@ export class MixtapeLibrary extends LitElement {
     const swipe = this._swipe(t, item);
     const rateable = track && !!settings && !!(item.song_id || item.uri);
     const ghost = this._ghosts.get(item.uri);
+    const selecting = this._selecting;
+    const picked = selecting && track && this._picked.has(item.uri);
     return html`<cloudless-mixtape-swipe
-      class="row mx-row-in ${open && !ghost ? "open" : ""}"
+      class="row mx-row-in ${open && !ghost && !selecting ? "open" : ""} ${picked ? "picked" : ""} ${selecting && !track ? "unpickable" : ""}"
       style="--i:${index}"
       data-flip=${key}
       data-uri=${item.uri}
-      ?disabled=${!this.player || !!ghost}
+      ?disabled=${!this.player || !!ghost || selecting}
       .removed=${!!ghost && !ghost.restoring}
       .removedText=${t("removed_mark")}
       .undoText=${t("undo")}
@@ -709,25 +796,29 @@ export class MixtapeLibrary extends LitElement {
       <div class="line">
         <button
           class="main"
-          ?disabled=${!!ghost}
-          aria-expanded=${track && !wide && !ghost ? (open ? "true" : "false") : nothing}
-          @click=${() => !ghost && this._tap(item, key)}
+          ?disabled=${!!ghost || (selecting && !track)}
+          role=${selecting && track ? "checkbox" : nothing}
+          aria-checked=${selecting && track ? (picked ? "true" : "false") : nothing}
+          aria-expanded=${track && !wide && !ghost && !selecting ? (open ? "true" : "false") : nothing}
+          @click=${() => !ghost && (selecting ? track && this._pick(item) : this._tap(item, key))}
           @contextmenu=${(event: Event) => {
             event.preventDefault();
-            this._menu(item);
+            if (!selecting) this._menu(item);
           }}
         >
-          ${item.image
-            ? html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" loading="lazy" draggable="false" />`
-            : html`<span class="art ${round ? "round" : ""}">${icon("music")}</span>`}
+          ${selecting && track ? html`<span class="pick mx-fade-in" aria-hidden="true">${icon("check")}</span>` : nothing}
+          ${item.image ? html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" loading="lazy" draggable="false" />` : this._art(item, round, true)}
           <span class="text">
             <span class="name">${title(item)}</span>
-            <span class="by">${subtitle(item)}</span>
+            <span class="by">${item.media_type === "tag"
+              ? [tagLine(t, item), t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })].filter(Boolean).join(" · ")
+              : subtitle(item)}</span>
           </span>
           ${showLibrary && item.in_library ? html`<span class="mark lib" title=${t("in_library")} aria-label=${t("in_library")}>${icon("check")}</span>` : nothing}
-          ${mark} ${track ? html`<span class="time">${item.duration ? fmtTime(item.duration) : ""}</span>` : nothing}
+          ${track ? tagDots(item.tags, this.snapshot?.tags) : nothing} ${mark}
+          ${track ? html`<span class="time">${item.duration ? fmtTime(item.duration) : ""}</span>` : nothing}
         </button>
-        ${wide && !ghost
+        ${wide && !ghost && !selecting
           ? html`<span class="inline">
               <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
                 ${icon("playNext")}
@@ -742,7 +833,7 @@ export class MixtapeLibrary extends LitElement {
             </span>`
           : nothing}
       </div>
-      ${track && !wide && !ghost
+      ${track && !wide && !ghost && !selecting
         ? html`<cloudless-mixtape-fold
             data-noswipe
             .open=${open}
@@ -766,6 +857,108 @@ export class MixtapeLibrary extends LitElement {
           ></cloudless-mixtape-fold>`
         : nothing}
     </cloudless-mixtape-swipe>`;
+  }
+
+  /** A picture for an item without a cover: a tag in its colour, everything else a note. */
+  private _art(item: MediaItem, round: boolean, lazy = false): TemplateResult {
+    if (item.image) return html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" loading=${lazy ? "lazy" : "eager"} draggable="false" />`;
+    if (item.media_type === "tag") return html`<span class="art round tagged" style="--tag:${tagColor(item.color)}">${icon(item.shared ? "people" : "tag")}</span>`;
+    return html`<span class="art ${round ? "round" : ""}">${icon("music")}</span>`;
+  }
+
+  // ---------------------------------------------------------------- picking
+
+  private _selectTools(t: Translate): TemplateResult {
+    return html`<div class="list-tools">
+      <button class="pill ${this._selecting ? "on" : "quiet"}" aria-pressed=${this._selecting ? "true" : "false"} @click=${this._toggleSelect}>
+        ${icon("select")}<span>${t("select")}</span>
+      </button>
+    </div>`;
+  }
+
+  private _toggleSelect(): void {
+    if (this._selecting) this._endSelect();
+    else {
+      this._selecting = true;
+      this._open = null;
+    }
+  }
+
+  private _endSelect(): void {
+    if (!this._selecting && !this._picked.size) return;
+    this._selecting = false;
+    this._picked = new Map();
+  }
+
+  private _pick(item: MediaItem): void {
+    const picked = new Map(this._picked);
+    if (picked.has(item.uri)) picked.delete(item.uri);
+    else picked.set(item.uri, item);
+    this._picked = picked;
+  }
+
+  /** The songs the page shows right now, which "all" picks. */
+  private _shownTracks(): MediaItem[] {
+    const detail = this._stack[this._stack.length - 1];
+    const items = detail ? (detail.tracks ?? []) : this._searching ? (this._found?.track ?? []) : (this._items ?? []);
+    return items.filter((item) => item.media_type === "track" && !this._ghosts.has(item.uri));
+  }
+
+  private _renderSelectBar(t: Translate): TemplateResult | typeof nothing {
+    const picked = [...this._picked.values()];
+    const shown = this._shownTracks();
+    const all = shown.length > 0 && shown.every((item) => this._picked.has(item.uri));
+    const uris = picked.map((item) => item.uri);
+    const none = !picked.length;
+    return html`<div class="select-bar" role="toolbar" aria-label=${t("select")}>
+      <span class="sel-count">${none ? t("select_hint") : t("selected_n", { n: picked.length })}</span>
+      <div class="chips">
+        <button class="pill primary" ?disabled=${none} @click=${() => this._sheet({ kind: "tags", title: t("tags_n_songs", { n: picked.length }), target: { uris } })}>
+          ${icon("tag")}<span>${t("tags_menu")}</span>
+        </button>
+        <button class="pill" ?disabled=${none} @click=${() => this._sheet({ kind: "playlists", uris, title: t("selected_n", { n: picked.length }) })}>
+          ${icon("playlistAdd")}<span>${t("add_playlist")}</span>
+        </button>
+        <button class="pill" ?disabled=${!shown.length} @click=${() => (this._picked = all ? new Map() : new Map(shown.map((item) => [item.uri, item])))}>
+          <span>${t(all ? "select_none" : "select_all")}</span>
+        </button>
+        <button class="pill quiet" @click=${() => this._endSelect()}>${t("done")}</button>
+      </div>
+    </div>`;
+  }
+
+  /** Tags for every song of an album, a playlist, a tag or an artist. */
+  private _tagAll(item: MediaItem, songs: MediaItem[]): void {
+    const t = translator(this.hass);
+    // An open list names its songs; an artist means all of theirs, which the integration finds
+    const target: TagTarget =
+      item.media_type !== "artist" && songs.length
+        ? { uris: songs.map((entry) => entry.uri) }
+        : { uris: [item.uri] };
+    this._sheet({ kind: "tags", title: t("tags_for", { title: title(item) }), target });
+  }
+
+  private _sheet(sheet: Sheet): void {
+    this.dispatchEvent(new CustomEvent("mx-sheet", { detail: sheet, bubbles: true, composed: true }));
+  }
+
+  /** Tags were given or taken: rows of those songs show it. */
+  patchTags(detail: TagsDetail): void {
+    const uris = new Set(detail.target.uris ?? []);
+    const ids = new Set(detail.target.song_ids ?? []);
+    const change = (item: MediaItem) => {
+      if (item.media_type !== "track" || !(uris.has(item.uri) || (item.song_id && ids.has(item.song_id)))) return item;
+      const tags = new Set((item.tags ?? []).filter((id) => !detail.remove.includes(id)));
+      detail.add.forEach((id) => tags.add(id));
+      return { ...item, tags: [...tags] };
+    };
+    const apply = (items: MediaItem[]) => items.map(change);
+    if (this._items) this._items = apply(this._items);
+    if (this._found) {
+      const found = this._found;
+      this._found = Object.fromEntries(SEARCH_ORDER.map((type) => [type, apply(found[type] ?? [])])) as SearchResult;
+    }
+    this._stack = this._stack.map((detail) => ({ ...detail, tracks: detail.tracks ? apply(detail.tracks) : null }));
   }
 
   /** The way into the rating window: a small star or heart that shows the rating. */
@@ -866,12 +1059,14 @@ export class MixtapeLibrary extends LitElement {
   // ---------------------------------------------------------------- actions
 
   private _choose(category: Category): void {
+    this._endSelect();
     this._category = category;
     this._open = null;
     lsSet(STORE_CATEGORY, category);
   }
 
   private _back(): void {
+    this._endSelect();
     this._scrollTo = this._scrolls.pop() ?? 0;
     this._navDir = -1;
     this._stack = this._stack.slice(0, -1);
@@ -1055,6 +1250,7 @@ export class MixtapeLibrary extends LitElement {
       image: item.image,
       rating: item.rating ?? null,
       favorite: item.favorite,
+      tags: item.tags,
     };
     this.dispatchEvent(new CustomEvent("mx-sheet", { detail: { kind: "rate", target }, bubbles: true, composed: true }));
   }
@@ -1098,7 +1294,7 @@ interface LibraryGhost {
 
 interface Places {
   items: number;
-  found: { type: MediaType; index: number } | null;
+  found: { type: SearchType; index: number } | null;
   stack: { tracks: number; albums: number }[];
 }
 
@@ -1110,6 +1306,12 @@ function providerName(provider: string | undefined): string {
 
 function title(item: MediaItem): string {
   return item.version ? `${item.title} (${item.version})` : item.title;
+}
+
+/** Whether a tag is shared, and whose it is when it is somebody else's. */
+function tagLine(t: Translate, item: MediaItem): string {
+  if (!item.shared) return "";
+  return item.own === false && item.owner_name ? `${t("tag_shared")} · ${t("tag_of", { name: item.owner_name })}` : t("tag_shared");
 }
 
 function subtitle(item: MediaItem): string {

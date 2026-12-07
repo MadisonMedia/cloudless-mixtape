@@ -9,8 +9,9 @@ import { intervalWords, translator, type Key, type Translate } from "./i18n";
 import { icon } from "./icons";
 import { controls } from "./styles";
 import { glideHeight, motionStyles, smoothDetails } from "./motion";
-import type { Hass, MediaPage, MixSettings, PlayerState, Preset, Preview, Snapshot } from "./types";
+import type { Hass, MediaPage, MixSettings, PlayerState, Preset, Preview, Snapshot, Tag } from "./types";
 import { DAY, ageFactor, ageWords } from "./util";
+import { byName, tagColor, tagStyles } from "./tags";
 import { waitingToAsk, type Upcoming } from "./waiting";
 
 const PREVIEW_DELAY = 350;
@@ -40,6 +41,9 @@ const DEFAULT_MIX: MixSettings = {
   only_unrated: false,
   playlist: null,
   skip_learning: false,
+  tags: [],
+  tags_match: "any",
+  tags_without: [],
 };
 
 const PEAKS = [0, 30, 182, 365, 730, 1826, 3652];
@@ -71,7 +75,17 @@ export class MixtapeMix extends LitElement {
   static override styles = [
     controls,
     motionStyles,
+    tagStyles,
     css`
+      .tags-filter {
+        display: grid;
+        gap: 8px;
+        font-size: 14px;
+      }
+      .tags-body {
+        display: grid;
+        gap: 8px;
+      }
       :host {
         display: block;
         color: var(--mx-text);
@@ -337,6 +351,7 @@ export class MixtapeMix extends LitElement {
             ${this._year(t, "released_from")}<span class="sub">–</span>${this._year(t, "released_to")}
           </div>
         </div>
+        ${this._renderTags(t, draft)}
         <details @toggle=${this._loadGenres}>
           <summary>
             <span>${t("genres")}${draft.genres.length ? html` <span class="sub">(${draft.genres.length})</span>` : nothing}</span>
@@ -616,6 +631,62 @@ export class MixtapeMix extends LitElement {
     const message = { type: "cloudless_mixtape/rotation/start", player_id: this._playerId, ...this._start(settings) };
     if (this.player?.rotation) await this._call(message);
     else if (settings.only_unrated) await this._startFresh(message);
+  }
+
+  /** Tags as a selection: with one of them or all of them, and without others. No weight, only in or out. */
+  private _renderTags(t: Translate, draft: MixSettings): TemplateResult {
+    const tags: Tag[] = [...(this.snapshot?.tags ?? [])].sort(byName);
+    const withTags = draft.tags ?? [];
+    const without = draft.tags_without ?? [];
+    const chosen = withTags.length + without.length;
+    // Tags that are gone stay counted until changed, so a preset does not quietly widen
+    const shared = tags.some((tag) => tag.shared && (withTags.includes(tag.id) || without.includes(tag.id)));
+    return html`<div class="tags-filter">
+      <span>${t("mix_tags")}${chosen ? html` <span class="sub">(${chosen})</span>` : nothing}</span>
+      <div class="tags-body">
+        ${tags.length
+          ? html`<div class="chips">
+                ${tags.map((tag) => {
+                  const state = withTags.includes(tag.id) ? "all" : without.includes(tag.id) ? "not" : "";
+                  const label = state === "all" ? t("mix_tag_with", { name: tag.name }) : state === "not" ? t("mix_tag_without", { name: tag.name }) : tag.name;
+                  return html`<button
+                    class="tag-chip ${state}"
+                    style="--tag:${tagColor(tag.color)}"
+                    aria-label=${label}
+                    title=${label}
+                    @click=${() => this._tag(tag.id)}
+                  >
+                    <i class="dot"></i>${tag.shared ? icon("people", "shared-ic") : nothing}<span>${tag.name}</span>
+                  </button>`;
+                })}
+              </div>
+              <p class="sub">${t("mix_tags_hint")}</p>
+              ${withTags.length >= 2
+                ? html`<div class="row mx-fade-in">
+                    <span>${t("mix_tags_match")}</span>
+                    <div class="segmented">
+                      ${(["any", "all"] as const).map(
+                        (match) =>
+                          html`<button class=${(draft.tags_match ?? "any") === match ? "on" : ""} @click=${() => this._set({ tags_match: match })}>
+                            ${t(match === "any" ? "mix_tags_any" : "mix_tags_all")}
+                          </button>`,
+                      )}
+                    </div>
+                  </div>`
+                : nothing}
+              ${shared ? html`<p class="sub">${t("mix_tags_shared")}</p>` : nothing}`
+          : html`<p class="sub">${t("mix_tags_none")}</p>`}
+      </div>
+    </div>`;
+  }
+
+  /** A tag goes from either to "with", to "without", and back to either. */
+  private _tag(id: number): void {
+    const withTags = this._draft!.tags ?? [];
+    const without = this._draft!.tags_without ?? [];
+    if (withTags.includes(id)) this._set({ tags: withTags.filter((entry) => entry !== id), tags_without: [...without, id] });
+    else if (without.includes(id)) this._set({ tags_without: without.filter((entry) => entry !== id) });
+    else this._set({ tags: [...withTags, id] });
   }
 
   private _genre(genre: string): void {

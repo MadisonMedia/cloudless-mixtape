@@ -154,6 +154,11 @@ class MusicAssistantBackend:
         )
         return [entry for entry in map(parse_media, found or []) if entry is not None and entry.media_type == "track"]
 
+    async def item(self, uri: str) -> MediaEntry | None:
+        """Any item by its URI, as lists show it."""
+        found = await self._command("music/item_by_uri", uri=uri)
+        return parse_media(found) if isinstance(found, dict) else None
+
     async def track_artists(self, uri: str) -> list[MediaEntry]:
         track = await self._command("music/item_by_uri", uri=uri)
         if not isinstance(track, dict):

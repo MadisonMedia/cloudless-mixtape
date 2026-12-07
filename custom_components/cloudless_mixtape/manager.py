@@ -41,7 +41,16 @@ from .const import (
 from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
 from .core.database import Database, DatabaseTooNew
 from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
-from .core.library import CHANGE_LIBRARY, CHANGE_PLAYLIST, OWN_PROVIDER, SETTING_PRESETS_SEEDED, Library, own_uri
+from .core.library import (
+    CHANGE_LIBRARY,
+    CHANGE_PLAYLIST,
+    FORMER_ALL,
+    FORMER_SORT_REMOVED,
+    OWN_PROVIDER,
+    SETTING_PRESETS_SEEDED,
+    Library,
+    own_uri,
+)
 from .core.lyrics import parse_lrc, strip_lrc
 from .core.models import (
     MEDIA_TYPES,
@@ -135,6 +144,7 @@ class MixtapeManager:
         self.queues: dict[str, QueueInfo] = {}
         self.songs: dict[str, dict[str, Any] | None] = {}  # current song per queue, without ratings
         self.song_states: dict[tuple[int, int], dict[str, Any]] = {}  # (profile, song) -> rating, heart, library
+        self.song_tags: dict[tuple[int, int], list[int]] = {}  # (profile, song) -> tags of the current songs
         self.main_profile = 1
         self.profiles: list[dict[str, Any]] = []
         self._user_profiles: dict[str, int] = {}  # Home Assistant user -> profile
@@ -142,6 +152,7 @@ class MixtapeManager:
         self.player_defaults: dict[str, int] = {}  # queue -> profile it plays for otherwise
         self.profile_settings: dict[int, dict[str, Any]] = {}
         self.profile_presets: dict[int, list[dict[str, Any]]] = {}
+        self.profile_tags: dict[int, list[dict[str, Any]]] = {}
         self.revisions: dict[str, int] = {}  # counts the changes to the items of a queue
         self.sleep_until: dict[str, float] = {}  # when the sleep timer of a queue runs out
         self.lyrics_offsets: dict[str, float] = {}  # seconds the lyrics of a queue move later
@@ -781,6 +792,7 @@ class MixtapeManager:
         song_ids = [song["song_id"] for song in self.songs.values() if song and song["song_id"] is not None]
         profiles = [entry["id"] for entry in self.profiles] or [self.main_profile]
         self.song_states = await self.hass.async_add_executor_job(self.library.song_states, song_ids, profiles)
+        self.song_tags = await self.hass.async_add_executor_job(self.library.song_tags, song_ids, profiles)
         async_dispatcher_send(self.hass, self.signal)
 
     def song_view(self, queue_id: str, profile: int) -> dict[str, Any] | None:
@@ -798,6 +810,7 @@ class MixtapeManager:
             "rating": state["rating"] if state else None,
             "favorite": state["favorite"] if state else bool(song["backend_favorite"] and profile == self.main_profile),
             "in_library": state["in_library"] if state else False,
+            "tags": self.song_tags.get((profile, song["song_id"]), []) if song["song_id"] is not None else [],
         }
 
     def queue_for_entity(self, entity_id: str) -> str | None:
@@ -894,7 +907,9 @@ class MixtapeManager:
                     "duration": entry.duration,
                     "image": entry.image,
                     "auto": entry.item_id in auto,
-                    **known.get(entry.uri, {"song_id": None, "rating": None, "favorite": False, "in_library": False}),
+                    **known.get(
+                        entry.uri, {"song_id": None, "rating": None, "favorite": False, "in_library": False, "tags": []}
+                    ),
                 }
                 for entry in shown
             ],
@@ -1043,6 +1058,7 @@ class MixtapeManager:
                 song = known.get(entry.uri)
                 row["song_id"] = song["song_id"] if song else None
                 row["rating"] = song["rating"] if song else None
+                row["tags"] = song["tags"] if song else []
                 if song:
                     row["favorite"] = song["favorite"]
                     row["in_library"] = song["in_library"]
@@ -1059,6 +1075,11 @@ class MixtapeManager:
         profile: int | None = None,
     ) -> dict[str, Any]:
         """A page of a profile's library. A library that lives in Mixtape is read from there; playlists are shared."""
+        if media_type == "tag":
+            tags = await self.hass.async_add_executor_job(self.library.tag_items, profile)
+            words = (search or "").casefold().split()
+            tags = [tag for tag in tags if all(word in tag["title"].casefold() for word in words)]
+            return {"items": tags[offset : offset + limit], "offset": offset, "more": len(tags) > offset + limit}
         if media_type not in MEDIA_TYPES:
             raise MixtapeError("unknown_media_type")
         if not self._is_main_profile(profile) and media_type != "playlist":
@@ -1102,8 +1123,10 @@ class MixtapeManager:
     async def async_children(
         self, media_type: str, item_id: str, provider: str, profile: int | None = None
     ) -> dict[str, Any]:
-        """The tracks of an album or a playlist, or the albums and tracks of an artist."""
-        if media_type not in ("album", "playlist", "artist"):
+        """The tracks of an album or a playlist, or the albums and tracks of an artist; the songs of a tag."""
+        if media_type not in ("album", "playlist", "artist", "tag"):
+            raise MixtapeError("unknown_media_type")
+        if media_type == "tag" and provider != OWN_PROVIDER:
             raise MixtapeError("unknown_media_type")
         if provider == OWN_PROVIDER:
             return await self.hass.async_add_executor_job(self.library.own_children, media_type, item_id, profile)
@@ -1350,6 +1373,176 @@ class MixtapeManager:
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
         return restore, library_uri if media_type == "track" else uri
+
+    # ---------------------------------------------------------------------- tags
+
+    async def async_tags(self, profile: int | None = None) -> list[dict[str, Any]]:
+        return await self.hass.async_add_executor_job(self.library.tags, profile)
+
+    async def async_save_tag(
+        self,
+        name: str,
+        color: str,
+        tag_id: int | None = None,
+        actor: Actor | None = None,
+        shared: bool | None = None,
+    ) -> dict[str, Any]:
+        """Create a tag, or rename it, give it another colour, or share it with every profile."""
+        actor = actor or Actor(self.main_profile)
+        try:
+            tag = await self.hass.async_add_executor_job(self.library.save_tag, name, color, tag_id, actor, shared)
+        except KeyError as err:
+            raise MixtapeError("unknown_tag") from err
+        except PermissionError as err:
+            raise MixtapeError("not_owner") from err
+        except ValueError as err:
+            raise MixtapeError("tag_exists" if str(err) == "tag_exists" else "invalid_name") from err
+        await self._async_refresh_settings()
+        return tag
+
+    async def async_delete_tag(self, tag_id: int, actor: Actor | None = None) -> dict[str, Any]:
+        actor = actor or Actor(self.main_profile)
+        try:
+            songs = await self.hass.async_add_executor_job(self.library.delete_tag, tag_id, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_tag") from err
+        except PermissionError as err:
+            raise MixtapeError("not_owner") from err
+        await self._async_refresh_settings()
+        await self._async_refresh_songs()
+        return {"songs": songs}
+
+    async def _async_song_ids(
+        self, uris: list[str], song_ids: list[int], profile: int | None, create: bool
+    ) -> list[int]:
+        """The songs behind tracks, albums, playlists, artists and tags. With `create`, unknown tracks get an entry."""
+        found = list(song_ids)
+        for uri in uris:
+            provider, media_type, item_id = split_uri(uri)
+            if provider == OWN_PROVIDER:
+                found.extend(await self.hass.async_add_executor_job(self.library.songs_of, uri, profile))
+                continue
+            if media_type == "track":
+                tracks = [uri]
+            elif media_type in ("album", "playlist", "artist"):
+                try:
+                    children = await self._browse_backend().children(media_type, item_id, provider)
+                except BackendError as err:
+                    raise MixtapeError("backend_failed", str(err)) from err
+                tracks = [entry.uri for entry in children.get("tracks", []) if entry.uri]
+            else:
+                raise MixtapeError("unsupported")
+            known = await self.async_lookup(tracks)
+            for track in tracks:
+                if track in known:
+                    found.append(known[track]["song_id"])
+                elif create:
+                    found.append(await self._async_own_song(track))
+                else:
+                    found.append(-1)  # a song nobody tagged yet, counted all the same
+        return list(dict.fromkeys(found))
+
+    async def async_tag_state(self, uris: list[str], song_ids: list[int], profile: int | None = None) -> dict[str, Any]:
+        """How many of some songs carry each tag, for a window that tags them all."""
+        ids = await self._async_song_ids(uris, song_ids, profile, create=False)
+        state = await self.hass.async_add_executor_job(
+            self.library.tag_state, [song_id for song_id in ids if song_id >= 0], profile
+        )
+        return {"songs": len(ids), "tags": {str(tag): count for tag, count in state["tags"].items()}}
+
+    async def async_set_tags(
+        self, uris: list[str], song_ids: list[int], add: list[int], remove: list[int], actor: Actor | None = None
+    ) -> dict[str, Any]:
+        """Put tags on songs and take others off: tracks, or all songs of albums, playlists and artists."""
+        actor = actor or Actor(self.main_profile)
+        ids = await self._async_song_ids(uris, song_ids, actor.profile_id, create=True)
+        label = ""
+        if len(uris) == 1 and not song_ids and split_uri(uris[0])[1] != "track":
+            label = await self._async_label_of(uris[0])
+        try:
+            changed = await self.hass.async_add_executor_job(self.library.set_tags, ids, add, remove, actor, label)
+        except KeyError as err:
+            raise MixtapeError("unknown_tag" if "tag" in str(err) else "unknown_song") from err
+        await self._async_refresh_settings()
+        await self._async_refresh_songs()
+        return {"songs": len(ids), "changed": changed}
+
+    async def _async_label_of(self, uri: str) -> str:
+        """The name of an album, playlist or artist, for the change log."""
+        provider, media_type, _ = split_uri(uri)
+        if provider == OWN_PROVIDER:
+            return ""
+        with contextlib.suppress(BackendError):
+            item = await self._browse_backend().item(uri)
+            if item is not None:
+                artists = ", ".join(item.artists[:1])
+                return f"{artists} – {item.title}" if artists and media_type == "album" else item.title
+        return ""
+
+    # ------------------------------------------------------------- former songs
+
+    async def async_former(
+        self,
+        profile: int | None = None,
+        sort: str = FORMER_SORT_REMOVED,
+        which: str = FORMER_ALL,
+        search: str | None = None,
+        rated: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return await self.hass.async_add_executor_job(
+            lambda: self.library.former(profile, sort, which, search, rated, limit, offset)
+        )
+
+    async def async_former_restore(self, song_ids: list[int], actor: Actor | None = None) -> dict[str, Any]:
+        """Take former songs into the library again: the main profile's at the backend, others in Mixtape."""
+        actor = actor or Actor(self.main_profile)
+        if not self._is_main(actor):
+            moved = await self.hass.async_add_executor_job(self.library.set_many_in_library, song_ids, True, actor, "")
+            await self._async_refresh_songs()
+            return {"restored": len(moved), "failed": []}
+        by_song = dict(zip(song_ids, await self._async_uris_by_song(song_ids), strict=True))
+        restored, failed = 0, []
+        for song_id in song_ids:
+            uri = by_song.get(song_id)
+            if not uri or uri.startswith("library://"):
+                failed.append(song_id)
+                continue
+            try:
+                await self._async_backend_add(uri)
+            except MixtapeError:
+                failed.append(song_id)
+                continue
+            await self._async_record_library(actor, uri, True)
+            restored += 1
+        # Music Assistant reports the new library entries itself, like any other addition
+        return {"restored": restored, "failed": failed}
+
+    async def _async_uris_by_song(self, song_ids: list[int]) -> list[str | None]:
+        def read() -> list[str | None]:
+            return [next(iter(self.library.play_uris([song_id])), None) for song_id in song_ids]
+
+        return await self.hass.async_add_executor_job(read)
+
+    async def async_former_delete(
+        self,
+        song_ids: list[int] | None,
+        removed_days: int | None,
+        preview: bool,
+        actor: Actor | None = None,
+    ) -> dict[str, int]:
+        """Forget former songs for good: some, all, or those removed more than some days ago."""
+        actor = actor or Actor(self.main_profile)
+        if song_ids is None:
+            song_ids = await self.hass.async_add_executor_job(
+                self.library.former_ids, actor.profile_id, removed_days or 0
+            )
+        result = await self.hass.async_add_executor_job(self.library.purge, song_ids, actor, preview)
+        if not preview and result["songs"]:
+            await self._async_refresh_songs()
+            await self._async_refresh_stats()
+        return result
 
     # ------------------------------------------------------------- player extras
 
@@ -1688,6 +1881,7 @@ class MixtapeManager:
             self._user_profiles,
             self.profile_settings,
             self.profile_presets,
+            self.profile_tags,
         ) = await self.hass.async_add_executor_job(self._read_settings)
         known = {entry["id"] for entry in self.profiles}
         for key, target in ((SETTING_PLAYER_PROFILES, "player_owners"), (SETTING_PLAYER_DEFAULTS, "player_defaults")):
@@ -1718,7 +1912,13 @@ class MixtapeManager:
 
     def _read_settings(
         self,
-    ) -> tuple[list[dict[str, Any]], dict[str, int], dict[int, dict[str, Any]], dict[int, list[dict[str, Any]]]]:
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[str, int],
+        dict[int, dict[str, Any]],
+        dict[int, list[dict[str, Any]]],
+        dict[int, list[dict[str, Any]]],
+    ]:
         profiles = self.library.profiles()
         users = {user_id: entry["id"] for entry in profiles for user_id in entry["users"]}
         settings = {
@@ -1730,7 +1930,8 @@ class MixtapeManager:
             for entry in profiles
         }
         presets = {entry["id"]: self.library.presets(entry["id"]) for entry in profiles}
-        return profiles, users, settings, presets
+        tags = {entry["id"]: self.library.tags(entry["id"]) for entry in profiles}
+        return profiles, users, settings, presets, tags
 
     def _seed_presets(self, profile: int) -> None:
         """A profile starts with a few presets, once."""
@@ -1748,6 +1949,9 @@ class MixtapeManager:
 
     def presets_of(self, profile: int) -> list[dict[str, Any]]:
         return self.profile_presets.get(profile, [])
+
+    def tags_of(self, profile: int) -> list[dict[str, Any]]:
+        return self.profile_tags.get(profile, [])
 
     async def async_rating_mode_changes(self, mode: str, threshold: int, profile: int | None = None) -> int:
         return await self.hass.async_add_executor_job(self.library.rating_mode_changes, mode, threshold, profile)
@@ -1928,6 +2132,7 @@ class MixtapeManager:
             "profile": {"id": profile, "name": self.profile_name(profile), "main": profile == self.main_profile},
             "settings": self.settings_of(profile),
             "presets": self.presets_of(profile),
+            "tags": [{"id": tag["id"], "name": tag["name"], "color": tag["color"]} for tag in self.tags_of(profile)],
             "saved_groups": self.saved_groups,
             "active_groups": self.groups.snapshot(),
             "players": [

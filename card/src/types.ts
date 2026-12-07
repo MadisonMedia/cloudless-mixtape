@@ -74,6 +74,26 @@ export interface MixSettings {
   only_unrated: boolean;
   playlist: { item_id: string; provider: string; name: string } | null;
   skip_learning: boolean;
+  /** Only songs with these tags: with one of them, or with all of them. */
+  tags: number[];
+  tags_match: "any" | "all";
+  /** No songs with any of these tags. */
+  tags_without: number[];
+}
+
+/** A tag of a profile: a word of one's own for songs, with a colour. */
+export interface Tag {
+  id: number;
+  name: string;
+  color: string;
+  /** Songs of the library that carry it, where the answer tells. */
+  songs?: number;
+  /** Given to all profiles: everybody may tag songs with it, and a mix with it plays every song that has it. */
+  shared?: boolean;
+  /** It belongs to the own profile; only then it can be renamed, recoloured, shared or deleted. */
+  own?: boolean;
+  /** Whose it is, for a shared tag of somebody else. */
+  owner_name?: string;
 }
 
 export interface Song {
@@ -85,6 +105,7 @@ export interface Song {
   rating: number | null;
   favorite: boolean;
   in_library: boolean;
+  tags?: number[];
 }
 
 export interface Rotation {
@@ -185,6 +206,8 @@ export interface Snapshot {
   saved_groups?: SavedGroup[];
   active_groups?: ActiveGroup[];
   players: PlayerState[];
+  /** The tags of the profile, by name. */
+  tags?: Tag[];
 }
 
 export interface QueueItem {
@@ -200,6 +223,7 @@ export interface QueueItem {
   rating: number | null;
   favorite: boolean;
   in_library: boolean;
+  tags?: number[];
 }
 
 export interface QueueData {
@@ -225,7 +249,10 @@ export type Size = "auto" | "icon" | "mini" | "compact" | "medium" | "large";
 export type Tier = Exclude<Size, "auto">;
 export type Tab = "queue" | "library" | "devices" | "mix" | "stats" | "settings";
 
-export type MediaType = "track" | "album" | "artist" | "playlist";
+/** What a search finds. */
+export type SearchType = "track" | "album" | "artist" | "playlist";
+/** What lists show: a tag opens like a playlist. */
+export type MediaType = SearchType | "tag";
 
 export interface MediaItem {
   media_type: MediaType;
@@ -244,6 +271,13 @@ export interface MediaItem {
   in_library: boolean;
   song_id?: number | null;
   rating?: number | null;
+  tags?: number[];
+  /** A tag's colour and how many songs carry it, whether it is shared and whose it is. */
+  color?: string;
+  songs?: number;
+  shared?: boolean;
+  own?: boolean;
+  owner_name?: string;
 }
 
 export interface MediaPage {
@@ -252,7 +286,7 @@ export interface MediaPage {
   more: boolean;
 }
 
-export type SearchResult = Record<MediaType, MediaItem[]>;
+export type SearchResult = Record<SearchType, MediaItem[]>;
 
 export interface CardConfig {
   type?: string;
@@ -322,15 +356,48 @@ export interface Statistics {
   forgotten: StatSong[];
 }
 
-export interface UnlinkedSong {
-  id: number;
+/** A song the profile knows that is not in its library: removed, or rated without ever being in it. */
+export interface FormerSong {
+  song_id: number;
   title: string;
   artists: string[];
   album: string;
+  image: string | null;
   duration: number;
+  /** Where it plays from, if it still can. */
+  uri: string | null;
   rating: number | null;
   favorite: boolean;
+  tags: number[];
   added_at: number | null;
+  removed_at: number | null;
+  plays: number;
+  last_played: number | null;
+}
+
+export interface FormerPage {
+  items: FormerSong[];
+  total: number;
+  more: boolean;
+}
+
+/** What deleting songs for good takes away, or took away. */
+export interface PurgeCount {
+  songs: number;
+  rated: number;
+  plays: number;
+}
+
+/** Which songs carry which tags: of `songs` songs, how many carry each tag. */
+export interface TagState {
+  songs: number;
+  tags: Record<string, number>;
+}
+
+/** Songs to tag: by Mixtape's song ids or by addresses (tracks, albums, playlists, artists). */
+export interface TagTarget {
+  song_ids?: number[];
+  uris?: string[];
 }
 
 /** A song to rate in the rating window, from a list. */
@@ -342,6 +409,7 @@ export interface RatingItem {
   image: string | null;
   rating: number | null;
   favorite: boolean;
+  tags?: number[];
 }
 
 /** A sheet that slides over the player: the menu and the pickers it opens. */
@@ -353,4 +421,5 @@ export type Sheet =
   | { kind: "explain"; title: string; data: Explain | null }
   | { kind: "item"; item: MediaItem; queueItemId?: string }
   | { kind: "rate"; target: RatingItem }
-  | { kind: "radio"; uri: string; title: string };
+  | { kind: "radio"; uri: string; title: string }
+  | { kind: "tags"; title: string; target: TagTarget; known?: number[] };

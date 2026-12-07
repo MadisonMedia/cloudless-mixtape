@@ -62,6 +62,18 @@ CHANGE_SETTING = "setting"
 CHANGE_PROFILE = "profile"
 CHANGE_PLAYLIST = "playlist"
 CHANGE_UNDO = "undo"  # a taking back, with what it did as its parts
+CHANGE_TAG = "tag"
+CHANGE_PURGE = "purge"  # songs forgotten for good; cannot be taken back
+
+TAG_NAME_MAX = 40
+TAG_COLORS = ("red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "brown", "grey")
+
+# The list of former songs: what it shows and how it is sorted
+FORMER_ALL = "all"
+FORMER_REMOVED = "removed"  # songs that were in the library once
+FORMER_NEVER = "never"  # songs that never were, but have a rating, a heart or a tag
+FORMER_SORT_REMOVED = "removed"
+FORMER_SORTS = ("removed", "added", "rating", "plays", "title")
 
 PROFILE_SOURCE_HA = "ha"
 PROFILE_NAME_MAX = 60
@@ -509,7 +521,7 @@ class Library:
 
     def _steps(self, conn: sqlite3.Connection, entry: dict[str, Any]) -> list[dict[str, Any]] | None:
         """The single changes an entry consists of, newest first; None if it cannot be taken back."""
-        if entry["kind"] in (CHANGE_LINK,):
+        if entry["kind"] in (CHANGE_LINK, CHANGE_PURGE):
             return None
         if (
             entry["kind"] == CHANGE_PROFILE
@@ -527,6 +539,9 @@ class Library:
             "SELECT c.*, 0 AS parts FROM changes c WHERE parent_id = ? ORDER BY id DESC", (entry["id"],)
         )
         steps = [_change_dict(row) for row in parts.fetchall()]
+        if entry["kind"] == CHANGE_TAG and entry["subject"].startswith("tag:"):
+            # A deleted tag comes back before its songs get it again
+            return [entry, *steps]
         if entry["kind"] == CHANGE_SETTING or not steps:
             steps.append(entry)
         return steps
@@ -567,6 +582,82 @@ class Library:
             state[key] = {"rating": target["rating"], "favorite": bool(target["favorite"])}
             if not preview:
                 self._store(conn, pid, song, target["rating"], bool(target["favorite"]), now, act, group)
+            return "applied"
+
+        if kind == CHANGE_TAG and subject.startswith("song:"):
+            song = conn.execute("SELECT * FROM songs WHERE id = ?", (int(subject[5:]),)).fetchone()
+            if song is None:
+                result["impossible"].append(_brief(step, "gone"))
+                return "impossible"
+            key = ("tags", pid, song["id"])
+            if key not in state:
+                state[key] = self._song_tag_ids(conn, pid, song["id"])
+            before, after = set((old or {}).get("tags") or []), set(new.get("tags") or [])
+            delta = before ^ after
+            current = state[key]
+            if any((tag in current) != (tag in after) for tag in delta) and not force:
+                return conflict({"tags": sorted(current)})
+            target = (current - delta) | (before & delta)
+            state[key] = target
+            if not preview and target != current:
+                names = self._tag_names(conn, pid)
+                target &= set(names)
+                self._put_tags(conn, pid, song, current, target, names, now, act, group)
+                state[key] = target
+            return "applied"
+
+        if kind == CHANGE_TAG and subject.startswith("tag:"):
+            tag_id = int(subject[4:])
+            row = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
+            key = ("tag", tag_id)
+            if key not in state:
+                state[key] = (
+                    None if row is None else {"name": row["name"], "color": row["color"], "shared": bool(row["shared"])}
+                )
+            expected = (
+                None
+                if step["new"] is None
+                else {"name": new.get("name"), "color": new.get("color", ""), "shared": bool(new.get("shared"))}
+            )
+            if state[key] != expected and not force:
+                return conflict(state[key])
+            target = (
+                None
+                if old is None
+                else {"name": old["name"], "color": old.get("color", ""), "shared": bool(old.get("shared"))}
+            )
+            if target is None:
+                # A tag that came: it goes again, unless songs carry it by now
+                carrying = {
+                    int(found[0]) for found in conn.execute("SELECT song_id FROM song_tags WHERE tag_id = ?", (tag_id,))
+                }
+                for other, tags in state.items():
+                    if other[0] == "tags" and other[1] == pid:
+                        (carrying.add if tag_id in tags else carrying.discard)(other[2])
+                if carrying and not force:
+                    return conflict({"songs": len(carrying)})
+            elif conn.execute(
+                "SELECT 1 FROM tags WHERE profile_id = ? AND name = ? COLLATE NOCASE AND id != ?",
+                (pid, target["name"], tag_id),
+            ).fetchone():
+                result["impossible"].append(_brief(step, "name_taken"))
+                return "impossible"
+            state[key] = target
+            if not preview:
+                if target is None:
+                    conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+                elif row is None:
+                    conn.execute(
+                        "INSERT INTO tags (id, profile_id, name, color, shared, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (tag_id, pid, target["name"], target["color"], int(target["shared"]), now),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tags SET name = ?, color = ?, shared = ? WHERE id = ?",
+                        (target["name"], target["color"], int(target["shared"]), tag_id),
+                    )
+                label = target["name"] if target else step["label"]
+                self._log(conn, act, CHANGE_TAG, subject, label, step["new"], old, group, pid)
             return "applied"
 
         if kind == CHANGE_LIBRARY and subject.startswith("song:") and pid != self.main_profile:
@@ -1095,6 +1186,7 @@ class Library:
             )
             for table in ("identifiers", "plays", "backend_items"):
                 conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
+            conn.execute("UPDATE OR IGNORE song_tags SET song_id = ? WHERE song_id = ?", (target_id, song_id))
             # The history of the song that goes is the history of the one that stays
             conn.execute("UPDATE changes SET subject = ? WHERE subject = ?", (f"song:{target_id}", f"song:{song_id}"))
             self._log(
@@ -1235,6 +1327,468 @@ class Library:
             parent,
             pid,
         )
+
+    # ---------------------------------------------------------------------- tags
+
+    def tags(self, profile: int | None = None) -> list[dict[str, Any]]:
+        """The tags a profile can use: its own and those others share, by name.
+
+        `songs` counts the songs of its library with an own tag, and every song with a shared one.
+        """
+        pid = self._pid(profile)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""SELECT t.*, p.name AS owner_name, CASE WHEN t.shared = 1
+                       THEN (SELECT COUNT(*) FROM song_tags st WHERE st.tag_id = t.id)
+                       ELSE (SELECT COUNT(*) FROM song_tags st
+                             JOIN profile_songs ps ON ps.song_id = st.song_id AND ps.profile_id = t.profile_id
+                             WHERE st.tag_id = t.id AND ps.in_library = 1) END AS songs
+                   FROM tags t LEFT JOIN profiles p ON p.id = t.profile_id
+                   WHERE {_VISIBLE} ORDER BY t.name COLLATE NOCASE, t.id""",
+                (pid,),
+            ).fetchall()
+        return [_tag_dict(row, pid) for row in rows]
+
+    def get_tag(self, tag_id: int, profile: int | None = None) -> dict[str, Any] | None:
+        return next((tag for tag in self.tags(profile) if tag["id"] == tag_id), None)
+
+    def save_tag(
+        self,
+        name: str,
+        color: str = "",
+        tag_id: int | None = None,
+        actor: Actor | None = None,
+        shared: bool | None = None,
+    ) -> dict[str, Any]:
+        """Create a tag, or rename it, give it another colour, share it with everybody or stop sharing it.
+
+        Names are unique among a profile's own tags, whatever the case. Only the profile a tag belongs to
+        changes it. Raises KeyError for an unknown tag, PermissionError for somebody else's, and ValueError
+        for an empty name or one that is taken.
+        """
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        name = " ".join(str(name or "").split())[:TAG_NAME_MAX]
+        color = color if color in TAG_COLORS else ""
+        if not name:
+            raise ValueError("A tag needs a name")
+        with self.db.transaction() as conn:
+            taken = conn.execute(
+                "SELECT id FROM tags WHERE profile_id = ? AND name = ? COLLATE NOCASE", (pid, name)
+            ).fetchone()
+            if taken is not None and taken["id"] != tag_id:
+                raise ValueError("tag_exists")
+            if tag_id is None:
+                cursor = conn.execute(
+                    "INSERT INTO tags (profile_id, name, color, shared, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (pid, name, color, int(bool(shared)), int(self._clock())),
+                )
+                tag_id = int(cursor.lastrowid)
+                self._log(
+                    conn,
+                    actor,
+                    CHANGE_TAG,
+                    f"tag:{tag_id}",
+                    name,
+                    None,
+                    {"name": name, "color": color, "shared": bool(shared)},
+                    pid=pid,
+                )
+            else:
+                row = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
+                if row is None or (row["profile_id"] != pid and not row["shared"]):
+                    raise KeyError(f"Unknown tag {tag_id}")
+                if row["profile_id"] != pid:
+                    raise PermissionError("Only its owner changes a tag")
+                shared = bool(row["shared"]) if shared is None else bool(shared)
+                before = {"name": row["name"], "color": row["color"], "shared": bool(row["shared"])}
+                after = {"name": name, "color": color, "shared": shared}
+                if before != after:
+                    conn.execute(
+                        "UPDATE tags SET name = ?, color = ?, shared = ? WHERE id = ?",
+                        (name, color, int(shared), tag_id),
+                    )
+                    if before["shared"] and not shared:
+                        self._forget_tag_in_mixes(conn, tag_id, others_of=pid)
+                    self._log(conn, actor, CHANGE_TAG, f"tag:{tag_id}", name, before, after, pid=pid)
+        tag = self.get_tag(tag_id, pid)
+        assert tag is not None
+        return tag
+
+    def delete_tag(self, tag_id: int, actor: Actor | None = None) -> int:
+        """Delete a tag of a profile. The songs lose it, as parts of one entry that brings all back. Returns how many."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
+            if row is None or (row["profile_id"] != pid and not row["shared"]):
+                raise KeyError(f"Unknown tag {tag_id}")
+            if row["profile_id"] != pid:
+                raise PermissionError("Only its owner deletes a tag")
+            marks = conn.execute(
+                "SELECT song_id, profile_id FROM song_tags WHERE tag_id = ? ORDER BY song_id", (tag_id,)
+            ).fetchall()
+            group = self._log(
+                conn,
+                actor,
+                CHANGE_TAG,
+                f"tag:{tag_id}",
+                row["name"],
+                {"name": row["name"], "color": row["color"], "shared": bool(row["shared"]), "songs": len(marks)},
+                None,
+                pid=pid,
+            )
+            names = self._tag_names(conn, pid)
+            for mark in marks:
+                song = conn.execute("SELECT * FROM songs WHERE id = ?", (mark["song_id"],)).fetchone()
+                before = self._song_tag_ids(conn, pid, mark["song_id"])
+                self._log(
+                    conn,
+                    actor,
+                    CHANGE_TAG,
+                    f"song:{mark['song_id']}",
+                    _song_label(song),
+                    {"tags": sorted(before)},
+                    {"tags": sorted(before - {tag_id}), "added": [], "removed": [names.get(tag_id, "")]},
+                    group,
+                    pid,
+                )
+            conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+            self._forget_tag_in_mixes(conn, tag_id)
+            return len(marks)
+
+    def _forget_tag_in_mixes(self, conn: sqlite3.Connection, tag_id: int, others_of: int | None = None) -> None:
+        """Presets that pick by a tag forget it: all of them, or only those of profiles other than its owner."""
+        query, args = "SELECT id, settings FROM presets", ()
+        if others_of is not None:
+            query, args = "SELECT id, settings FROM presets WHERE profile_id != ?", (others_of,)
+        for preset in conn.execute(query, args).fetchall():
+            settings = json.loads(preset["settings"])
+            kept = {key: [tag for tag in settings.get(key) or [] if tag != tag_id] for key in ("tags", "tags_without")}
+            if any(kept[key] != (settings.get(key) or []) for key in kept):
+                conn.execute(
+                    "UPDATE presets SET settings = ? WHERE id = ?", (json.dumps({**settings, **kept}), preset["id"])
+                )
+
+    def tag_state(self, song_ids: Iterable[int], profile: int | None = None) -> dict[str, Any]:
+        """How many of some songs carry each tag a profile can use."""
+        pid = self._pid(profile)
+        song_ids = list(dict.fromkeys(song_ids))
+        counts: dict[int, int] = {}
+        with self.db.lock:
+            for chunk in _chunks(song_ids):
+                marks = ",".join("?" * len(chunk))
+                for row in self.db.conn.execute(
+                    f"""SELECT st.tag_id, COUNT(*) AS songs FROM song_tags st JOIN tags t ON t.id = st.tag_id
+                        WHERE {_VISIBLE} AND st.song_id IN ({marks}) GROUP BY st.tag_id""",
+                    (pid, *chunk),
+                ):
+                    counts[row["tag_id"]] = counts.get(row["tag_id"], 0) + row["songs"]
+        return {"songs": len(song_ids), "tags": counts}
+
+    def set_tags(
+        self,
+        song_ids: Iterable[int],
+        add: Iterable[int] = (),
+        remove: Iterable[int] = (),
+        actor: Actor | None = None,
+        label: str = "",
+    ) -> int:
+        """Put tags on songs and take others off: own tags and shared ones. Returns how many songs changed.
+
+        A shared tag is on a song once, for everybody, whoever put it there; whoever takes it off takes it off
+        for everybody. Several songs are one entry in the change log with each song as a part.
+        Raises KeyError for a tag the profile cannot use.
+        """
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        add, remove = set(add), set(remove) - set(add)
+        song_ids = list(dict.fromkeys(song_ids))
+        now = int(self._clock())
+        with self.db.transaction() as conn:
+            names = self._tag_names(conn, pid)
+            unknown = (add | remove) - set(names)
+            if unknown:
+                raise KeyError(f"Unknown tag {min(unknown)}")
+            changes: list[tuple[sqlite3.Row, set[int], set[int]]] = []
+            for song_id in song_ids:
+                song = self._require(conn, song_id)
+                before = self._song_tag_ids(conn, pid, song_id)
+                after = (before | add) - remove
+                if after != before:
+                    changes.append((song, before, after))
+            if not changes:
+                return 0
+            group = None
+            if len(song_ids) > 1:
+                group = self._log(
+                    conn,
+                    actor,
+                    CHANGE_TAG,
+                    "songs",
+                    label,
+                    {"songs": len(changes)},
+                    {
+                        "songs": len(changes),
+                        "added": sorted(names[tag] for tag in add),
+                        "removed": sorted(names[tag] for tag in remove),
+                    },
+                    pid=pid,
+                )
+            for song, before, after in changes:
+                self._put_tags(conn, pid, song, before, after, names, now, actor, group)
+            return len(changes)
+
+    def _put_tags(
+        self,
+        conn: sqlite3.Connection,
+        pid: int,
+        song: sqlite3.Row,
+        before: set[int],
+        after: set[int],
+        names: dict[int, str],
+        now: int,
+        actor: Actor,
+        parent: int | None,
+    ) -> None:
+        for tag_id in after - before:
+            conn.execute(
+                "INSERT OR IGNORE INTO song_tags (tag_id, song_id, profile_id, added_at) VALUES (?, ?, ?, ?)",
+                (tag_id, song["id"], pid, now),
+            )
+        for tag_id in before - after:
+            conn.execute("DELETE FROM song_tags WHERE tag_id = ? AND song_id = ?", (tag_id, song["id"]))
+        conn.execute("UPDATE songs SET updated_at = ? WHERE id = ?", (now, song["id"]))
+        self._log(
+            conn,
+            actor,
+            CHANGE_TAG,
+            f"song:{song['id']}",
+            _song_label(song),
+            {"tags": sorted(before)},
+            {
+                "tags": sorted(after),
+                "added": sorted(names.get(tag, "") for tag in after - before),
+                "removed": sorted(names.get(tag, "") for tag in before - after),
+            },
+            parent,
+            pid,
+        )
+
+    def _tag_names(self, conn: sqlite3.Connection, pid: int) -> dict[int, str]:
+        """The tags a profile can use, by id."""
+        return {
+            int(row["id"]): row["name"] for row in conn.execute(f"SELECT id, name FROM tags t WHERE {_VISIBLE}", (pid,))
+        }
+
+    def _song_tag_ids(self, conn: sqlite3.Connection, pid: int, song_id: int) -> set[int]:
+        return {
+            int(row["tag_id"])
+            for row in conn.execute(
+                f"""SELECT st.tag_id FROM song_tags st JOIN tags t ON t.id = st.tag_id
+                    WHERE st.song_id = ? AND {_VISIBLE}""",
+                (song_id, pid),
+            )
+        }
+
+    def song_tags(self, song_ids: Iterable[int], profiles: Iterable[int]) -> dict[tuple[int, int], list[int]]:
+        """The tags of some songs as some profiles see them, by (profile, song). Songs without tags are left out."""
+        song_ids, profiles = list(dict.fromkeys(song_ids)), list(dict.fromkeys(profiles))
+        found: dict[tuple[int, int], list[int]] = {}
+        if not song_ids or not profiles:
+            return found
+        with self.db.lock:
+            for chunk in _chunks(song_ids):
+                marks, pmarks = ",".join("?" * len(chunk)), ",".join("?" * len(profiles))
+                for row in self.db.conn.execute(
+                    f"""SELECT t.profile_id, t.shared, st.song_id, st.tag_id FROM song_tags st
+                        JOIN tags t ON t.id = st.tag_id
+                        WHERE st.song_id IN ({marks}) AND (t.profile_id IN ({pmarks}) OR t.shared = 1)
+                        ORDER BY t.name COLLATE NOCASE""",
+                    (*chunk, *profiles),
+                ):
+                    seeing = profiles if row["shared"] else [row["profile_id"]]
+                    for pid in seeing:
+                        found.setdefault((pid, row["song_id"]), []).append(int(row["tag_id"]))
+        return found
+
+    def _tags_by_song(
+        self, conn: sqlite3.Connection, pid: int, song_ids: Iterable[int] | None = None
+    ) -> dict[int, list[int]]:
+        """Tags a profile can use, by song: of some songs, or of all."""
+        found: dict[int, list[int]] = {}
+        query = f"""SELECT st.song_id, st.tag_id FROM song_tags st JOIN tags t ON t.id = st.tag_id
+                    WHERE {_VISIBLE}"""
+        if song_ids is None:
+            for row in conn.execute(f"{query} ORDER BY t.name COLLATE NOCASE", (pid,)):
+                found.setdefault(int(row["song_id"]), []).append(int(row["tag_id"]))
+            return found
+        for chunk in _chunks(list(dict.fromkeys(song_ids))):
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"{query} AND st.song_id IN ({marks}) ORDER BY t.name COLLATE NOCASE", (pid, *chunk)
+            ):
+                found.setdefault(int(row["song_id"]), []).append(int(row["tag_id"]))
+        return found
+
+    def shared_tag_songs(self, tag_ids: Iterable[int]) -> set[int]:
+        """Songs with any of these tags that are shared, whoever put them there."""
+        tag_ids = list(dict.fromkeys(tag_ids))
+        if not tag_ids:
+            return set()
+        marks = ",".join("?" * len(tag_ids))
+        with self.db.lock:
+            return {
+                int(row["song_id"])
+                for row in self.db.conn.execute(
+                    f"""SELECT st.song_id FROM song_tags st JOIN tags t ON t.id = st.tag_id
+                        WHERE t.shared = 1 AND st.tag_id IN ({marks})""",
+                    tag_ids,
+                )
+            }
+
+    # ------------------------------------------------------------- former songs
+
+    def former(
+        self,
+        profile: int | None = None,
+        sort: str = FORMER_SORT_REMOVED,
+        which: str = FORMER_ALL,
+        search: str | None = None,
+        rated: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """A page of the songs a profile knows that are not in its library: removed ones and others it rated or tagged.
+
+        Returns the page with the whole count.
+        """
+        pid = self._pid(profile)
+        where, args = self._former_where(pid, which, search, rated)
+        order = _FORMER_ORDER.get(sort, _FORMER_ORDER[FORMER_SORT_REMOVED])
+        with self.db.lock:
+            conn = self.db.conn
+            total = conn.execute(f"SELECT COUNT(*) {where}", args).fetchone()[0]
+            rows = conn.execute(
+                f"""SELECT s.*, ps.rating AS p_rating, COALESCE(ps.favorite, 0) AS p_favorite, ps.added_at AS p_added,
+                    ps.removed_at AS p_removed, {_PLAY_URI} AS play_uri,
+                    (SELECT COUNT(*) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ?) AS plays,
+                    (SELECT MAX(played_at) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ?) AS last_played
+                    {where} ORDER BY {order} LIMIT ? OFFSET ?""",
+                (self.backend, pid, pid, *args, limit, offset),
+            ).fetchall()
+            tags = self._tags_by_song(conn, pid, [row["id"] for row in rows])
+        items = [
+            {
+                "song_id": row["id"],
+                "title": row["title"],
+                "artists": json.loads(row["artists"]),
+                "album": row["album"],
+                "image": row["image"],
+                "duration": row["duration"],
+                "uri": row["play_uri"],
+                "rating": row["p_rating"],
+                "favorite": bool(row["p_favorite"]),
+                "tags": tags.get(row["id"], []),
+                "added_at": row["p_added"],
+                "removed_at": row["p_removed"],
+                "plays": row["plays"],
+                "last_played": row["last_played"],
+            }
+            for row in rows
+        ]
+        return {"items": items, "total": total, "offset": offset, "more": offset + len(items) < total}
+
+    def _former_where(
+        self, pid: int, which: str, search: str | None = None, rated: bool = False, before: int | None = None
+    ) -> tuple[str, list[Any]]:
+        """FROM and WHERE of the former songs of a profile, with their arguments."""
+        conditions = [
+            "COALESCE(ps.in_library, 0) = 0",
+            """(ps.removed_at IS NOT NULL OR ps.rating IS NOT NULL OR ps.favorite = 1 OR ps.added_source = 'apple'
+               OR EXISTS (SELECT 1 FROM song_tags st WHERE st.song_id = s.id AND st.profile_id = ?))""",
+        ]
+        args: list[Any] = [pid, pid]
+        if which == FORMER_REMOVED:
+            conditions.append("ps.removed_at IS NOT NULL")
+        elif which == FORMER_NEVER:
+            conditions.append("ps.removed_at IS NULL")
+        if before is not None:
+            conditions.append("ps.removed_at IS NOT NULL AND ps.removed_at < ?")
+            args.append(before)
+        if rated:
+            conditions.append("(ps.rating IS NOT NULL OR ps.favorite = 1)")
+        for word in search_words(search or ""):
+            conditions.append("(s.title_key || ' ' || s.artist_key || ' ' || s.album_key) LIKE ?")
+            args.append(f"%{word}%")
+        return (
+            f"""FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
+                WHERE {" AND ".join(conditions)}""",
+            args,
+        )
+
+    def former_ids(self, profile: int | None = None, removed_days: int = 0) -> list[int]:
+        """The former songs of a profile, all of them or those removed more than some days ago."""
+        pid = self._pid(profile)
+        before = int(self._clock()) - removed_days * 86400 if removed_days > 0 else None
+        where, args = self._former_where(pid, FORMER_ALL, before=before)
+        with self.db.lock:
+            return [int(row["id"]) for row in self.db.conn.execute(f"SELECT s.id {where} ORDER BY s.id", args)]
+
+    def purge(self, song_ids: Iterable[int], actor: Actor | None = None, preview: bool = False) -> dict[str, int]:
+        """Forget for good what a profile knows about songs outside its library: ratings, dates, plays, tags, history.
+
+        A song nobody knows anything about any more and the backend does not have goes altogether.
+        Songs in the library are left alone. This cannot be taken back; it is noted in the change log.
+        """
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        song_ids = list(dict.fromkeys(int(song_id) for song_id in song_ids))
+        result = {"songs": 0, "rated": 0, "plays": 0}
+        with self.db.transaction() as conn:
+            chosen: list[int] = []
+            for chunk in _chunks(song_ids):
+                marks = ",".join("?" * len(chunk))
+                chosen.extend(
+                    int(row["id"])
+                    for row in conn.execute(
+                        f"""SELECT s.id FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
+                            WHERE s.id IN ({marks}) AND COALESCE(ps.in_library, 0) = 0""",
+                        (pid, *chunk),
+                    )
+                )
+            for chunk in _chunks(chosen):
+                marks = ",".join("?" * len(chunk))
+                result["songs"] += len(chunk)
+                result["rated"] += conn.execute(
+                    f"""SELECT COUNT(*) FROM profile_songs WHERE profile_id = ? AND song_id IN ({marks})
+                        AND (rating IS NOT NULL OR favorite = 1)""",
+                    (pid, *chunk),
+                ).fetchone()[0]
+                result["plays"] += conn.execute(
+                    f"SELECT COUNT(*) FROM plays WHERE profile_id = ? AND song_id IN ({marks})", (pid, *chunk)
+                ).fetchone()[0]
+            if preview or not chosen:
+                return result
+            for chunk in _chunks(chosen):
+                marks = ",".join("?" * len(chunk))
+                conn.execute(f"DELETE FROM profile_songs WHERE profile_id = ? AND song_id IN ({marks})", (pid, *chunk))
+                conn.execute(f"DELETE FROM plays WHERE profile_id = ? AND song_id IN ({marks})", (pid, *chunk))
+                conn.execute(f"DELETE FROM song_tags WHERE song_id IN ({marks}) AND profile_id = ?", (*chunk, pid))
+                conn.execute(
+                    f"DELETE FROM changes WHERE profile_id = ? AND subject IN ({marks})",
+                    (pid, *(f"song:{song_id}" for song_id in chunk)),
+                )
+                conn.execute(
+                    f"""DELETE FROM songs WHERE id IN ({marks}) AND in_library = 0
+                        AND NOT EXISTS (SELECT 1 FROM profile_songs ps WHERE ps.song_id = songs.id)
+                        AND NOT EXISTS (SELECT 1 FROM plays p WHERE p.song_id = songs.id)
+                        AND NOT EXISTS (SELECT 1 FROM song_tags st WHERE st.song_id = songs.id)
+                        AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.subject = 'song:' || songs.id)""",
+                    chunk,
+                )
+            self._log(conn, actor, CHANGE_PURGE, "songs", "", None, dict(result), pid=pid)
+            return result
 
     # -------------------------------------------------------------------- lookup
 
@@ -1427,6 +1981,7 @@ class Library:
                     (pid, *chunk),
                 ):
                     details[row["id"]] = row
+            tags = self._tags_by_song(conn, pid, details)
         found: dict[str, dict[str, Any]] = {}
         for uri, song_id in songs.items():
             row = details.get(song_id)
@@ -1436,6 +1991,7 @@ class Library:
                     "rating": row["rating"],
                     "favorite": bool(row["favorite"]),
                     "in_library": bool(row["in_library"]),
+                    "tags": tags.get(row["id"], []),
                 }
         return found
 
@@ -1517,24 +2073,31 @@ class Library:
 
     # ------------------------------------------------------------------ rotation
 
-    def candidates(self, profile: int | None = None) -> list[Candidate]:
+    def candidates(self, profile: int | None = None, tags: Iterable[int] = ()) -> list[Candidate]:
         """All songs of a profile's library with what Rotation needs to weigh them.
 
         A song the backend has plays from there; one only a profile has plays from a provider's catalog.
+        Shared tags among `tags` bring their songs too, also those outside the library.
         """
         pid = self._pid(profile)
+        outside = sorted(self.shared_tag_songs(tags)) if tags else []
+        columns = f"""SELECT s.id, s.artist_key, ps.rating, COALESCE(ps.favorite, 0) AS favorite, ps.added_at,
+                   s.released, s.genres, {_PLAY_URI} AS uri,
+                   COALESCE(p.completed, 0) AS completed, p.last_played, COALESCE(p.skipped, 0) AS skipped"""
+        played = """LEFT JOIN (SELECT song_id, SUM(completed) AS completed, MAX(played_at) AS last_played,
+                                  SUM(1 - completed) AS skipped
+                           FROM plays WHERE profile_id = ? GROUP BY song_id) p ON p.song_id = s.id"""
+        query = f"""{columns} FROM profile_songs ps JOIN songs s ON s.id = ps.song_id {played}
+                    WHERE ps.profile_id = ? AND ps.in_library = 1"""
+        args: list[Any] = [self.backend, pid, pid]
+        if outside:
+            query += f""" UNION ALL {columns}
+                FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ? {played}
+                WHERE s.id IN ({",".join("?" * len(outside))}) AND COALESCE(ps.in_library, 0) = 0"""
+            args += [self.backend, pid, pid, *outside]
         with self.db.lock:
-            rows = self.db.conn.execute(
-                f"""SELECT s.id, s.artist_key, ps.rating, ps.favorite, ps.added_at, s.released, s.genres,
-                   {_PLAY_URI} AS uri,
-                   COALESCE(p.completed, 0) AS completed, p.last_played, COALESCE(p.skipped, 0) AS skipped
-                   FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
-                   LEFT JOIN (SELECT song_id, SUM(completed) AS completed, MAX(played_at) AS last_played,
-                                     SUM(1 - completed) AS skipped
-                              FROM plays WHERE profile_id = ? GROUP BY song_id) p ON p.song_id = s.id
-                   WHERE ps.profile_id = ? AND ps.in_library = 1""",
-                (self.backend, pid, pid),
-            ).fetchall()
+            rows = self.db.conn.execute(query, args).fetchall()
+            tags = self._tags_by_song(self.db.conn, pid)
         return [
             Candidate(
                 row["id"],
@@ -1548,6 +2111,7 @@ class Library:
                 row["completed"],
                 row["last_played"],
                 row["skipped"],
+                frozenset(tags.get(row["id"], ())),
             )
             for row in rows
             if row["uri"]
@@ -1684,6 +2248,8 @@ class Library:
                    ORDER BY s.artists, s.title, s.id""",
                 (pid,),
             ).fetchall()
+            names = self._tag_names(conn, pid)
+            tags = self._tags_by_song(conn, pid)
         result = []
         for song in songs:
             played = plays.get(song["id"])
@@ -1706,6 +2272,7 @@ class Library:
                     "plays": played["plays"] if played else 0,
                     "completed_plays": (played["completed"] or 0) if played else 0,
                     "last_played": played["last_played"] if played else None,
+                    "tags": [names[tag] for tag in tags.get(song["id"], []) if tag in names],
                 }
             )
         return result
@@ -1750,7 +2317,7 @@ class Library:
                         {"AND ps.favorite = 1" if favorite else ""} ORDER BY s.title_key, s.artist_key LIMIT ? OFFSET ?""",
                     (self.backend, *args, limit, offset),
                 ).fetchall()
-                return [_own_track(row) for row in rows if row["play_uri"]]
+                return self._with_tags(conn, pid, [_own_track(row) for row in rows if row["play_uri"]])
             if media_type == "album":
                 rows = conn.execute(
                     f"""SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, MIN(s.album) AS album,
@@ -1783,6 +2350,8 @@ class Library:
             condition, args = f"s.album_key = ? AND {_FIRST_ARTIST_KEY} = ?", [key[0], key[1]]
         elif media_type == "artist" and isinstance(key, str):
             condition, args = f"{_FIRST_ARTIST_KEY} = ?", [key]
+        elif media_type == "tag" and isinstance(key, int) and not isinstance(key, bool):
+            return {"tracks": self._tag_tracks(key, pid)}
         else:
             return {"tracks": []}
         with self.db.lock:
@@ -1791,10 +2360,11 @@ class Library:
                 f"""SELECT s.*, ps.rating AS p_rating, ps.favorite AS p_favorite, {_PLAY_URI} AS play_uri
                     FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
                     WHERE ps.profile_id = ? AND ps.in_library = 1 AND {condition}
-                    ORDER BY s.album_key, s.id""",
+                    ORDER BY {"s.title_key, s.artist_key" if media_type == "tag" else "s.album_key, s.id"}""",
                 (self.backend, pid, *args),
             ).fetchall()
-            found: dict[str, list[dict[str, Any]]] = {"tracks": [_own_track(row) for row in rows if row["play_uri"]]}
+            tracks = self._with_tags(conn, pid, [_own_track(row) for row in rows if row["play_uri"]])
+            found: dict[str, list[dict[str, Any]]] = {"tracks": tracks}
             if media_type == "artist":
                 albums = conn.execute(
                     f"""SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, MIN(s.album) AS album,
@@ -1806,6 +2376,64 @@ class Library:
                 ).fetchall()
                 found["albums"] = [_own_album(row) for row in albums]
         return found
+
+    def _tag_tracks(self, tag_id: int, pid: int) -> list[dict[str, Any]]:
+        """The songs of a tag: of an own one those in the library, of a shared one all, whoever tagged them."""
+        with self.db.lock:
+            conn = self.db.conn
+            tag = conn.execute(f"SELECT * FROM tags t WHERE t.id = ? AND {_VISIBLE}", (tag_id, pid)).fetchone()
+            if tag is None:
+                return []
+            rows = conn.execute(
+                f"""SELECT s.*, ps.rating AS p_rating, COALESCE(ps.favorite, 0) AS p_favorite,
+                    COALESCE(ps.in_library, 0) AS p_library, {_PLAY_URI} AS play_uri
+                    FROM song_tags st JOIN songs s ON s.id = st.song_id
+                    LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
+                    WHERE st.tag_id = ? {"" if tag["shared"] else "AND ps.in_library = 1"}
+                    ORDER BY s.title_key, s.artist_key""",
+                (self.backend, pid, tag_id),
+            ).fetchall()
+            tracks = []
+            for row in rows:
+                if not row["play_uri"]:
+                    continue
+                track = _own_track(row)
+                track["in_library"] = bool(row["p_library"])
+                tracks.append(track)
+            return self._with_tags(conn, pid, tracks)
+
+    def _with_tags(self, conn: sqlite3.Connection, pid: int, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        tags = self._tags_by_song(conn, pid, [track["song_id"] for track in tracks])
+        for track in tracks:
+            track["tags"] = tags.get(track["song_id"], [])
+        return tracks
+
+    def tag_items(self, profile: int | None = None) -> list[dict[str, Any]]:
+        """A profile's tags as entries of a list, to open like a playlist."""
+        return [
+            {
+                "media_type": "tag",
+                "uri": own_uri("tag", str(tag["id"])),
+                "item_id": str(tag["id"]),
+                "provider": OWN_PROVIDER,
+                "title": tag["name"],
+                "color": tag["color"],
+                "songs": tag["songs"],
+                "shared": tag["shared"],
+                "own": tag["own"],
+                "owner_name": tag["owner_name"],
+                "version": "",
+                "artists": [],
+                "album": "",
+                "duration": 0,
+                "year": None,
+                "owner": "",
+                "image": None,
+                "favorite": False,
+                "in_library": True,
+            }
+            for tag in self.tags(profile)
+        ]
 
     def songs_of(self, uri: str, profile: int | None = None) -> list[int]:
         """The songs behind an address of Mixtape's own: an album or artist of a profile's library, or a list."""
@@ -1997,6 +2625,17 @@ OWN_PROVIDER = "mixtape"  # albums and artists of a library that lives in Mixtap
 # Where an added date comes from, the better first
 _SOURCE_RANK = {SOURCE_IMPORT: 3, SOURCE_BACKEND: 2, SOURCE_SEEN: 1}
 
+# Tags a profile can use: its own and the shared ones (needs t. and the profile as argument)
+_VISIBLE = "(t.profile_id = ? OR t.shared = 1)"
+
+_FORMER_ORDER = {
+    "removed": "ps.removed_at IS NULL, ps.removed_at DESC, s.title_key",
+    "added": "ps.added_at IS NULL, ps.added_at DESC, s.title_key",
+    "rating": "ps.rating IS NULL, ps.rating DESC, ps.favorite DESC, s.title_key",
+    "plays": "plays DESC, s.title_key",
+    "title": "s.title_key, s.artist_key, s.id",
+}
+
 # Songs the backend no longer has, with something of the main profile worth keeping (needs s. and ps.)
 _UNLINKED = "(s.in_library = 0 AND (ps.rating IS NOT NULL OR ps.favorite = 1 OR ps.added_source = 'apple'))"
 
@@ -2110,6 +2749,19 @@ def _own_artist(row: sqlite3.Row) -> dict[str, Any]:
         "image": row["image"],
         "favorite": False,
         "in_library": True,
+    }
+
+
+def _tag_dict(row: sqlite3.Row, pid: int) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "color": row["color"],
+        "shared": bool(row["shared"]),
+        "own": row["profile_id"] == pid,
+        "owner": row["profile_id"],
+        "owner_name": row["owner_name"] or "",
+        "songs": row["songs"],
     }
 
 

@@ -17,6 +17,7 @@ import "./mix";
 import "./rating";
 import type { RateDetail } from "./rating";
 import "./settings";
+import { tagColor, tagDots, tagStyles, tagsOf, type TagsDetail } from "./tags";
 import "./swipe";
 import type { LongPressDetail, MixtapeSwipe, SwipeAction, SwipeDetail } from "./swipe";
 import { startDrag } from "./reorder";
@@ -120,6 +121,11 @@ export class MixtapePlayer extends LitElement {
   @state() private _accent: string | null = null;
   @state() private _playOverride: boolean | null = null;
   @state() private _songOverride: { uri: string; rating: number | null; favorite: boolean } | null = null;
+  /** The tags of the current song just given or taken, until the integration reports them. */
+  @state() private _songTags: { uri: string; tags: number[] } | null = null;
+  /** Picking queue rows to tag them or put them into a playlist, by queue item id. */
+  @state() private _qSelecting = false;
+  @state() private _qPicked: Set<string> = new Set();
   @state() private _volumeOverride: number | null = null;
   /** Narrow page: the stage folded to a bar because the content was scrolled. */
   @state() private _autoFolded = false;
@@ -191,7 +197,7 @@ export class MixtapePlayer extends LitElement {
   private _pauseTimer: number | undefined;
   private _pauseKey = "";
 
-  static override styles = [controls, motionStyles, playerStyles];
+  static override styles = [controls, motionStyles, tagStyles, playerStyles];
 
   // ------------------------------------------------------------- lifecycle
 
@@ -250,6 +256,12 @@ export class MixtapePlayer extends LitElement {
     const take = () => {
       this._snapshot = store.snapshot;
       this._error = store.error;
+      // Tags shown ahead of the integration step back once it reports them, or the song is gone
+      const shown = this._songTags;
+      if (shown) {
+        const reported = store.snapshot?.players.find((player) => player.song?.uri === shown.uri)?.song?.tags;
+        if (!reported || (reported.length === shown.tags.length && reported.every((id) => shown.tags.includes(id)))) this._songTags = null;
+      }
     };
     this._unsubscribe = store.subscribe(take);
     take();
@@ -274,6 +286,7 @@ export class MixtapePlayer extends LitElement {
     if (this.tab === "library") this._libraryUsed = true;
     if (changed.has("config") || changed.has("dialog")) this._measure(this.getBoundingClientRect().width);
     if (changed.has("tab")) {
+      if (this.tab !== "queue") this._endQueueSelect();
       const old = changed.get("tab") as Tab | undefined;
       if (old) {
         // The new tab slides in from the side it lies on; each tab keeps its own scroll position
@@ -649,6 +662,7 @@ export class MixtapePlayer extends LitElement {
       style=${this._accent ? `--mx-accent:${this._accent}` : ""}
       @mx-toast=${this._onToast}
       @mx-sheet=${(event: CustomEvent<Sheet>) => this._openSheet(event.detail)}
+      @mx-tags=${(event: CustomEvent<TagsDetail>) => this._onTags(event.detail)}
       @mx-queued=${() => this._bumpQueue()}
     >
       <div class="backdrop" style=${picture ? `background-image:url('${picture}')` : ""}></div>
@@ -796,6 +810,7 @@ export class MixtapePlayer extends LitElement {
                   ${icon("sleep")}<span><cloudless-mixtape-countdown .until=${player.sleep_until}></cloudless-mixtape-countdown></span>
                 </button>`
               : nothing}
+            ${song ? this._renderSongTags(t, song) : nothing}
           </div>
         </div>
         ${topActions}
@@ -984,12 +999,63 @@ export class MixtapePlayer extends LitElement {
         (entry) => this._rowKey(entry),
         (entry, index) => this._renderRow(t, entry.item, true, index, entry.ghost),
       );
-    if (!player.rotation) return html`<div class="queue">${rows(entries)}${more}</div>`;
+    const tools = html`<div class="q-tools">
+      <button class="pill ${this._qSelecting ? "on" : "quiet"}" aria-pressed=${this._qSelecting ? "true" : "false"} @click=${this._toggleQueueSelect}>
+        ${icon("select")}<span>${t("select")}</span>
+      </button>
+    </div>`;
+    const bar = html`<cloudless-mixtape-fold class="select-fold" .open=${this._qSelecting} .content=${() => this._renderQueueSelectBar(t)}></cloudless-mixtape-fold>`;
+    if (!player.rotation) return html`${tools}<div class="queue">${rows(entries)}${more}</div>${bar}`;
     const yours = entries.filter((entry) => !entry.item.auto);
     const auto = entries.filter((entry) => entry.item.auto);
-    return html`<div class="queue">
-      ${yours.length ? html`<h3 class="yours">${t("queue_yours")}</h3>${rows(yours)}` : nothing}
-      ${auto.length ? html`<h3>${t("queue_auto")}</h3>${rows(auto)}` : nothing} ${more}
+    return html`${tools}<div class="queue">
+        ${yours.length ? html`<h3 class="yours">${t("queue_yours")}</h3>${rows(yours)}` : nothing}
+        ${auto.length ? html`<h3>${t("queue_auto")}</h3>${rows(auto)}` : nothing} ${more}
+      </div>
+      ${bar}`;
+  }
+
+  private _toggleQueueSelect(): void {
+    if (this._qSelecting) this._endQueueSelect();
+    else {
+      this._qSelecting = true;
+      this._selected = null;
+    }
+  }
+
+  private _endQueueSelect(): void {
+    if (!this._qSelecting && !this._qPicked.size) return;
+    this._qSelecting = false;
+    this._qPicked = new Set();
+  }
+
+  private _pickQueued(item: QueueItem): void {
+    const picked = new Set(this._qPicked);
+    if (picked.has(item.item_id)) picked.delete(item.item_id);
+    else picked.add(item.item_id);
+    this._qPicked = picked;
+  }
+
+  private _renderQueueSelectBar(t: Translate): TemplateResult {
+    const items = (this._queue?.items ?? []).filter((item) => !this._ghosts.has(item.item_id));
+    const picked = items.filter((item) => this._qPicked.has(item.item_id));
+    const uris = [...new Set(picked.map((item) => item.uri).filter(Boolean))];
+    const all = items.length > 0 && picked.length === items.length;
+    const none = !picked.length;
+    return html`<div class="select-bar" role="toolbar" aria-label=${t("select")}>
+      <span class="sel-count">${none ? t("select_hint") : t("selected_n", { n: picked.length })}</span>
+      <div class="chips">
+        <button class="pill primary" ?disabled=${none} @click=${() => this._openSheet({ kind: "tags", title: t("tags_n_songs", { n: picked.length }), target: { uris } })}>
+          ${icon("tag")}<span>${t("tags_menu")}</span>
+        </button>
+        <button class="pill" ?disabled=${none} @click=${() => this._openSheet({ kind: "playlists", uris, title: t("selected_n", { n: picked.length }) })}>
+          ${icon("playlistAdd")}<span>${t("add_playlist")}</span>
+        </button>
+        <button class="pill" ?disabled=${!items.length} @click=${() => (this._qPicked = all ? new Set() : new Set(items.map((item) => item.item_id)))}>
+          <span>${t(all ? "select_none" : "select_all")}</span>
+        </button>
+        <button class="pill quiet" @click=${() => this._endQueueSelect()}>${t("done")}</button>
+      </div>
     </div>`;
   }
 
@@ -1710,23 +1776,29 @@ export class MixtapePlayer extends LitElement {
       : item.favorite
         ? html`<span class="mark">${icon("heart")}</span>`
         : nothing;
+    const selecting = interactive && this._qSelecting;
+    const picked = selecting && this._qPicked.has(item.item_id);
     const main = html`<button
       class="q-main"
       ?disabled=${!!ghost}
-      aria-expanded=${interactive && !wide && !ghost ? (open ? "true" : "false") : nothing}
+      role=${selecting ? "checkbox" : nothing}
+      aria-checked=${selecting ? (picked ? "true" : "false") : nothing}
+      aria-expanded=${interactive && !wide && !ghost && !selecting ? (open ? "true" : "false") : nothing}
       @click=${() => {
         if (ghost) return;
         if (!interactive) this._open("queue");
+        else if (selecting) this._pickQueued(item);
         else if (wide) this._openSheet({ kind: "item", item: asMediaItem(item), queueItemId: item.item_id });
         else this._selected = open ? null : item.item_id;
       }}
     >
+        ${selecting && !ghost ? html`<span class="pick mx-fade-in" aria-hidden="true">${icon("check")}</span>` : nothing}
         ${item.image ? html`<img class="q-art" src=${item.image} alt="" loading="lazy" draggable="false" />` : html`<span class="q-art">${icon("music")}</span>`}
         <span class="q-text">
           <span class="q-title">${item.title}</span>
           <span class="q-artist">${item.artists.join(", ")}</span>
         </span>
-        ${mark}
+        ${tagDots(item.tags, this._snapshot?.tags)} ${mark}
         <span class="q-time">${item.duration ? fmtTime(item.duration) : ""}</span>
     </button>`;
     if (!interactive) return html`<div class="q-row mx-row-in" style="--i:${index}" data-flip=${item.item_id}>${main}</div>`;
@@ -1742,16 +1814,16 @@ export class MixtapePlayer extends LitElement {
       ${icon("more")}
     </button>`;
     return html`<cloudless-mixtape-swipe
-      class="q-row mx-row-in ${open ? "open" : ""}"
+      class="q-row mx-row-in ${open && !selecting ? "open" : ""} ${picked ? "picked" : ""}"
       style="--i:${index}"
       data-flip=${this._aliases.get(item.item_id) ?? item.item_id}
       data-item=${item.item_id}
-      ?disabled=${!!ghost}
+      ?disabled=${!!ghost || selecting}
       .removed=${removed}
       .removedText=${t("removed_mark")}
       .undoText=${t("undo")}
       .undoable=${!!ghost?.undo}
-      .longPress=${!ghost}
+      .longPress=${!ghost && !selecting}
       .start=${swipe.start}
       .end=${swipe.end}
       @mx-swipe=${(event: CustomEvent<SwipeDetail>) =>
@@ -1761,7 +1833,7 @@ export class MixtapePlayer extends LitElement {
     >
       <div class="q-line">
         ${main}
-        ${wide && !ghost
+        ${wide && !ghost && !selecting
           ? html`<span class="q-inline">
               <button class="btn small" aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._queueAction("next", item)}>
                 ${icon("playNext")}
@@ -1770,7 +1842,7 @@ export class MixtapePlayer extends LitElement {
               ${rateable ? this._rateButton(t, item, true) : nothing} ${more}
             </span>`
           : nothing}
-        ${ghost
+        ${ghost || selecting
           ? nothing
           : html`<span
               class="q-grip"
@@ -1783,7 +1855,7 @@ export class MixtapePlayer extends LitElement {
               ${icon("drag")}
             </span>`}
       </div>
-      ${wide || ghost
+      ${wide || ghost || selecting
         ? nothing
         : html`<cloudless-mixtape-fold
             data-noswipe
@@ -1816,6 +1888,7 @@ export class MixtapePlayer extends LitElement {
       image: item.image,
       rating: item.rating,
       favorite: item.favorite,
+      tags: item.tags,
     };
     const label = t("rate_song", { title: item.title });
     const open = () => this._openSheet({ kind: "rate", target });
@@ -1858,7 +1931,49 @@ export class MixtapePlayer extends LitElement {
     const song = player?.song;
     if (!song || !this._snapshot) return null;
     const override = this._songOverride;
-    return override && override.uri === song.uri ? { ...song, rating: override.rating, favorite: override.favorite } : song;
+    const rated = override && override.uri === song.uri ? { ...song, rating: override.rating, favorite: override.favorite } : song;
+    const tags = this._songTags;
+    return tags && tags.uri === song.uri ? { ...rated, tags: tags.tags } : rated;
+  }
+
+  /** The tags of the current song, small under its title; a tap changes them. */
+  private _renderSongTags(t: Translate, song: { song_id: number | null; uri: string; title: string; tags?: number[] }): TemplateResult | typeof nothing {
+    const tags = tagsOf(song.tags, this._snapshot?.tags);
+    if (!tags.length) return nothing;
+    const open = () => this._openSheet({ kind: "tags", title: t("tags_for", { title: song.title }), target: this._songTarget(song), known: song.tags });
+    const shown = tags.slice(0, 3);
+    return html`${shown.map(
+      (tag) => html`<button class="chip tag-mark mx-fade-in" style="--tag:${tagColor(tag.color)}" title=${t("tags_menu")} @click=${open}>
+        <i class="dot"></i>${tag.shared ? icon("people") : nothing}<span>${tag.name}</span>
+      </button>`,
+    )}${tags.length > shown.length
+      ? html`<button class="chip tag-mark" title=${tags.slice(3).map((tag) => tag.name).join(", ")} @click=${open}><span>+${tags.length - shown.length}</span></button>`
+      : nothing}`;
+  }
+
+  /** How the integration finds a song: by its id when known, else by its address. */
+  private _songTarget(song: { song_id?: number | null; uri: string }): { song_ids?: number[]; uris?: string[] } {
+    return song.song_id ? { song_ids: [song.song_id] } : { uris: [song.uri] };
+  }
+
+  /** Tags were given or taken somewhere: every row and window showing those songs follows. */
+  private _onTags(detail: TagsDetail): void {
+    const uris = new Set(detail.target.uris ?? []);
+    const ids = new Set(detail.target.song_ids ?? []);
+    const hits = (entry: { uri: string; song_id?: number | null }) => uris.has(entry.uri) || (!!entry.song_id && ids.has(entry.song_id));
+    const apply = (tags: number[] | undefined) => {
+      const next = new Set((tags ?? []).filter((id) => !detail.remove.includes(id)));
+      detail.add.forEach((id) => next.add(id));
+      return [...next];
+    };
+    if (this._queue) {
+      this._queue = { ...this._queue, items: this._queue.items.map((item) => (hits(item) ? { ...item, tags: apply(item.tags) } : item)) };
+    }
+    const sheet = this._sheet;
+    if (sheet?.kind === "rate" && hits(sheet.target)) this._sheet = { kind: "rate", target: { ...sheet.target, tags: apply(sheet.target.tags) } };
+    const song = this._currentSong(this._player);
+    if (song && hits(song)) this._songTags = { uri: song.uri, tags: apply(song.tags) };
+    (this._library() as (HTMLElement & { patchTags?(detail: TagsDetail): void }) | null)?.patchTags?.(detail);
   }
 
   private _media(service: string, data: Record<string, unknown> = {}): void {
@@ -2514,7 +2629,23 @@ export class MixtapePlayer extends LitElement {
                 this._rate(event.detail, target.song_id ? { song_id: target.song_id } : { uri: target.uri }, target, false)}
             ></cloudless-mixtape-rating>`
           : nothing}
+        <cloudless-mixtape-tag-picker
+          class="rate-tags"
+          .hass=${this._hass}
+          .tags=${this._snapshot?.tags ?? []}
+          .target=${this._songTarget(target)}
+          .known=${target.tags}
+        ></cloudless-mixtape-tag-picker>
       </div>`;
+    } else if (sheet.kind === "tags") {
+      title = t("tags");
+      body = html`<p class="sub">${sheet.title}</p>
+        <cloudless-mixtape-tag-picker
+          .hass=${this._hass}
+          .tags=${this._snapshot?.tags ?? []}
+          .target=${sheet.target}
+          .known=${sheet.known}
+        ></cloudless-mixtape-tag-picker>`;
     } else if (sheet.kind === "item") {
       const item = sheet.item;
       const queued = this._queue?.items.find((entry) => entry.item_id === sheet.queueItemId);
@@ -2533,7 +2664,7 @@ export class MixtapePlayer extends LitElement {
                 <button class="sheet-item" @click=${() => this._queueUri(item, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
                 <button class="sheet-item" @click=${() => this._queueUri(item, "end")}>${icon("addEnd")}<span>${t("add_end")}</span></button>`
             : nothing}
-        ${!item.in_library
+        ${!item.in_library && item.media_type !== "tag"
           ? html`<button class="sheet-item" @click=${() => this._addToLibrary(item.uri, item.title)}>${icon("libAdd")}<span>${t("add_library")}</span></button>`
           : nothing}
         ${item.media_type === "track"
@@ -2541,6 +2672,18 @@ export class MixtapePlayer extends LitElement {
               ${icon("queue")}<span>${t("add_playlist")}</span>
             </button>`
           : nothing}
+        <button
+          class="sheet-item"
+          @click=${() =>
+            this._openSheet({
+              kind: "tags",
+              title: t("tags_for", { title: item.title }),
+              target: item.media_type === "track" ? this._songTarget(item) : { uris: [item.uri] },
+              known: item.media_type === "track" ? item.tags : undefined,
+            })}
+        >
+          ${icon("tag")}<span>${t(item.media_type === "track" ? "tags_menu" : "tags_all_songs")}</span>
+        </button>
         <button class="sheet-item" @click=${() => this._openSheet({ kind: "device", uri: item.uri, title: item.title })}>
           ${icon("speakers")}<span>${t("play_on")}</span>
         </button>
@@ -2604,8 +2747,14 @@ export class MixtapePlayer extends LitElement {
         : nothing}
       ${song?.uri
         ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "playlists", uris: [song.uri], title })}>
-            ${icon("queue")}<span>${t("add_playlist")}</span>
-          </button>`
+              ${icon("queue")}<span>${t("add_playlist")}</span>
+            </button>
+            <button
+              class="sheet-item"
+              @click=${() => this._openSheet({ kind: "tags", title: t("tags_for", { title }), target: this._songTarget(song), known: song.tags })}
+            >
+              ${icon("tag")}<span>${t("tags_menu")}</span>
+            </button>`
         : nothing}
       ${features & FEATURE_SHUFFLE && !player?.rotation
         ? html`<button
@@ -2868,6 +3017,7 @@ function asMediaItem(item: QueueItem): MediaItem {
     in_library: item.in_library,
     song_id: item.song_id,
     rating: item.rating,
+    tags: item.tags,
   };
 }
 

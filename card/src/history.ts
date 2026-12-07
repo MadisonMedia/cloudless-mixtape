@@ -18,7 +18,7 @@ const STORE_VIEW = "cloudless_mixtape_stats_view";
 
 type Range = "today" | "week" | "month" | "all";
 const RANGES: Range[] = ["today", "week", "month", "all"];
-const KINDS = ["rating", "library", "preset", "setting", "playlist", "link", "profile", "undo"] as const;
+const KINDS = ["rating", "library", "tag", "preset", "setting", "playlist", "link", "profile", "purge", "undo"] as const;
 const ORIGINS = ["card", "voice", "action", "automation", "sync", "system", "undo", "legacy"] as const;
 
 const KIND_ICONS: Record<string, IconName> = {
@@ -29,6 +29,8 @@ const KIND_ICONS: Record<string, IconName> = {
   playlist: "playlistAdd",
   link: "link",
   profile: "account",
+  tag: "tag",
+  purge: "trash",
   undo: "undo",
 };
 
@@ -417,7 +419,8 @@ export class MixtapeHistory extends LitElement {
   private _renderEntry(t: Translate, entry: Change): TemplateResult {
     const open = this._open.get(entry.id);
     const undone = !!entry.undone_by;
-    const undoable = !undone && entry.kind !== "link" && !(entry.kind === "profile" && (entry.old === null || entry.new === null));
+    const undoable =
+      !undone && entry.kind !== "link" && entry.kind !== "purge" && !(entry.kind === "profile" && (entry.old === null || entry.new === null));
     const time = new Date(entry.at * 1000).toLocaleTimeString(this.hass?.language, { hour: "2-digit", minute: "2-digit" });
     const who = entry.user_name || t(`origin_${entry.origin}` as Key);
     const where = this._everybody && entry.profile_name ? ` · ${entry.profile_name}` : "";
@@ -465,6 +468,7 @@ export class MixtapeHistory extends LitElement {
   private _what(t: Translate, entry: Change): string {
     if (entry.kind === "undo") return t("undo_entry", { n: entry.label || "0" });
     if (entry.kind === "setting") return t("kind_setting");
+    if (entry.kind === "purge") return t("purge_entry", { n: entry.new?.songs ?? entry.new?.deleted ?? entry.parts ?? 0 });
     if (entry.kind === "library" && entry.subject.startsWith("profile:")) {
       return entry.new?.copied_from !== undefined ? t("library_copied", { name: entry.label }) : t("kind_library");
     }
@@ -498,11 +502,39 @@ export class MixtapeHistory extends LitElement {
         if (entry.old === null) return t("profile_created");
         if (entry.new === null) return t("profile_deleted");
         return `${old.name ?? ""} → ${now.name ?? ""}`;
+      case "tag":
+        return this._tagChange(t, entry);
+      case "purge":
+        return t("not_undoable");
       case "undo":
         return "";
       default:
         return "";
     }
+  }
+
+  /** A tag made, renamed or deleted; or the tags of a song, or of many songs at once. */
+  private _tagChange(t: Translate, entry: Change): string {
+    const old = entry.old ?? {};
+    const now = entry.new ?? {};
+    if (entry.subject.startsWith("tag:")) {
+      if (entry.old === null) return t("tag_entry_created");
+      if (entry.new === null) return t("tag_entry_deleted");
+      const parts: string[] = [];
+      if (old.name !== now.name) parts.push(`${old.name ?? ""} → ${now.name ?? ""}`);
+      if (old.color !== now.color && now.color) parts.push(t(`color_${now.color}` as Key));
+      if (old.shared !== now.shared && now.shared !== undefined) parts.push(now.shared ? t("tag_shared") : `${t("tag_shared")}: ${t("off")}`);
+      return parts.join(", ");
+    }
+    if (Array.isArray(old.tags) || Array.isArray(now.tags)) {
+      const before: string[] = (old.tags ?? []).map(String);
+      const after: string[] = (now.tags ?? []).map(String);
+      const added = after.filter((name) => !before.includes(name)).map((name) => `+${name}`);
+      const taken = before.filter((name) => !after.includes(name)).map((name) => `−${name}`);
+      return [...added, ...taken].join(" ") || "–";
+    }
+    const songs = now.songs ?? old.songs ?? entry.parts;
+    return songs ? t("tag_entry_songs", { n: songs }) : "";
   }
 
   private _rating(t: Translate, value: Record<string, any> | null): string {

@@ -1486,6 +1486,87 @@ export const playerStyles = css`
     animation: none;
     transform: scaleY(0.7);
   }
+  /* ---------- tags ---------- */
+  .chip.tag-mark {
+    gap: 6px;
+    padding: 0 10px;
+    font-weight: 550;
+  }
+  .chip.tag-mark .dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--tag);
+  }
+  .rate-tags {
+    justify-self: stretch;
+    margin-top: 6px;
+    text-align: left;
+  }
+  .rate-tags::part(chips) {
+    justify-content: center;
+  }
+
+  /* ---------- picking rows ---------- */
+  .q-tools {
+    display: flex;
+    justify-content: flex-end;
+    margin: -4px 0 4px;
+  }
+  .pick {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    border: 2px solid var(--mx-sub);
+    transition:
+      background-color 0.15s,
+      border-color 0.15s;
+  }
+  .pick .ic {
+    width: 16px;
+    height: 16px;
+    opacity: 0;
+    transform: scale(0.4);
+    transition:
+      opacity 0.15s,
+      transform 0.2s var(--mx-ease);
+  }
+  .q-row.picked {
+    --mx-swipe-bg: color-mix(in srgb, var(--mx-accent) 16%, transparent);
+  }
+  .q-row.picked .pick {
+    background: var(--mx-accent);
+    border-color: var(--mx-accent);
+    color: var(--mx-on-accent);
+  }
+  .q-row.picked .pick .ic {
+    opacity: 1;
+    transform: none;
+  }
+  .select-fold {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+  }
+  .select-bar {
+    display: grid;
+    gap: 8px;
+    margin: 12px -6px 0;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: rgba(34, 34, 42, 0.98);
+    border: 1px solid var(--mx-line);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    font-size: 14px;
+  }
+  .select-bar .sel-count {
+    font-weight: 650;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .eq i {
       animation: none;

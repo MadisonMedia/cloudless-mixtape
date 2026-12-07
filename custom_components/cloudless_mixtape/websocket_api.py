@@ -14,6 +14,7 @@ import voluptuous as vol
 
 from .const import DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
+from .core.library import FORMER_ALL, FORMER_NEVER, FORMER_REMOVED, FORMER_SORT_REMOVED, FORMER_SORTS
 from .core.models import ORIGIN_CARD, Actor
 from .manager import RADIO_MODES, RADIO_NEXT, SOURCE_CATALOG, SOURCE_LIBRARY, MixtapeError, MixtapeManager
 
@@ -520,7 +521,7 @@ async def ws_statistics(hass: HomeAssistant, connection: Any, msg: dict[str, Any
     return await manager.async_statistics(_pid(msg))
 
 
-_MEDIA_TYPE = vol.In(["track", "album", "artist", "playlist"])
+_MEDIA_TYPE = vol.In(["track", "album", "artist", "playlist", "tag"])
 
 
 @_command(
@@ -555,7 +556,7 @@ async def ws_library_search(hass: HomeAssistant, connection: Any, msg: dict[str,
 @_command(
     {
         vol.Required("type"): f"{DOMAIN}/library/open",
-        vol.Required("media_type"): vol.In(["album", "artist", "playlist"]),
+        vol.Required("media_type"): vol.In(["album", "artist", "playlist", "tag"]),
         vol.Required("item_id"): str,
         vol.Required("provider"): str,
     }
@@ -568,6 +569,101 @@ async def ws_library_open(hass: HomeAssistant, connection: Any, msg: dict[str, A
 @_command({vol.Required("type"): f"{DOMAIN}/genres"})
 async def ws_genres(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     return await manager.async_genres(_pid(msg))
+
+
+# ---------------------------------------------------------------------- tags
+
+_SONGS = {
+    vol.Optional("song_ids", default=list): [int],
+    vol.Optional("uris", default=list): vol.All([str], vol.Length(max=500)),
+}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/tags"})
+async def ws_tags(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The tags a person can use: their own and the shared ones."""
+    return await manager.async_tags(_pid(msg))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/tags/save",
+        vol.Optional("tag_id"): int,
+        vol.Required("name"): vol.All(str, vol.Length(min=1, max=200)),
+        vol.Optional("color", default=""): str,
+        vol.Optional("shared"): bool,
+    }
+)
+async def ws_tags_save(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_save_tag(msg["name"], msg["color"], msg.get("tag_id"), msg["_actor"], msg.get("shared"))
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/tags/delete", vol.Required("tag_id"): int})
+async def ws_tags_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_delete_tag(msg["tag_id"], msg["_actor"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/tags/state", **_SONGS})
+async def ws_tags_state(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """How many of some songs carry each tag: tracks, or the songs of albums, playlists and artists."""
+    return await manager.async_tag_state(msg["uris"], msg["song_ids"], _pid(msg))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/tags/set",
+        **_SONGS,
+        vol.Optional("add", default=list): [int],
+        vol.Optional("remove", default=list): [int],
+    }
+)
+async def ws_tags_set(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_set_tags(msg["uris"], msg["song_ids"], msg["add"], msg["remove"], msg["_actor"])
+
+
+# ------------------------------------------------------------- former songs
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/former",
+        vol.Optional("sort", default=FORMER_SORT_REMOVED): vol.In(FORMER_SORTS),
+        vol.Optional("filter", default=FORMER_ALL): vol.In([FORMER_ALL, FORMER_REMOVED, FORMER_NEVER]),
+        vol.Optional("search"): vol.All(str, vol.Length(max=200)),
+        vol.Optional("rated", default=False): bool,
+        vol.Optional("limit", default=50): vol.All(int, vol.Range(min=1, max=200)),
+        vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
+    }
+)
+async def ws_former(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Songs a person knows that are not in their library: the removed ones and others they rated or tagged."""
+    return await manager.async_former(
+        _pid(msg), msg["sort"], msg["filter"], msg.get("search"), msg["rated"], msg["limit"], msg["offset"]
+    )
+
+
+@_command(
+    {vol.Required("type"): f"{DOMAIN}/former/restore", vol.Required("song_ids"): vol.All([int], vol.Length(min=1))}
+)
+async def ws_former_restore(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_former_restore(msg["song_ids"], msg["_actor"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/former/delete",
+        vol.Exclusive("song_ids", "which"): [int],
+        vol.Exclusive("removed_days", "which"): vol.All(int, vol.Range(min=0, max=36500)),
+        vol.Optional("preview", default=False): bool,
+    }
+)
+async def ws_former_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Forget former songs for good: some by id, or those removed more than some days ago (0: all of the list)."""
+    if "song_ids" not in msg and "removed_days" not in msg:
+        raise MixtapeError("no_target")
+    return await manager.async_former_delete(
+        msg.get("song_ids"), msg.get("removed_days"), msg["preview"], msg["_actor"]
+    )
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/unlinked"})
@@ -798,5 +894,13 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_export,
         ws_genres,
         ws_unlinked,
+        ws_tags,
+        ws_tags_save,
+        ws_tags_delete,
+        ws_tags_state,
+        ws_tags_set,
+        ws_former,
+        ws_former_restore,
+        ws_former_delete,
     ):
         websocket_api.async_register_command(hass, command)
