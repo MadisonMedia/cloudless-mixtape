@@ -26,6 +26,7 @@ export class MixtapeSettings extends LitElement {
   @state() private _name: string | null = null;
   @state() private _copySource: number | null = null;
   @state() private _deleting: ProfileInfo | null = null;
+  @state() private _signingOut = false;
   private _stopPrefs?: () => void;
   private _profilesFor: string | null = null;
 
@@ -125,7 +126,7 @@ export class MixtapeSettings extends LitElement {
     const changed = JSON.stringify(draft) !== JSON.stringify(current);
     const profile = this.snapshot?.profile;
     return html`
-      ${this._renderPrefs(t)} ${this._renderProfile(t)}
+      ${this._renderApp(t)} ${this._renderPrefs(t)} ${this._renderProfile(t)}
       <div class="group">
         <h3>${t("rating_mode")}</h3>
         <div class="row">
@@ -203,6 +204,39 @@ export class MixtapeSettings extends LitElement {
       ${admin ? this._renderToken(t) : nothing} ${admin ? this._renderAdmin(t) : nothing}
     `;
   }
+
+  /** Inside the Mixtape app: who is signed in on this phone, and signing out. */
+  private _renderApp(t: Translate) {
+    const app = this.hass?.mixtape_app;
+    if (!app) return nothing;
+    return html`<div class="group">
+      <h3>${t("app_title")}</h3>
+      <div class="row"><span>${t("app_signed_in")}</span><span>${app.user ?? "?"}</span></div>
+      <div class="row"><span>${t("app_server")}</span><span>${app.ha_url.replace(/^https?:\/\//, "")}</span></div>
+      <div class="row"><span>${t("app_device")}</span><span>${app.device_name}</span></div>
+      <cloudless-mixtape-fold
+        .open=${this._signingOut}
+        .content=${() => html`<div class="group-inner">
+          <p>${t("app_sign_out_question")}</p>
+          <div class="chips">
+            <button class="pill danger" ?disabled=${this._busy} @click=${this._signOut}>${t("app_sign_out")}</button>
+            <button class="pill quiet" @click=${() => (this._signingOut = false)}>${t("cancel")}</button>
+          </div>
+        </div>`}
+      ></cloudless-mixtape-fold>
+      ${this._signingOut ? nothing : html`<div class="chips"><button class="pill quiet" @click=${() => (this._signingOut = true)}>${t("app_sign_out")}</button></div>`}
+    </div>`;
+  }
+
+  private _signOut = async () => {
+    this._busy = true;
+    try {
+      await this.hass?.mixtape_app?.sign_out();
+    } finally {
+      this._busy = false;
+      this._signingOut = false;
+    }
+  };
 
   /** For admins: until when Mixtape's token for Music Assistant works. */
   private _renderToken(t: Translate) {
@@ -356,7 +390,7 @@ export class MixtapeSettings extends LitElement {
           )}
         </div>
       </div>
-      <div class="row">
+      <div class="row" ?hidden=${!!this.hass?.mixtape_app}>
         <span>${t("this_device_is")}</span>
         <select @change=${(event: Event) => setPref("device_player", (event.target as HTMLSelectElement).value || null)}>
           <option value="" ?selected=${!prefs.device_player}>${t("this_device_auto")}</option>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -114,3 +115,23 @@ async def test_register_needs_music_assistant(
     client = await hass_ws_client(hass)
     reply = await call(client, "app/register", device_id=PHONE, name="Pixel")
     assert reply["error"]["code"] == "backend_failed"
+
+
+async def test_an_app_finds_the_speaker_it_plays_on(
+    hass: HomeAssistant, mixtape, fake_ma: FakeMusicAssistant, hass_ws_client
+) -> None:
+    sendspin_id = "Vew0_f5na5dou2CqiDwSa7IqUneBKMHRvPguY49xKng"
+    fake_ma.answers["players/all"] = [
+        {"player_id": "up11111111", "output_protocols": [{"output_protocol_id": "someone-else"}]},
+        {"player_id": "up238922fe", "output_protocols": [{"output_protocol_id": sendspin_id, "name": "Sendspin"}]},
+    ]
+    er.async_get(hass).async_get_or_create(
+        "media_player", "music_assistant", "up238922fe", suggested_object_id="pixel_mixtape_app"
+    )
+    client = await hass_ws_client(hass)
+    reply = await call(client, "app/player", sendspin_id=sendspin_id)
+    assert reply["result"] == {"player_id": "up238922fe", "entity_id": "media_player.pixel_mixtape_app"}
+
+    # Before Music Assistant knows the client, there is no speaker yet
+    reply = await call(client, "app/player", sendspin_id="not-there-yet-123")
+    assert reply["success"] and reply["result"] is None

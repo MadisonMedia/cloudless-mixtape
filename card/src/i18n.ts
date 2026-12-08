@@ -565,6 +565,13 @@ const de = {
   token_valid_until: "Token gültig bis",
   token_soon: "Noch {n} Tage. Home Assistant zeigt unter Reparaturen eine Meldung, über die du den neuen Token einträgst.",
   token_expired: "Der Token ist abgelaufen. Home Assistant fragt nach einem neuen.",
+  this_phone: "Dieses Handy",
+  app_title: "App",
+  app_signed_in: "Angemeldet als",
+  app_server: "Home Assistant",
+  app_device: "Gerät",
+  app_sign_out: "Abmelden",
+  app_sign_out_question: "Abmelden? Home Assistant und Music Assistant sperren den Zugang dieses Handys. Danach meldest du dich neu an.",
 };
 
 export type Key = keyof typeof de;
@@ -1134,6 +1141,13 @@ const en: Record<Key, string> = {
   token_valid_until: "Token valid until",
   token_soon: "{n} days left. Home Assistant shows a notice under Repairs where you enter the new token.",
   token_expired: "The token has run out. Home Assistant asks for a new one.",
+  this_phone: "This phone",
+  app_title: "App",
+  app_signed_in: "Signed in as",
+  app_server: "Home Assistant",
+  app_device: "Device",
+  app_sign_out: "Sign out",
+  app_sign_out_question: "Sign out? Home Assistant and Music Assistant block this phone's access. Afterwards you sign in again.",
 };
 
 /** "about daily", "every ~3 weeks": how often something comes up, from the days between two times. */

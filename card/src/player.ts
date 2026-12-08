@@ -182,6 +182,10 @@ export class MixtapePlayer extends LitElement {
   private _listObserver?: ResizeObserver;
   private _observedList: Element | null = null;
 
+  /** Inside the Mixtape app: the phone's own media player, once Mixtape found it. */
+  @state() private _appEntity: string | null = null;
+  private _appKey = "";
+
   /** Another player this card controls for now, chosen in the devices tab. */
   @state() private _remote: string | null = null;
   @state() private _sheet: Sheet | null = null;
@@ -326,6 +330,38 @@ export class MixtapePlayer extends LitElement {
     this._watchScroll();
     this._hintUpdate();
     this._announceInterruption();
+    this._findAppPlayer();
+  }
+
+  /**
+   * Inside the Mixtape app the phone itself is the own device. Mixtape knows which media player
+   * belongs to the phone's Sendspin player; asked again when the players change, as the phone's
+   * player only shows up in Music Assistant once it connected.
+   */
+  private _findAppPlayer(): void {
+    const app = this._hass?.mixtape_app;
+    if (!app?.sendspin_id || !this._snapshot) return;
+    const key = [app.sendspin_id, ...this._snapshot.players.map((player) => `${player.player_id}=${player.entity_id}`)].join("|");
+    if (key === this._appKey) return;
+    this._appKey = key;
+    this._hass!.callWS<{ player_id: string; entity_id: string | null } | null>({
+      type: "cloudless_mixtape/app/player",
+      sendspin_id: app.sendspin_id,
+    }).then(
+      (found) => (this._appEntity = found?.entity_id ?? null),
+      (err) => console.warn("Mixtape: the phone's player is not known", err),
+    );
+  }
+
+  /** The device the card runs on: the phone inside the app, otherwise what the person chose. */
+  private get _deviceEntity(): string | null {
+    return this._hass?.mixtape_app ? this._appEntity : getPrefs().device_player;
+  }
+
+  /** A player's name; the phone is "This phone" inside the app. */
+  private _nameOf(entityId: string | null | undefined, fallback = ""): string {
+    if (entityId && this._hass?.mixtape_app && entityId === this._appEntity) return translator(this._hass)("this_phone");
+    return (entityId ? this._hass?.states[entityId]?.attributes.friendly_name : undefined) ?? fallback;
   }
 
   /** Right after something replaced the queue under a running Rotation: one message with an undo. */
@@ -536,7 +572,7 @@ export class MixtapePlayer extends LitElement {
           </button>`
       : html`<span class="fold-art">${icon("music")}</span>
           <span class="fold-text">
-            <span class="fold-title">${entity?.attributes.friendly_name ?? ""}</span>
+            <span class="fold-title">${this._nameOf(entity?.entity_id)}</span>
           </span>
           ${player
             ? html`<button
@@ -627,7 +663,7 @@ export class MixtapePlayer extends LitElement {
     const device = sensor ? this._hass?.states[sensor]?.attributes?.musicplayer_device : null;
     if (device) return device;
     if (this.config.fallback_entity) return this.config.fallback_entity;
-    const own = getPrefs().device_player;
+    const own = this._deviceEntity;
     if (own && (this._snapshot?.players ?? []).some((player) => player.entity_id === own)) return own;
     const players = (this._snapshot?.players ?? []).filter((player) => player.entity_id && player.available);
     const latched = players.find((player) => player.entity_id === this._latched);
@@ -786,7 +822,7 @@ export class MixtapePlayer extends LitElement {
             ? t("not_connected")
             : t("nothing_playing");
       return html`
-        <div class="top"><div class="meta"><div class="artist">${entity?.attributes.friendly_name ?? ""}</div></div>${topActions}</div>
+        <div class="top"><div class="meta"><div class="artist">${this._nameOf(entity?.entity_id)}</div></div>${topActions}</div>
         <div class="idle-box">
           ${icon("music", "idle-icon")}
           ${tier !== "mini" ? html`<div class="idle-text">${message}</div>` : nothing}
@@ -1149,14 +1185,14 @@ export class MixtapePlayer extends LitElement {
 
   private _renderDevices(t: Translate, current: PlayerState | undefined): TemplateResult {
     const hass = this._hass!;
-    const device = getPrefs().device_player;
+    const device = this._deviceEntity;
     const lite = this.config.effects === "lite";
     const order = { playing: 0, paused: 1 } as Record<string, number>;
     const all = (this._snapshot?.players ?? []).filter((player) => player.entity_id && hass.states[player.entity_id]);
     if (!all.length) return html`<p class="sub">${t("no_devices")}</p>`;
     const byId = new Map(all.map((player) => [player.entity_id!, player]));
     const entityOf = (player: PlayerState) => hass.states[player.entity_id!];
-    const nameOf = (player: PlayerState) => entityOf(player).attributes.friendly_name ?? player.name;
+    const nameOf = (player: PlayerState) => this._nameOf(player.entity_id, player.name);
     // HA knows first when a speaker comes or goes; Mixtape's own note can lag behind for a player in a group
     const reachableOf = (player: PlayerState) => {
       const state = entityOf(player)?.state;
@@ -1403,7 +1439,7 @@ export class MixtapePlayer extends LitElement {
       if (!kept) return nothing;
       const label = (id: string) => {
         const player = byId.get(id);
-        return player ? nameOf(player) : (hass.states[id]?.attributes.friendly_name ?? id);
+        return player ? nameOf(player) : this._nameOf(id, id);
       };
       const parts = [...active.added.map((id) => `+ ${label(id)}`), ...active.removed.map((id) => `− ${label(id)}`)];
       return html`<div class="group-change">
@@ -1433,7 +1469,7 @@ export class MixtapePlayer extends LitElement {
       return html`<div class="device-group here-block single ${current.entity_id === device ? "self" : ""}">
         ${head(current, null, true)}
         <div class="block-name">
-          ${icon(this._deviceIcon(current), "dev-ic")}${entity?.attributes.friendly_name ?? current.name}${reachable ? nothing : html` · ${t("state_off")}`}
+          ${icon(this._deviceIcon(current), "dev-ic")}${this._nameOf(current.entity_id, current.name)}${reachable ? nothing : html` · ${t("state_off")}`}
         </div>
         ${reachable && Number.isFinite(Number(entity?.attributes.volume_level)) ? html`<div class="hero-volume">${volumeOf(current)}</div>` : nothing}
       </div>`;
@@ -1718,7 +1754,7 @@ export class MixtapePlayer extends LitElement {
   }
 
   private _renderGroupMenu(t: Translate, group: SavedGroup): TemplateResult {
-    const names = group.members.map((id) => this._hass?.states[id]?.attributes.friendly_name ?? id).join(", ");
+    const names = group.members.map((id) => this._nameOf(id, id)).join(", ");
     const rename = async () => {
       const name = this._renameText.trim();
       if (!name || name === group.name) return;
@@ -1765,7 +1801,7 @@ export class MixtapePlayer extends LitElement {
                     this._editMembers = next;
                   }}
                 />
-                ${icon(this._deviceIcon(player), "dev-ic")}<span>${this._hass?.states[player.entity_id!]?.attributes.friendly_name ?? player.name}</span>
+                ${icon(this._deviceIcon(player), "dev-ic")}<span>${this._nameOf(player.entity_id, player.name)}</span>
               </label>`,
             )}
             <div class="group-name">
@@ -2673,7 +2709,7 @@ export class MixtapePlayer extends LitElement {
           ${others.map(
             (other) =>
               html`<div class="sheet-device">
-                <span>${this._hass?.states[other.entity_id!]?.attributes.friendly_name ?? other.name}</span>
+                <span>${this._nameOf(other.entity_id, other.name)}</span>
                 <span class="chips">
                   <button class="pill primary" @click=${() => this._playOn(other, sheet.uri, sheet.title, "play")}><span>${t("play_now")}</span></button>
                   <button class="pill" @click=${() => this._playOn(other, sheet.uri, sheet.title, "next")}><span>${t("play_next")}</span></button>

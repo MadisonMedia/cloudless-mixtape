@@ -932,6 +932,23 @@ async def ws_app_unregister(hass: HomeAssistant, connection: Any, msg: dict[str,
     return None
 
 
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/app/player",
+        vol.Required("sendspin_id"): vol.All(str, vol.Length(min=8, max=128)),
+    }
+)
+async def ws_app_player(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The speaker an app plays on itself: its player and media player, or nothing while unknown."""
+    try:
+        player_id = await manager.apps.player(manager.backend, msg["sendspin_id"])
+    except AppError as err:
+        raise MixtapeError(err.key, str(err)) from err
+    if player_id is None:
+        return None
+    return {"player_id": player_id, "entity_id": manager.entity_for_queue(player_id)}
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/app/devices"})
 async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """The devices with an app: one's own, for an admin everybody's."""
@@ -1019,6 +1036,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_follow_check,
         ws_app_register,
         ws_app_unregister,
+        ws_app_player,
         ws_app_devices,
     ):
         websocket_api.async_register_command(hass, command)

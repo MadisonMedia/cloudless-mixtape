@@ -27,6 +27,22 @@ export interface ActiveGroup {
   waiting: string[];
 }
 
+/**
+ * What the Mixtape app adds to `hass` when the card runs inside it. Its presence alone switches the
+ * card to the app mode; the card never guesses that from the surroundings.
+ */
+export interface MixtapeApp {
+  /** The Sendspin id of the phone's own player; null until the player has started once. */
+  sendspin_id: string | null;
+  /** The phone's name, as Music Assistant shows it in the token's name. */
+  device_name: string;
+  /** Who is signed in, and where. */
+  user: string | null;
+  ha_url: string;
+  /** Sign out: Mixtape and Home Assistant forget the phone's access. */
+  sign_out(): Promise<void>;
+}
+
 export interface Hass {
   states: Record<string, HassEntity>;
   /** The registries the frontend keeps: entity → device and area, device → model and area, area names. */
@@ -41,6 +57,8 @@ export interface Hass {
   callWS<T>(message: Record<string, unknown>): Promise<T>;
   callService(domain: string, service: string, data?: Record<string, unknown>): Promise<unknown>;
   hassUrl(path?: string): string;
+  /** Only inside the Mixtape app. */
+  mixtape_app?: MixtapeApp;
 }
 
 export type RatingMode = "heart" | "stars";

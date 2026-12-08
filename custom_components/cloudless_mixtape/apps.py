@@ -131,6 +131,15 @@ class AppAccess:
         del devices[device_id]
         await self._save()
 
+    async def player(self, backend: MusicAssistantBackend | None, sendspin_id: str) -> str | None:
+        """The Music Assistant player of an app's Sendspin client, once Music Assistant knows it."""
+        if backend is None:
+            raise AppError("backend_failed", "Not connected")
+        try:
+            return await backend.player_for_output(sendspin_id)
+        except BackendError as err:
+            raise AppError("backend_failed", str(err)) from err
+
     async def devices(self, user: User) -> list[dict[str, Any]]:
         """The person's devices, for an admin everybody's."""
         devices = await self._load()

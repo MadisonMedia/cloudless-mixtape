@@ -182,6 +182,21 @@ class MusicAssistantBackend:
                 return str(token), str(entry["token_id"]), _timestamp(entry.get("expires_at"))
         raise BackendError("The new token is not in the list of tokens")
 
+    async def player_for_output(self, output_id: str) -> str | None:
+        """The player that plays through a device's own output, like an app's Sendspin client.
+
+        Music Assistant wraps such a client in a player of its own with another id and names the
+        client among that player's output protocols.
+        """
+        players = [player for player in await self._command("players/all") or [] if isinstance(player, dict)]
+        for player in players:
+            for protocol in player.get("output_protocols") or []:
+                if isinstance(protocol, dict) and protocol.get("output_protocol_id") == output_id:
+                    return str(player["player_id"])
+        if any(player.get("player_id") == output_id for player in players):
+            return output_id
+        return None
+
     async def revoke_token(self, token_id: str) -> None:
         await self._command("auth/token/revoke", token_id=token_id)
 
