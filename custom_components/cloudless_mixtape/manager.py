@@ -27,6 +27,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
+from .apps import AppAccess
 from .const import (
     CONF_PRESET_PLAYLISTS,
     CONF_SYNC_INTERVAL,
@@ -177,6 +178,8 @@ class MixtapeManager:
         self._processing: set[str] = set()
         self.client: MAClient | None = None
         self.backend: MusicAssistantBackend | None = None
+        self.server_info: dict[str, Any] = {}  # what Music Assistant tells about itself when Mixtape signs in
+        self.apps = AppAccess(hass)
         self.stats = LibraryStats()
         self.last_sync: int | None = None
         self.connected = False
@@ -253,7 +256,7 @@ class MixtapeManager:
         while not self._stopping:
             client = MAClient(session, self.entry.data[CONF_URL], self.entry.data[CONF_TOKEN])
             try:
-                await client.connect()
+                self.server_info = await client.connect()
             except MAAuthError as err:
                 self._set_state(connected=False, error=str(err))
                 self.entry.async_start_reauth(self.hass)

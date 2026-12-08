@@ -163,6 +163,28 @@ class MusicAssistantBackend:
                 return _timestamp(entry.get("expires_at"))
         return None
 
+    async def find_or_create_user(self, username: str, display_name: str, password: str) -> str:
+        """The id of a user with normal rights, created when there is none by that name yet."""
+        for user in await self._command("auth/users") or []:
+            if isinstance(user, dict) and user.get("username") == username:
+                return str(user["user_id"])
+        user = await self._command(
+            "auth/user/create", username=username, password=password, role="user", display_name=display_name
+        )
+        return str(user["user_id"])
+
+    async def create_token(self, name: str, user_id: str) -> tuple[str, str, int | None]:
+        """A new long-lived token for the user: the token, its id and when it runs out."""
+        token = await self._command("auth/token/create", name=name, user_id=user_id)
+        wanted = hashlib.sha256(str(token).encode()).hexdigest()
+        for entry in await self._command("auth/tokens", user_id=user_id) or []:
+            if isinstance(entry, dict) and entry.get("token_hash") == wanted:
+                return str(token), str(entry["token_id"]), _timestamp(entry.get("expires_at"))
+        raise BackendError("The new token is not in the list of tokens")
+
+    async def revoke_token(self, token_id: str) -> None:
+        await self._command("auth/token/revoke", token_id=token_id)
+
     async def recommendations(self) -> list[dict[str, Any]]:
         """The rows of suggestions the backend and its providers offer, without their items."""
         rows = await self._command("music/recommendations") or []

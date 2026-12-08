@@ -58,6 +58,7 @@ The foundation. Not released yet.
 - Following artists: from an artist's view or menu, or automatically for artists with 2, 3 or 5 hearts. Mixtape looks for new albums and singles every day and tells each profile in a notification. Followed artists are listed in the settings.
 - Shuffle: albums, playlists, artists and tags play in a random order from their view or menu, without Music Assistant's own shuffle.
 - A visible "Add to library" button in the player for a song that is not in the library, for example from one of the provider's automatic playlists.
+- Access for the Mixtape app: an app signed in with Home Assistant gets a Music Assistant token for its own Sendspin player from Mixtape, with the addresses where it reaches Music Assistant. The tokens belong to a Music Assistant user "Mixtape App" with normal rights that Mixtape creates, one per device, renewed before they run out and revoked when the app signs out.
 
 ### Changed
 

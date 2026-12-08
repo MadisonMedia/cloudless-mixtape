@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from typing import Any
 from unittest.mock import patch
 
@@ -97,6 +98,7 @@ class FakeMusicAssistant:
         self.queue_items: dict[str, list[dict[str, Any]]] = {}
         self.answers: dict[str, Any] = {}  # canned results for other commands
         self.tokens: list[dict[str, Any]] = []  # what auth/tokens answers
+        self.users: list[dict[str, Any]] = [{"user_id": "admin1", "username": "matt", "role": "admin"}]
         self.sleep: dict[str, float] = {}
         self.playlists: dict[str, list[str]] = {}  # library playlist id -> track URIs
         self._next_item = 0
@@ -219,7 +221,14 @@ class FakeClient:
         if self.token != TOKEN:
             raise MAAuthError("Invalid or expired token")
         self.server.clients.append(self)
-        self.server_info = {"server_id": SERVER_ID, "server_version": "2.10.12", "schema_version": 32}
+        self.server_info = {
+            "server_id": SERVER_ID,
+            "server_version": "2.10.12",
+            "schema_version": 32,
+            "base_url": "https://music.example.org",
+            "internal_url": "http://192.168.1.2:8095",
+            "external_url": "https://music.example.org/",
+        }
         return self.server_info
 
     async def listen(self) -> None:
@@ -335,7 +344,28 @@ class FakeClient:
             uris[:] = [uri for i, uri in enumerate(uris) if i + 1 not in set(args["positions_to_remove"])]
             return None
         if command == "auth/tokens":
-            return server.tokens
+            return [token for token in server.tokens if token.get("user_id") == args.get("user_id")]
+        if command == "auth/users":
+            return server.users
+        if command == "auth/user/create":
+            user = {"user_id": f"u{len(server.users) + 1}", **args}
+            server.users.append(user)
+            return user
+        if command == "auth/token/create":
+            token = f"token-{len(server.tokens) + 1}"
+            server.tokens.append(
+                {
+                    "token_id": f"t{len(server.tokens) + 1}",
+                    "user_id": args["user_id"],
+                    "name": args["name"],
+                    "token_hash": hashlib.sha256(token.encode()).hexdigest(),
+                    "expires_at": "2027-12-08T21:00:00+00:00",
+                }
+            )
+            return token
+        if command == "auth/token/revoke":
+            server.tokens[:] = [token for token in server.tokens if token["token_id"] != args["token_id"]]
+            return None
         if command in (
             "music/recommendations",
             "music/recommendations/items",

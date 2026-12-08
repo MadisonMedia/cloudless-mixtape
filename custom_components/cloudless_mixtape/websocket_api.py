@@ -12,6 +12,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 import voluptuous as vol
 
+from .apps import AppError
 from .const import DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
 from .core.library import FORMER_ALL, FORMER_NEVER, FORMER_REMOVED, FORMER_SORT_REMOVED, FORMER_SORTS
@@ -901,6 +902,42 @@ async def ws_changes_days(hass: HomeAssistant, connection: Any, msg: dict[str, A
     return {"days": await manager.async_change_days(msg.get("days"))}
 
 
+_DEVICE_ID = vol.All(str, vol.Length(min=8, max=64))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/app/register",
+        vol.Required("device_id"): _DEVICE_ID,
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=64)),
+    }
+)
+async def ws_app_register(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """An app gets its Music Assistant token and where Sendspin is. Again before the token runs out."""
+    try:
+        return await manager.apps.register(
+            manager.backend, manager.server_info, connection.user, msg["device_id"], msg["name"]
+        )
+    except AppError as err:
+        raise MixtapeError(err.key, str(err)) from err
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/app/unregister", vol.Required("device_id"): _DEVICE_ID})
+async def ws_app_unregister(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Signing out of an app, or removing a device: its token stops working."""
+    try:
+        await manager.apps.unregister(manager.backend, connection.user, msg["device_id"])
+    except AppError as err:
+        raise MixtapeError(err.key, str(err)) from err
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/app/devices"})
+async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The devices with an app: one's own, for an admin everybody's."""
+    return await manager.apps.devices(connection.user)
+
+
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
     for command in (
@@ -980,5 +1017,8 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_follow_state,
         ws_follow_settings,
         ws_follow_check,
+        ws_app_register,
+        ws_app_unregister,
+        ws_app_devices,
     ):
         websocket_api.async_register_command(hass, command)
