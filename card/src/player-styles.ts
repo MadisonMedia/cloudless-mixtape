@@ -15,6 +15,11 @@ export const playerStyles = css`
   }
   .root {
     position: relative;
+    /* Room for the phone's status and gesture bars inside the Mixtape app: the backdrop shows
+       behind them, the controls stay clear of them. Unset everywhere else. */
+    box-sizing: border-box;
+    padding-top: var(--mixtape-inset-top, 0px);
+    padding-bottom: var(--mixtape-inset-bottom, 0px);
     overflow: hidden;
     /* clip, not hidden: nothing may scroll the blurred backdrop into view */
     overflow: clip;

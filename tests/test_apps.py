@@ -130,7 +130,19 @@ async def test_an_app_finds_the_speaker_it_plays_on(
     )
     client = await hass_ws_client(hass)
     reply = await call(client, "app/player", sendspin_id=sendspin_id)
-    assert reply["result"] == {"player_id": "up238922fe", "entity_id": "media_player.pixel_mixtape_app"}
+    assert reply["result"] == {
+        "player_id": "up238922fe",
+        "entity_id": "media_player.pixel_mixtape_app",
+        "group_members": [],
+    }
+
+    # Who plays with the phone, so the app knows whether pausing would stop others too
+    hass.states.async_set(
+        "media_player.buro", "playing", {"group_members": ["media_player.buro", "media_player.pixel_mixtape_app"]}
+    )
+    hass.states.async_set("media_player.pixel_mixtape_app", "playing", {"group_members": []})
+    reply = await call(client, "app/player", sendspin_id=sendspin_id)
+    assert reply["result"]["group_members"] == ["media_player.buro", "media_player.pixel_mixtape_app"]
 
     # Before Music Assistant knows the client, there is no speaker yet
     reply = await call(client, "app/player", sendspin_id="not-there-yet-123")

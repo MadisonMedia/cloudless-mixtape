@@ -939,14 +939,27 @@ async def ws_app_unregister(hass: HomeAssistant, connection: Any, msg: dict[str,
     }
 )
 async def ws_app_player(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    """The speaker an app plays on itself: its player and media player, or nothing while unknown."""
+    """The speaker an app plays on itself: its player, its media player and who plays with it.
+
+    Nothing while Music Assistant does not know the app's player yet. The app asks before it
+    reacts to an interruption: alone it pauses, in a group only the phone goes quiet.
+    """
     try:
         player_id = await manager.apps.player(manager.backend, msg["sendspin_id"])
     except AppError as err:
         raise MixtapeError(err.key, str(err)) from err
     if player_id is None:
         return None
-    return {"player_id": player_id, "entity_id": manager.entity_for_queue(player_id)}
+    entity_id = manager.entity_for_queue(player_id)
+    members: list[str] = []
+    if entity_id:
+        # The leader of a group lists everybody; a member may list nobody itself
+        for state in hass.states.async_all("media_player"):
+            listed = [member for member in state.attributes.get("group_members") or [] if isinstance(member, str)]
+            if entity_id in listed and len(listed) > 1:
+                members = listed
+                break
+    return {"player_id": player_id, "entity_id": entity_id, "group_members": members}
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/app/devices"})
