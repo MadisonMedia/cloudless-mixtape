@@ -507,9 +507,12 @@ const de = {
   tag_share: "Für alle freigeben",
   tag_share_hint: "Alle Profile können Songs damit markieren, auch aus dem Katalog. Ein Mix mit diesem Tag spielt alle markierten Songs, auch außerhalb der eigenen Mediathek.",
   tag_shared: "Freigegeben",
-  tag_shared_hint: "Freigegeben: Du kannst Songs damit markieren, ändern kann ihn nur, wer ihn angelegt hat.",
+  tag_shared_hint: "Freigegeben: Du kannst Songs damit markieren. Umbenennen und Farbe ändern hat sich vorbehalten, wer ihn angelegt hat.",
+  tag_open: "Alle dürfen bearbeiten",
+  tag_open_hint: "Alle Profile können den Tag umbenennen und seine Farbe ändern. Freigabe und Löschen bleiben bei dir.",
+  tag_open_hint_other: "Freigegeben und für alle offen: Name und Farbe gelten für alle. Freigabe und Löschen bleiben bei der Person, die ihn angelegt hat.",
   tag_of: "von {name}",
-  tag_not_owner: "Nur wer den Tag angelegt hat, kann ihn ändern",
+  tag_not_owner: "Das kann nur, wer den Tag angelegt hat",
   mix_tags_shared: "Freigegebene Tags spielen alle markierten Songs, auch außerhalb deiner Mediathek.",
 };
 
@@ -1022,9 +1025,12 @@ const en: Record<Key, string> = {
   tag_share: "Share with everybody",
   tag_share_hint: "Every profile can mark songs with it, catalog songs too. A mix with this tag plays every marked song, also outside one's own library.",
   tag_shared: "Shared",
-  tag_shared_hint: "Shared: you can mark songs with it; only whoever made it can change it.",
+  tag_shared_hint: "Shared: you can mark songs with it. Renaming and recolouring are kept to whoever made it.",
+  tag_open: "Everybody may edit",
+  tag_open_hint: "Every profile can rename the tag and change its colour. Sharing and deleting stay with you.",
+  tag_open_hint_other: "Shared and open to everybody: name and colour apply to all. Sharing and deleting stay with whoever made it.",
   tag_of: "by {name}",
-  tag_not_owner: "Only whoever made the tag can change it",
+  tag_not_owner: "Only whoever made the tag can do that",
   mix_tags_shared: "Shared tags play every marked song, also outside your library.",
 };
 

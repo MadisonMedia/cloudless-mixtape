@@ -94,6 +94,10 @@ export interface Tag {
   own?: boolean;
   /** Whose it is, for a shared tag of somebody else. */
   owner_name?: string;
+  /** A shared tag everybody may rename and recolour. */
+  editable?: boolean;
+  /** Whether the own profile may rename and recolour it: its own, or shared and open. */
+  can_edit?: boolean;
 }
 
 export interface Song {

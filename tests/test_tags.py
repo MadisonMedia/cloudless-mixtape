@@ -150,10 +150,23 @@ def test_shared_tags_belong_to_everybody(library: Library) -> None:
     seen = {tag["name"]: tag for tag in library.tags(lena.profile_id)}
     assert list(seen) == ["80. Geburtstag"]
     assert seen["80. Geburtstag"]["shared"] is True and seen["80. Geburtstag"]["own"] is False
+    assert seen["80. Geburtstag"]["can_edit"] is True  # shared tags are open to everybody by default
+    renamed = library.save_tag("Opas 80.", "green", birthday, lena)
+    assert (renamed["name"], renamed["color"], renamed["shared"]) == ("Opas 80.", "green", True)
     with pytest.raises(PermissionError):
-        library.save_tag("Geburtstag", tag_id=birthday, actor=lena)
+        library.save_tag("Opas 80.", "green", birthday, lena, shared=False)  # sharing stays the owner's
+    with pytest.raises(PermissionError):
+        library.save_tag("Opas 80.", "green", birthday, lena, editable=False)
     with pytest.raises(PermissionError):
         library.delete_tag(birthday, lena)
+    rename = library.changes(profile=lena.profile_id, kind="tag", limit=1)[0]
+    library.undo([rename], lena)
+    assert library.get_tag(birthday, me.profile_id)["name"] == "80. Geburtstag"
+    # The owner can close it: then only the owner changes it
+    library.save_tag("80. Geburtstag", "yellow", birthday, me, editable=False)
+    assert library.get_tag(birthday, lena.profile_id)["can_edit"] is False
+    with pytest.raises(PermissionError):
+        library.save_tag("Geburtstag", tag_id=birthday, actor=lena)
     with pytest.raises(KeyError):
         library.set_tags([ids[0]], add=[mine], actor=lena)  # not hers to use
 

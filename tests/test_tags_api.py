@@ -59,7 +59,9 @@ async def test_tags_in_the_card(
 
     # Tags show up in the snapshot, at the playing song, in the queue and in lists
     snapshot = playing.snapshot(playing.main_profile)
-    assert snapshot["tags"] == [{"id": party["id"], "name": "Party", "color": "pink"}]
+    assert snapshot["tags"] == [
+        {"id": party["id"], "name": "Party", "color": "pink", "shared": False, "own": True, "can_edit": True}
+    ]
     assert snapshot["players"][0]["song"]["tags"] == [party["id"]]
     queue = (await send(hass, admin, "queue", player_id=PLAYER))["result"]
     assert queue["items"][0]["tags"] == [party["id"]]
@@ -74,13 +76,17 @@ async def test_tags_in_the_card(
     preview = await send(hass, admin, "rotation/preview", settings={"tags": [party["id"]]})
     assert preview["result"]["songs"] == 2
 
-    # Another person cannot change it; once it is shared, she can use it
+    # Another person does not see it; once it is shared, she can use it and edit it
     other = await hass_ws_client(hass, hass_read_only_access_token)
     assert (await send(hass, other, "tags"))["result"] == []
     shared = await send(hass, admin, "tags/save", tag_id=party["id"], name="Party", color="pink", shared=True)
     assert shared["result"]["shared"] is True
     seen = (await send(hass, other, "tags"))["result"]
     assert [(tag["name"], tag["own"], tag["shared"]) for tag in seen] == [("Party", False, True)]
+    renamed = await send(hass, other, "tags/save", tag_id=party["id"], name="Feier", color="pink")
+    assert renamed["result"]["name"] == "Feier"  # everybody edits a shared tag, unless its owner closes it
+    closed = await send(hass, admin, "tags/save", tag_id=party["id"], name="Party", color="pink", editable=False)
+    assert closed["result"]["editable"] is False
     denied = await send(hass, other, "tags/save", tag_id=party["id"], name="Meins")
     assert denied["error"]["code"] == "not_owner"
     assert (await send(hass, other, "tags/set", uris=["library://track/3"], add=[party["id"]]))["success"]

@@ -611,21 +611,12 @@ class Library:
             row = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
             key = ("tag", tag_id)
             if key not in state:
-                state[key] = (
-                    None if row is None else {"name": row["name"], "color": row["color"], "shared": bool(row["shared"])}
-                )
-            expected = (
-                None
-                if step["new"] is None
-                else {"name": new.get("name"), "color": new.get("color", ""), "shared": bool(new.get("shared"))}
-            )
+                state[key] = None if row is None else _tag_values(row)
+            expected = None if step["new"] is None else _tag_values(new)
             if state[key] != expected and not force:
                 return conflict(state[key])
-            target = (
-                None
-                if old is None
-                else {"name": old["name"], "color": old.get("color", ""), "shared": bool(old.get("shared"))}
-            )
+            target = None if old is None else _tag_values(old)
+            owner = row["profile_id"] if row is not None else pid
             if target is None:
                 # A tag that came: it goes again, unless songs carry it by now
                 carrying = {
@@ -638,7 +629,7 @@ class Library:
                     return conflict({"songs": len(carrying)})
             elif conn.execute(
                 "SELECT 1 FROM tags WHERE profile_id = ? AND name = ? COLLATE NOCASE AND id != ?",
-                (pid, target["name"], tag_id),
+                (owner, target["name"], tag_id),
             ).fetchone():
                 result["impossible"].append(_brief(step, "name_taken"))
                 return "impossible"
@@ -648,13 +639,22 @@ class Library:
                     conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
                 elif row is None:
                     conn.execute(
-                        "INSERT INTO tags (id, profile_id, name, color, shared, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                        (tag_id, pid, target["name"], target["color"], int(target["shared"]), now),
+                        """INSERT INTO tags (id, profile_id, name, color, shared, editable, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            tag_id,
+                            pid,
+                            target["name"],
+                            target["color"],
+                            int(target["shared"]),
+                            int(target["editable"]),
+                            now,
+                        ),
                     )
                 else:
                     conn.execute(
-                        "UPDATE tags SET name = ?, color = ?, shared = ? WHERE id = ?",
-                        (target["name"], target["color"], int(target["shared"]), tag_id),
+                        "UPDATE tags SET name = ?, color = ?, shared = ?, editable = ? WHERE id = ?",
+                        (target["name"], target["color"], int(target["shared"]), int(target["editable"]), tag_id),
                     )
                 label = target["name"] if target else step["label"]
                 self._log(conn, act, CHANGE_TAG, subject, label, step["new"], old, group, pid)
@@ -1359,12 +1359,14 @@ class Library:
         tag_id: int | None = None,
         actor: Actor | None = None,
         shared: bool | None = None,
+        editable: bool | None = None,
     ) -> dict[str, Any]:
         """Create a tag, or rename it, give it another colour, share it with everybody or stop sharing it.
 
-        Names are unique among a profile's own tags, whatever the case. Only the profile a tag belongs to
-        changes it. Raises KeyError for an unknown tag, PermissionError for somebody else's, and ValueError
-        for an empty name or one that is taken.
+        Names are unique among the tags of the profile a tag belongs to, whatever the case. Its owner changes
+        everything; a shared tag that is `editable` can be renamed and recoloured by everybody. Raises KeyError
+        for an unknown tag, PermissionError for a change that is not one's to make, and ValueError for an empty
+        name or one that is taken.
         """
         actor = actor or Actor()
         pid = self._pid(actor.profile_id)
@@ -1373,43 +1375,49 @@ class Library:
         if not name:
             raise ValueError("A tag needs a name")
         with self.db.transaction() as conn:
-            taken = conn.execute(
-                "SELECT id FROM tags WHERE profile_id = ? AND name = ? COLLATE NOCASE", (pid, name)
-            ).fetchone()
-            if taken is not None and taken["id"] != tag_id:
-                raise ValueError("tag_exists")
-            if tag_id is None:
-                cursor = conn.execute(
-                    "INSERT INTO tags (profile_id, name, color, shared, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (pid, name, color, int(bool(shared)), int(self._clock())),
-                )
-                tag_id = int(cursor.lastrowid)
-                self._log(
-                    conn,
-                    actor,
-                    CHANGE_TAG,
-                    f"tag:{tag_id}",
-                    name,
-                    None,
-                    {"name": name, "color": color, "shared": bool(shared)},
-                    pid=pid,
-                )
-            else:
+            row = None
+            owner = pid
+            if tag_id is not None:
                 row = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
                 if row is None or (row["profile_id"] != pid and not row["shared"]):
                     raise KeyError(f"Unknown tag {tag_id}")
-                if row["profile_id"] != pid:
-                    raise PermissionError("Only its owner changes a tag")
-                shared = bool(row["shared"]) if shared is None else bool(shared)
-                before = {"name": row["name"], "color": row["color"], "shared": bool(row["shared"])}
-                after = {"name": name, "color": color, "shared": shared}
+                owner = row["profile_id"]
+            taken = conn.execute(
+                "SELECT id FROM tags WHERE profile_id = ? AND name = ? COLLATE NOCASE", (owner, name)
+            ).fetchone()
+            if taken is not None and taken["id"] != tag_id:
+                raise ValueError("tag_exists")
+            if row is None:
+                after = {
+                    "name": name,
+                    "color": color,
+                    "shared": bool(shared),
+                    "editable": True if editable is None else bool(editable),
+                }
+                cursor = conn.execute(
+                    """INSERT INTO tags (profile_id, name, color, shared, editable, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (pid, name, color, int(after["shared"]), int(after["editable"]), int(self._clock())),
+                )
+                tag_id = int(cursor.lastrowid)
+                self._log(conn, actor, CHANGE_TAG, f"tag:{tag_id}", name, None, after, pid=pid)
+            else:
+                before = _tag_values(row)
+                after = {
+                    "name": name,
+                    "color": color,
+                    "shared": before["shared"] if shared is None else bool(shared),
+                    "editable": before["editable"] if editable is None else bool(editable),
+                }
+                if owner != pid and (not before["editable"] or not after["shared"] or not after["editable"]):
+                    raise PermissionError("Only its owner changes this tag")
                 if before != after:
                     conn.execute(
-                        "UPDATE tags SET name = ?, color = ?, shared = ? WHERE id = ?",
-                        (name, color, int(shared), tag_id),
+                        "UPDATE tags SET name = ?, color = ?, shared = ?, editable = ? WHERE id = ?",
+                        (name, color, int(after["shared"]), int(after["editable"]), tag_id),
                     )
-                    if before["shared"] and not shared:
-                        self._forget_tag_in_mixes(conn, tag_id, others_of=pid)
+                    if before["shared"] and not after["shared"]:
+                        self._forget_tag_in_mixes(conn, tag_id, others_of=owner)
                     self._log(conn, actor, CHANGE_TAG, f"tag:{tag_id}", name, before, after, pid=pid)
         tag = self.get_tag(tag_id, pid)
         assert tag is not None
@@ -1434,7 +1442,7 @@ class Library:
                 CHANGE_TAG,
                 f"tag:{tag_id}",
                 row["name"],
-                {"name": row["name"], "color": row["color"], "shared": bool(row["shared"]), "songs": len(marks)},
+                {**_tag_values(row), "songs": len(marks)},
                 None,
                 pid=pid,
             )
@@ -2752,13 +2760,27 @@ def _own_artist(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _tag_values(source: Any) -> dict[str, Any]:
+    """What can change about a tag, from a row or from an entry of the change log."""
+    keys = set(source.keys())
+    return {
+        "name": source["name"],
+        "color": source["color"] if "color" in keys else "",
+        "shared": bool(source["shared"]) if "shared" in keys else False,
+        "editable": bool(source["editable"]) if "editable" in keys else True,
+    }
+
+
 def _tag_dict(row: sqlite3.Row, pid: int) -> dict[str, Any]:
+    own = row["profile_id"] == pid
     return {
         "id": row["id"],
         "name": row["name"],
         "color": row["color"],
         "shared": bool(row["shared"]),
-        "own": row["profile_id"] == pid,
+        "editable": bool(row["editable"]),
+        "can_edit": own or bool(row["shared"] and row["editable"]),
+        "own": own,
         "owner": row["profile_id"],
         "owner_name": row["owner_name"] or "",
         "songs": row["songs"],

@@ -592,10 +592,13 @@ async def ws_tags(hass: HomeAssistant, connection: Any, msg: dict[str, Any], man
         vol.Required("name"): vol.All(str, vol.Length(min=1, max=200)),
         vol.Optional("color", default=""): str,
         vol.Optional("shared"): bool,
+        vol.Optional("editable"): bool,
     }
 )
 async def ws_tags_save(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    return await manager.async_save_tag(msg["name"], msg["color"], msg.get("tag_id"), msg["_actor"], msg.get("shared"))
+    return await manager.async_save_tag(
+        msg["name"], msg["color"], msg.get("tag_id"), msg["_actor"], msg.get("shared"), msg.get("editable")
+    )
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/tags/delete", vol.Required("tag_id"): int})

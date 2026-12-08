@@ -45,7 +45,7 @@ Mixtape keeps a change log of every rating, heart, preset, setting, link, playli
 
 Tags are words of your own such as "Party", "sad" or "German", each with a colour. You give them in the rating window, from a song's menu, to all songs of an album, a playlist or an artist at once, or to songs you choose in a list. A mix in the Mix tab picks songs with one of some tags, with all of them, or without some, like a playlist that keeps itself up to date. The Library tab lists your tags; each opens and plays like a playlist.
 
-Every profile has its own tags. A tag can be shared with everybody: then everybody can put it on songs, from their library or from the catalog, and a mix with it plays every song that has it, whoever tagged it and whether or not it is in one's own library. Think of "80th birthday", where the whole family collects songs for the party.
+Every profile has its own tags. A tag can be shared with everybody: then everybody can put it on songs, from their library or from the catalog, and a mix with it plays every song that has it, whoever tagged it and whether or not it is in one's own library. Think of "80th birthday", where the whole family collects songs for the party. Everybody may rename and recolour a shared tag unless the person who made it switches that off; sharing and deleting stay with that person.
 
 The settings list your former songs: songs outside your library that you removed, or rated or tagged without adding them. They keep their rating, tags, dates and plays. From there a song is played, taken back into the library, linked to a track, or forgotten for good. Buttons empty the list of songs removed more than 30 days, six months or a year ago, or all of it; Mixtape asks first and never empties it by itself.
 

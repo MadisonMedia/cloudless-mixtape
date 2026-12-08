@@ -1386,11 +1386,14 @@ class MixtapeManager:
         tag_id: int | None = None,
         actor: Actor | None = None,
         shared: bool | None = None,
+        editable: bool | None = None,
     ) -> dict[str, Any]:
         """Create a tag, or rename it, give it another colour, or share it with every profile."""
         actor = actor or Actor(self.main_profile)
         try:
-            tag = await self.hass.async_add_executor_job(self.library.save_tag, name, color, tag_id, actor, shared)
+            tag = await self.hass.async_add_executor_job(
+                self.library.save_tag, name, color, tag_id, actor, shared, editable
+            )
         except KeyError as err:
             raise MixtapeError("unknown_tag") from err
         except PermissionError as err:
@@ -2132,7 +2135,10 @@ class MixtapeManager:
             "profile": {"id": profile, "name": self.profile_name(profile), "main": profile == self.main_profile},
             "settings": self.settings_of(profile),
             "presets": self.presets_of(profile),
-            "tags": [{"id": tag["id"], "name": tag["name"], "color": tag["color"]} for tag in self.tags_of(profile)],
+            "tags": [
+                {key: tag[key] for key in ("id", "name", "color", "shared", "own", "can_edit")}
+                for tag in self.tags_of(profile)
+            ],
             "saved_groups": self.saved_groups,
             "active_groups": self.groups.snapshot(),
             "players": [

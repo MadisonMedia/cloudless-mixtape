@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -260,6 +260,11 @@ CREATE INDEX song_tags_profile ON song_tags (profile_id);
 CREATE INDEX song_tags_song ON song_tags (song_id);
 """
 
+# A shared tag can be open for everybody to rename and recolour
+_SCHEMA_V7 = """
+ALTER TABLE tags ADD COLUMN editable INTEGER NOT NULL DEFAULT 1;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -267,6 +272,7 @@ _MIGRATIONS: dict[int, str] = {
     4: _SCHEMA_V4,
     5: _SCHEMA_V5,
     6: _SCHEMA_V6,
+    7: _SCHEMA_V7,
 }
 
 

@@ -391,6 +391,7 @@ export class MixtapeTagManager extends LitElement {
   @state() private _name = "";
   @state() private _color = "blue";
   @state() private _shared = false;
+  @state() private _editable = true;
   @state() private _deleting: Tag | null = null;
   @state() private _busy = false;
   private _stamp: string | null = null;
@@ -491,8 +492,20 @@ export class MixtapeTagManager extends LitElement {
   private _renderTag(t: Translate, tag: Tag, index: number): TemplateResult {
     const open = this._open === tag.id;
     const songs = t("n_songs", { n: (tag.songs ?? 0).toLocaleString(this.hass?.language) });
+    if (tag.own === false && tag.can_edit) {
+      // Shared by somebody else and open to everybody: name and colour can change here
+      return html`<div class="tag mx-row-in ${open ? "open" : ""}" style="--i:${index}">
+        <button class="tag-line" aria-expanded=${open ? "true" : "false"} @click=${() => this._edit(tag)}>
+          <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
+          <span class="name">${tag.name}</span>
+          <span class="sub">${[tag.owner_name ? t("tag_of", { name: tag.owner_name }) : "", songs].filter(Boolean).join(" · ")}</span>
+          ${icon("people")}
+        </button>
+        <cloudless-mixtape-fold .open=${open} .content=${() => this._renderEdit(t, tag)}></cloudless-mixtape-fold>
+      </div>`;
+    }
     if (tag.own === false) {
-      // Shared by somebody else: it can be given to songs, but only its owner changes it
+      // Shared by somebody else who keeps it closed: it can be given to songs, but only its owner changes it
       return html`<div class="tag mx-row-in" style="--i:${index}">
         <div class="tag-line" title=${t("tag_shared_hint")}>
           <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
@@ -515,7 +528,13 @@ export class MixtapeTagManager extends LitElement {
 
   private _renderEdit(t: Translate, tag: Tag | null): TemplateResult {
     const deleting = !!tag && this._deleting?.id === tag.id;
-    const changed = !tag || this._name.trim() !== tag.name || this._color !== tag.color || this._shared !== !!tag.shared;
+    const own = !tag || tag.own !== false;
+    const changed =
+      !tag ||
+      this._name.trim() !== tag.name ||
+      this._color !== tag.color ||
+      this._shared !== !!tag.shared ||
+      this._editable !== (tag.editable ?? true);
     return html`<form class="edit" @submit=${(event: Event) => this._save(event, tag)}>
       <div class="name-row">
         <input
@@ -529,21 +548,10 @@ export class MixtapeTagManager extends LitElement {
         />
       </div>
       ${swatches(t, this._color, (color) => (this._color = color))}
-      <div class="row">
-        <span>${t("tag_share")}</span>
-        <button
-          type="button"
-          class="switch ${this._shared ? "on" : ""}"
-          role="switch"
-          aria-checked=${this._shared ? "true" : "false"}
-          aria-label=${t("tag_share")}
-          @click=${() => (this._shared = !this._shared)}
-        ></button>
-      </div>
-      <p class="sub">${t("tag_share_hint")}</p>
+      ${own ? this._renderSharing(t) : html`<p class="sub">${t("tag_open_hint_other")}</p>`}
       <div class="chips">
         <button class="pill primary" ?disabled=${this._busy || !this._name.trim() || !changed}>${t(tag ? "save" : "create")}</button>
-        ${tag
+        ${tag && own
           ? html`<button type="button" class="pill danger" ?disabled=${this._busy} @click=${() => (this._deleting = deleting ? null : tag)}>
               ${icon("trash")}<span>${t("delete")}</span>
             </button>`
@@ -565,6 +573,37 @@ export class MixtapeTagManager extends LitElement {
     </form>`;
   }
 
+  /** Sharing with everybody, and whether everybody may rename and recolour: the owner's to decide. */
+  private _renderSharing(t: Translate): TemplateResult {
+    return html`<div class="row">
+        <span>${t("tag_share")}</span>
+        <button
+          type="button"
+          class="switch ${this._shared ? "on" : ""}"
+          role="switch"
+          aria-checked=${this._shared ? "true" : "false"}
+          aria-label=${t("tag_share")}
+          @click=${() => (this._shared = !this._shared)}
+        ></button>
+      </div>
+      <p class="sub">${t("tag_share_hint")}</p>
+      <cloudless-mixtape-fold
+        .open=${this._shared}
+        .content=${() => html`<div class="row">
+            <span>${t("tag_open")}</span>
+            <button
+              type="button"
+              class="switch ${this._editable ? "on" : ""}"
+              role="switch"
+              aria-checked=${this._editable ? "true" : "false"}
+              aria-label=${t("tag_open")}
+              @click=${() => (this._editable = !this._editable)}
+            ></button>
+          </div>
+          <p class="sub">${t("tag_open_hint")}</p>`}
+      ></cloudless-mixtape-fold>`;
+  }
+
   private _edit(tag: Tag | "new"): void {
     const key = tag === "new" ? "new" : tag.id;
     this._deleting = null;
@@ -576,6 +615,7 @@ export class MixtapeTagManager extends LitElement {
     this._name = tag === "new" ? "" : tag.name;
     this._color = tag === "new" ? COLOR_KEYS[(this._list?.length ?? 0) % COLOR_KEYS.length] : tag.color || "grey";
     this._shared = tag === "new" ? false : !!tag.shared;
+    this._editable = tag === "new" ? true : (tag.editable ?? true);
   }
 
   private async _save(event: Event, tag: Tag | null): Promise<void> {
@@ -590,7 +630,8 @@ export class MixtapeTagManager extends LitElement {
         ...(tag ? { tag_id: tag.id } : {}),
         name,
         color: this._color,
-        shared: this._shared,
+        // Sharing is the owner's; somebody else only renames and recolours
+        ...(!tag || tag.own !== false ? { shared: this._shared, editable: this._editable } : {}),
       });
       this._open = null;
       this._toast(t(tag ? "tag_saved" : "tag_created", { name }));
