@@ -191,6 +191,17 @@ export interface PlayerState {
   profile?: ProfileRef;
   /** Seconds the lyrics run later than the player reports, for players that delay the sound. */
   lyrics_offset?: number;
+  /** A Rotation that something else replaced the queue of: it can go on, or the old queue come back. */
+  interrupted?: Interruption | null;
+}
+
+export interface Interruption {
+  /** When the queue was replaced, unix seconds. */
+  at: number;
+  preset: string | null;
+  profile_id: number | null;
+  /** Whether the old queue can still come back. */
+  undo: boolean;
 }
 
 export interface Preset {
@@ -212,6 +223,39 @@ export interface Snapshot {
   players: PlayerState[];
   /** The tags of the profile, by name. */
   tags?: Tag[];
+  /** When Mixtape's token for Music Assistant runs out, unix seconds. */
+  token_expires?: number | null;
+}
+
+/** A row of the Discover view: releases, provider picks, similar artists or fresh tracks. */
+export interface DiscoverRow {
+  id: string;
+  kind: "albums" | "playlists" | "artists" | "tracks";
+  title: string;
+  source: string;
+  seed?: string;
+  items: MediaItem[];
+}
+
+export interface DiscoverResult {
+  rows: DiscoverRow[];
+  built_at: number | null;
+}
+
+/** An artist a profile follows, for news of releases. */
+export interface FollowedArtist {
+  id: number;
+  name: string;
+  uri: string;
+  image: string | null;
+  auto: boolean;
+  new_releases: number;
+}
+
+export interface FollowList {
+  artists: FollowedArtist[];
+  auto_min: number;
+  checked_at: number | null;
 }
 
 export interface QueueItem {

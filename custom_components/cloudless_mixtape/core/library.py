@@ -11,6 +11,7 @@ All methods block on the database. Call them from a worker thread.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
 import json
 import sqlite3
 import time
@@ -2468,6 +2469,215 @@ class Library:
                         found[row["id"]] = row["play_uri"]
         return [found[song_id] for song_id in song_ids if song_id in found]
 
+    # ---------------------------------------------------------- followed artists
+
+    def follows(self, profile: int | None = None) -> list[dict[str, Any]]:
+        """The artists a profile follows, each with how many new releases it has."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """SELECT f.*, (SELECT COUNT(*) FROM artist_releases r WHERE r.artist_uri = f.uri AND r.new = 1)
+                       AS new_releases
+                   FROM followed_artists f WHERE f.profile_id = ? AND f.active = 1
+                   ORDER BY f.name COLLATE NOCASE""",
+                (pid,),
+            ).fetchall()
+        return [_follow_dict(row) for row in rows]
+
+    def follow(
+        self,
+        name: str,
+        uri: str,
+        source_uri: str = "",
+        image: str | None = None,
+        auto: bool = False,
+        profile: int | None = None,
+    ) -> dict[str, Any]:
+        """Follow an artist, known by its address at a provider. Following again brings a taken-away one back."""
+        pid = self._pid(profile)
+        key = follow_key(name)
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM followed_artists WHERE profile_id = ? AND artist_key = ?", (pid, key)
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """INSERT INTO followed_artists (profile_id, name, artist_key, uri, source_uri, image, auto, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (pid, name, key, uri, source_uri, image, int(auto), int(self._clock())),
+                )
+            elif not auto:
+                conn.execute(
+                    """UPDATE followed_artists SET active = 1, auto = 0, uri = ?, source_uri = ?,
+                       image = COALESCE(?, image) WHERE id = ?""",
+                    (uri, source_uri or row["source_uri"], image, row["id"]),
+                )
+        found = next((entry for entry in self.follows(pid) if entry["artist_key"] == key), None)
+        return found or {}
+
+    def unfollow(self, follow_id: int, profile: int | None = None) -> None:
+        """Stop following. One that was followed automatically is remembered, so it does not come back."""
+        pid = self._pid(profile)
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM followed_artists WHERE id = ? AND profile_id = ?", (follow_id, pid)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown follow {follow_id}")
+            if row["auto"]:
+                conn.execute("UPDATE followed_artists SET active = 0 WHERE id = ?", (follow_id,))
+            else:
+                conn.execute("DELETE FROM followed_artists WHERE id = ?", (follow_id,))
+
+    def follow_state(self, uri: str, name: str = "", profile: int | None = None) -> dict[str, Any] | None:
+        """The follow of an artist by its address or name, if the profile follows it."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            row = self.db.conn.execute(
+                """SELECT * FROM followed_artists WHERE profile_id = ? AND active = 1
+                   AND (uri = ? OR source_uri = ? OR artist_key = ?)""",
+                (pid, uri, uri, follow_key(name) if name else "\0"),
+            ).fetchone()
+        return None if row is None else dict(row)
+
+    def followed_artist_uris(self) -> list[str]:
+        """Every artist somebody follows, once."""
+        with self.db.lock:
+            return [
+                row["uri"]
+                for row in self.db.conn.execute(
+                    "SELECT DISTINCT uri FROM followed_artists WHERE active = 1 ORDER BY uri"
+                )
+            ]
+
+    def record_releases(self, artist_uri: str, albums: list[dict[str, Any]], year: int) -> list[dict[str, Any]]:
+        """Note what a provider lists for an artist. Returns the releases that came after the first look.
+
+        On the first look everything counts as known, except releases of this year (or last year in January):
+        they show as new, but nobody is told.
+        """
+        now = int(self._clock())
+        with self.db.transaction() as conn:
+            first_look = (
+                conn.execute("SELECT 1 FROM artist_releases WHERE artist_uri = ? LIMIT 1", (artist_uri,)).fetchone()
+                is None
+            )
+            recent = {year, year - 1} if datetime.fromtimestamp(now, UTC).month == 1 else {year}
+            fresh = []
+            for album in albums:
+                if conn.execute(
+                    "SELECT 1 FROM artist_releases WHERE artist_uri = ? AND uri = ?", (artist_uri, album["uri"])
+                ).fetchone():
+                    continue
+                new = not first_look or album.get("year") in recent
+                conn.execute(
+                    """INSERT INTO artist_releases (artist_uri, uri, name, album_type, year, image, first_seen, new, announced)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        artist_uri,
+                        album["uri"],
+                        album["name"],
+                        album.get("album_type") or "",
+                        album.get("year"),
+                        album.get("image"),
+                        now,
+                        int(new),
+                        int(not first_look),
+                    ),
+                )
+                if not first_look:
+                    fresh.append({**album, "artist_uri": artist_uri})
+            return fresh
+
+    def new_releases(self, profile: int | None = None, days: int = 120) -> list[dict[str, Any]]:
+        """New releases of the artists a profile follows, newest first."""
+        pid = self._pid(profile)
+        since = int(self._clock()) - days * 86400
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """SELECT r.*, f.name AS artist FROM artist_releases r
+                   JOIN followed_artists f ON f.uri = r.artist_uri AND f.profile_id = ? AND f.active = 1
+                   WHERE r.new = 1 AND r.first_seen >= ?
+                   ORDER BY r.first_seen DESC, r.year DESC, r.name""",
+                (pid, since),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def announced_since(self, profile: int, since: int) -> list[dict[str, Any]]:
+        """Releases a profile has not been told about yet."""
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """SELECT r.*, f.name AS artist FROM artist_releases r
+                   JOIN followed_artists f ON f.uri = r.artist_uri AND f.profile_id = ? AND f.active = 1
+                   WHERE r.announced = 1 AND r.first_seen > ? AND r.first_seen >= f.created_at
+                   ORDER BY r.first_seen DESC, r.name""",
+                (profile, since),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def hearted_artists(self, profile: int | None = None, minimum: int = 3) -> list[dict[str, Any]]:
+        """First artists with at least `minimum` hearts in a profile's library that it never followed, with a song."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""SELECT {_FIRST_ARTIST} AS name, s.id, {_PLAY_URI} AS play_uri
+                    FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                    WHERE ps.profile_id = ? AND ps.in_library = 1 AND ps.favorite = 1 AND {_FIRST_ARTIST} != ''""",
+                (self.backend, pid),
+            ).fetchall()
+            known = {
+                row["artist_key"]
+                for row in self.db.conn.execute("SELECT artist_key FROM followed_artists WHERE profile_id = ?", (pid,))
+            }
+        groups: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = follow_key(row["name"])
+            group = groups.setdefault(key, {"name": row["name"], "artist_key": key, "hearts": 0, "uri": None})
+            group["hearts"] += 1
+            group["uri"] = group["uri"] or row["play_uri"]
+        return sorted(
+            (
+                group
+                for key, group in groups.items()
+                if group["hearts"] >= minimum and key not in known and group["uri"]
+            ),
+            key=lambda group: (-group["hearts"], group["name"].casefold()),
+        )
+
+    def taste_artists(self, profile: int | None = None, limit: int = 10) -> list[dict[str, Any]]:
+        """The first artists a profile likes most: by hearts, ratings and plays, each with a song to start from."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""SELECT {_FIRST_ARTIST} AS name, ps.favorite, ps.rating, {_PLAY_URI} AS play_uri,
+                    (SELECT COUNT(*) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ps.profile_id
+                     AND p.completed = 1) AS plays
+                    FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                    WHERE ps.profile_id = ? AND ps.in_library = 1 AND {_FIRST_ARTIST} != ''
+                    AND (ps.favorite = 1 OR ps.rating >= 60 OR EXISTS
+                         (SELECT 1 FROM plays p WHERE p.song_id = s.id AND p.profile_id = ps.profile_id))""",
+                (self.backend, pid),
+            ).fetchall()
+        groups: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = follow_key(row["name"])
+            group = groups.setdefault(key, {"name": row["name"], "artist_key": key, "score": 0.0, "uri": None})
+            group["score"] += 3 * bool(row["favorite"]) + (row["rating"] or 0) / 20 + min(row["plays"], 10)
+            group["uri"] = group["uri"] or row["play_uri"]
+        ranked = sorted((group for group in groups.values() if group["uri"]), key=lambda group: -group["score"])
+        return ranked[:limit]
+
+    def library_artist_keys(self, profile: int | None = None) -> set[str]:
+        """Every artist of a profile's library, as follow keys."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """SELECT DISTINCT s.artists FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                   WHERE ps.profile_id = ? AND ps.in_library = 1""",
+                (pid,),
+            ).fetchall()
+        return {follow_key(name) for row in rows for name in json.loads(row["artists"])}
+
     # ------------------------------------------------------------------- presets
 
     def presets(self, profile: int | None = None) -> list[dict[str, Any]]:
@@ -2757,6 +2967,24 @@ def _own_artist(row: sqlite3.Row) -> dict[str, Any]:
         "image": row["image"],
         "favorite": False,
         "in_library": True,
+    }
+
+
+def follow_key(name: str) -> str:
+    """How followed artists are told apart: the name without case and extra spaces."""
+    return " ".join(str(name or "").split()).casefold()
+
+
+def _follow_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "artist_key": row["artist_key"],
+        "uri": row["uri"],
+        "source_uri": row["source_uri"],
+        "image": row["image"],
+        "auto": bool(row["auto"]),
+        "new_releases": row["new_releases"],
     }
 
 

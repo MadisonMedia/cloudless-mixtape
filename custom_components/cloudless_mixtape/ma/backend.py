@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+import hashlib
 import re
 from typing import Any
 
@@ -153,6 +154,52 @@ class MusicAssistantBackend:
             allow_lookup=True,
         )
         return [entry for entry in map(parse_media, found or []) if entry is not None and entry.media_type == "track"]
+
+    async def token_expires(self, token: str) -> int | None:
+        """When the token Mixtape signs in with runs out, in unix seconds. None if it does not or is not found."""
+        wanted = hashlib.sha256(token.encode()).hexdigest()
+        for entry in await self._command("auth/tokens") or []:
+            if isinstance(entry, dict) and entry.get("token_hash") == wanted:
+                return _timestamp(entry.get("expires_at"))
+        return None
+
+    async def recommendations(self) -> list[dict[str, Any]]:
+        """The rows of suggestions the backend and its providers offer, without their items."""
+        rows = await self._command("music/recommendations") or []
+        return [row for row in rows if isinstance(row, dict)]
+
+    async def recommendation_items(self, provider: str, item_id: str) -> list[MediaEntry]:
+        found = await self._command("music/recommendations/items", provider=provider, item_id=item_id) or []
+        return [entry for entry in map(parse_media, found) if entry is not None]
+
+    async def artist_albums(self, uri: str) -> list[dict[str, Any]]:
+        """Albums and singles of an artist at its provider: uri, name, album type, year and cover."""
+        provider, media_type, item_id = split_uri(uri)
+        if media_type != "artist" or not provider or not item_id:
+            raise BackendError(f"Not an artist: {uri}")
+        found = await self._command(
+            "music/artists/artist_albums", item_id=item_id, provider_instance_id_or_domain=provider
+        )
+        albums = []
+        for album in found or []:
+            if not isinstance(album, dict) or not album.get("uri") or not album.get("name"):
+                continue
+            year = album.get("year")
+            albums.append(
+                {
+                    "uri": str(album["uri"]),
+                    "name": str(album["name"]),
+                    "album_type": str(album.get("album_type") or ""),
+                    "year": int(year) if isinstance(year, int) or (isinstance(year, str) and year.isdigit()) else None,
+                    "image": _image(album.get("image")) or _first_image(album),
+                }
+            )
+        return albums
+
+    async def raw_item(self, uri: str) -> dict[str, Any] | None:
+        """An item by URI as the backend sends it, with its provider mappings."""
+        found = await self._command("music/item_by_uri", uri=uri)
+        return found if isinstance(found, dict) else None
 
     async def item(self, uri: str) -> MediaEntry | None:
         """Any item by its URI, as lists show it."""

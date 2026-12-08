@@ -8,6 +8,7 @@ import { controls } from "./styles";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { getPrefs, onPrefs, setPref, type Prefs } from "./prefs";
+import "./follow";
 import "./former";
 import "./tags";
 import type { Hass, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
@@ -69,6 +70,13 @@ export class MixtapeSettings extends LitElement {
       }
       .row select {
         max-width: 55%;
+      }
+      .token {
+        font-variant-numeric: tabular-nums;
+        font-weight: 600;
+      }
+      .token.soon {
+        color: var(--mx-danger, #ff6b6b);
       }
       .badge {
         font-size: 12px;
@@ -183,12 +191,34 @@ export class MixtapeSettings extends LitElement {
         <cloudless-mixtape-tag-manager .hass=${this.hass} .tags=${this.snapshot?.tags}></cloudless-mixtape-tag-manager>
       </div>
       <div class="group">
+        <h3>${t("follow_title")}</h3>
+        <p class="sub">${t("follow_hint")}</p>
+        <cloudless-mixtape-follow .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-follow>
+      </div>
+      <div class="group">
         <h3>${t("former")}</h3>
         <p class="sub">${t("former_hint")}</p>
         <cloudless-mixtape-former .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-former>
       </div>
-      ${admin ? this._renderAdmin(t) : nothing}
+      ${admin ? this._renderToken(t) : nothing} ${admin ? this._renderAdmin(t) : nothing}
     `;
+  }
+
+  /** For admins: until when Mixtape's token for Music Assistant works. */
+  private _renderToken(t: Translate) {
+    const expires = this.snapshot?.token_expires;
+    if (!expires) return nothing;
+    const days = Math.floor((expires - Date.now() / 1000) / 86400);
+    const date = new Date(expires * 1000).toLocaleDateString(this.hass?.language, { day: "numeric", month: "long", year: "numeric" });
+    const soon = days < 30;
+    return html`<div class="group">
+      <h3>${t("token_title")}</h3>
+      <div class="row">
+        <span>${t("token_valid_until")}</span>
+        <span class="token ${soon ? "soon" : ""}">${date}</span>
+      </div>
+      ${soon ? html`<p class="sub">${t(days < 0 ? "token_expired" : "token_soon", { n: Math.max(days, 0) })}</p>` : nothing}
+    </div>`;
   }
 
   /** The own profile: its name, what its library is, and taking over another profile's songs. */

@@ -248,6 +248,43 @@
     },
     "unknown_user": {
       "message": "Diesen Benutzer gibt es nicht."
+    },
+    "nothing_to_resume": {
+      "message": "Auf diesem Player gibt es keine unterbrochene Rotation."
+    },
+    "too_late": {
+      "message": "Die Warteschlange von vorher lässt sich nicht mehr zurückholen."
+    },
+    "unknown_tag": {
+      "message": "Diesen Tag gibt es nicht."
+    },
+    "tag_exists": {
+      "message": "Einen Tag mit diesem Namen gibt es schon."
+    },
+    "not_owner": {
+      "message": "Das kann nur, wer den Tag angelegt hat."
+    },
+    "not_an_artist": {
+      "message": "Das ist kein Künstler."
+    },
+    "no_releases_source": {
+      "message": "Music Assistant kennt keine Veröffentlichungen dieses Künstlers."
+    },
+    "unknown_follow": {
+      "message": "Diesem Künstler folgst du nicht."
+    }
+  },
+  "issues": {
+    "token_expiring": {
+      "title": "Der Token für Music Assistant läuft in {days} Tagen ab",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Token für Music Assistant erneuern",
+            "description": "Mixtape meldet sich mit einem lange gültigen Token bei Music Assistant an. Er läuft am {date} ab, danach verliert Mixtape die Verbindung.\n\nLege in Music Assistant ({url}, dein Benutzerprofil) einen neuen lange gültigen Token an, bestätige hier und füge ihn in die Anmeldung ein, die sich dann öffnet."
+          }
+        }
+      }
     }
   }
 }

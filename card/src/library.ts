@@ -13,7 +13,21 @@ import { getPrefs, onPrefs, type Prefs } from "./prefs";
 import "./swipe";
 import type { MixtapeSwipe, SwipeAction, SwipeDetail } from "./swipe";
 import { tagColor, tagDots, tagStyles, type TagsDetail } from "./tags";
-import type { Hass, MediaItem, MediaPage, MediaType, PlayerState, RatingItem, SearchResult, SearchType, Sheet, Snapshot, TagTarget } from "./types";
+import type {
+  DiscoverResult,
+  DiscoverRow,
+  Hass,
+  MediaItem,
+  MediaPage,
+  MediaType,
+  PlayerState,
+  RatingItem,
+  SearchResult,
+  SearchType,
+  Sheet,
+  Snapshot,
+  TagTarget,
+} from "./types";
 import { recentItems } from "./recent";
 import { fmtTime, lsGet, lsSet } from "./util";
 
@@ -71,6 +85,13 @@ export class MixtapeLibrary extends LitElement {
   @state() private _stack: Detail[] = [];
   @state() private _open: string | null = null;
   @state() private _confirm: MediaItem | null = null;
+  /** Whether the question before playing at once is about playing in random order. */
+  @state() private _confirmShuffle = false;
+  /** The Discover view: rows of new releases, picks and similar artists; null while it loads. */
+  @state() private _discover: DiscoverResult | null = null;
+  @state() private _discoverLoading = false;
+  /** Whether the profile follows the artist of the open detail view; null while unknown. */
+  @state() private _follow: { uri: string; id: number | null; busy: boolean } | null = null;
   @state() private _removing: { item: MediaItem; row: MixtapeSwipe | null } | null = null;
   /** Items just taken out of the library, still shown in place with an undo, by URI. */
   @state() private _ghosts: Map<string, LibraryGhost> = new Map();
@@ -410,6 +431,119 @@ export class MixtapeLibrary extends LitElement {
       .list h3.section:first-child {
         padding-top: 2px;
       }
+      .discover {
+        display: grid;
+        gap: 18px;
+      }
+      .discover-tools {
+        display: flex;
+        justify-content: flex-end;
+        margin: -4px 0 -10px;
+      }
+      .shelf {
+        display: grid;
+        gap: 8px;
+        min-width: 0;
+      }
+      .shelf-head {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .shelf-text {
+        display: grid;
+        min-width: 0;
+      }
+      .shelf-text b {
+        font-size: 16px;
+        font-weight: 700;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .shelf-text .sub {
+        font-size: 12px;
+      }
+      .shelf-scroll {
+        display: flex;
+        gap: 12px;
+        overflow-x: auto;
+        scrollbar-width: none;
+        scroll-snap-type: x proximity;
+        margin: 0 -18px;
+        padding: 2px 18px 4px;
+      }
+      .shelf-scroll::-webkit-scrollbar {
+        display: none;
+      }
+      .card {
+        flex: none;
+        display: grid;
+        gap: 4px;
+        width: 132px;
+        text-align: left;
+        scroll-snap-align: start;
+        border-radius: 12px;
+        transition: transform calc(var(--mx-t) * 0.15s) var(--mx-ease);
+      }
+      .card:active {
+        transform: scale(0.97);
+      }
+      .card-art {
+        display: grid;
+        place-items: center;
+        width: 132px;
+        height: 132px;
+        border-radius: 12px;
+        object-fit: cover;
+        background: rgba(255, 255, 255, 0.06);
+        color: var(--mx-sub);
+      }
+      .card-art.round {
+        border-radius: 50%;
+      }
+      .card-art .ic {
+        width: 40px;
+        height: 40px;
+      }
+      .card-title {
+        font-size: 13.5px;
+        font-weight: 600;
+        overflow: hidden;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+      }
+      .card-sub {
+        font-size: 12px;
+        color: var(--mx-sub);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .bone {
+        display: block;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.07);
+        animation: mx-bone 1.2s ease-in-out infinite alternate;
+      }
+      .shelf-text b.bone {
+        width: 160px;
+        height: 16px;
+      }
+      .card b.bone {
+        width: 90px;
+        height: 12px;
+      }
+      @keyframes mx-bone {
+        from {
+          opacity: 0.5;
+        }
+        to {
+          opacity: 1;
+        }
+      }
       .list h4 {
         margin: 0;
         padding: 10px 8px 4px;
@@ -569,11 +703,28 @@ export class MixtapeLibrary extends LitElement {
     if (this._category === "recent") {
       this._more = false;
       void recentItems(this.hass!, true).then((items) => {
-        if (key === this._listKey) this._items = this._favorites ? items.filter((item) => item.favorite) : items;
+        if (key === this._listKey) this._items = items;
       });
+      void this._loadDiscover(false);
       return;
     }
     void this._page(key, 0);
+  }
+
+  /** The Discover rows; the backend keeps them a few hours, a refresh builds them anew. */
+  private async _loadDiscover(refresh: boolean): Promise<void> {
+    if (!this.hass || this._discoverLoading) return;
+    this._discoverLoading = true;
+    if (refresh) this._discover = null;
+    try {
+      const found = await this.hass.callWS<DiscoverResult>({ type: "cloudless_mixtape/discover", ...(refresh ? { refresh: true } : {}) });
+      this._discover = { rows: found?.rows ?? [], built_at: found?.built_at ?? null };
+    } catch (err) {
+      this._discover = this._discover ?? { rows: [], built_at: null };
+      if (refresh) this._fail(err);
+    } finally {
+      this._discoverLoading = false;
+    }
   }
 
   private async _page(key: string, offset: number): Promise<void> {
@@ -605,6 +756,8 @@ export class MixtapeLibrary extends LitElement {
     this._navDir = 1;
     this._stack = [...this._stack, detail];
     this._open = null;
+    this._follow = null;
+    if (item.media_type === "artist") void this._loadFollow(item.uri);
     try {
       const found = await this.hass!.callWS<{ tracks?: MediaItem[]; albums?: MediaItem[] }>({
         type: "cloudless_mixtape/library/open",
@@ -620,6 +773,42 @@ export class MixtapeLibrary extends LitElement {
       this._fail(err);
     }
     this._stack = [...this._stack];
+  }
+
+  private async _loadFollow(uri: string): Promise<void> {
+    try {
+      const state = await this.hass!.callWS<{ following: boolean; follow_id?: number }>({ type: "cloudless_mixtape/follow/state", uri });
+      if (this._stack[this._stack.length - 1]?.item.uri === uri) {
+        this._follow = { uri, id: state?.following ? (state.follow_id ?? null) : null, busy: false };
+      }
+    } catch {
+      // Following is not offered when the backend cannot tell
+    }
+  }
+
+  private async _toggleFollow(item: MediaItem): Promise<void> {
+    const follow = this._follow;
+    if (!follow || follow.busy || !this.hass) return;
+    const t = translator(this.hass);
+    this._follow = { ...follow, busy: true };
+    try {
+      if (follow.id !== null) {
+        await this.hass.callWS({ type: "cloudless_mixtape/follow/remove", follow_id: follow.id });
+        this._follow = { uri: follow.uri, id: null, busy: false };
+        this._toast(t("unfollowed", { name: item.title }));
+      } else {
+        const added = await this.hass.callWS<{ id: number }>({ type: "cloudless_mixtape/follow/add", uri: item.uri, name: item.title });
+        this._follow = { uri: follow.uri, id: added?.id ?? 0, busy: false };
+        this._toast(t("followed", { name: item.title }));
+      }
+    } catch (err: any) {
+      this._follow = { ...follow, busy: false };
+      this._toast(
+        err?.code === "not_an_artist" || err?.code === "no_releases_source"
+          ? t("follow_unavailable")
+          : t("failed", { detail: err?.message ?? String(err) }),
+      );
+    }
   }
 
   // ----------------------------------------------------------------- render
@@ -669,7 +858,7 @@ export class MixtapeLibrary extends LitElement {
               )}
               <button
                 class="pill ${this._favorites ? "on" : ""}"
-                ?hidden=${this._category === "tag"}
+                ?hidden=${this._category === "tag" || this._category === "recent"}
                 aria-pressed=${this._favorites ? "true" : "false"}
                 aria-label=${t("only_favorites")}
                 title=${t("only_favorites")}
@@ -679,7 +868,7 @@ export class MixtapeLibrary extends LitElement {
               </button>
             </div>`}
       </div>
-      ${this._searching ? this._renderFound(t) : this._renderList(t)}
+      ${this._searching ? this._renderFound(t) : this._category === "recent" ? this._renderDiscover(t) : this._renderList(t)}
     `;
   }
 
@@ -696,6 +885,95 @@ export class MixtapeLibrary extends LitElement {
           </button>`
         : nothing}
     </div>`;
+  }
+
+  /** The start view: what is new from followed artists, the provider's picks, similar artists, fresh tracks, recent. */
+  private _renderDiscover(t: Translate): TemplateResult {
+    const found = this._discover;
+    const recent = this._items;
+    if (!found && !recent) return this._renderSkeleton();
+    const rows = (found?.rows ?? []).filter((row) => row.items.length);
+    if (!rows.some((row) => row.id === "recent") && recent?.length) {
+      rows.push({ id: "recent", kind: "playlists", title: "", source: "", items: recent });
+    }
+    return html`<div class="discover">
+      <div class="discover-tools">
+        <button class="pill quiet" ?disabled=${this._discoverLoading} @click=${() => this._loadDiscover(true)}>
+          ${icon("refresh")}<span>${t(this._discoverLoading ? "loading" : "discover_reload")}</span>
+        </button>
+      </div>
+      ${rows.map((row, index) => this._renderDiscoverRow(t, row, index))}
+      ${!found && this._discoverLoading ? this._renderShelfSkeleton() : nothing}
+      ${found && !rows.length ? html`<p class="sub mx-fade-in">${t("discover_empty")}</p>` : nothing}
+    </div>`;
+  }
+
+  private _discoverHeading(t: Translate, row: DiscoverRow): { title: string; source: string } {
+    const source = row.source === "apple_music" || row.source.startsWith("apple_music") ? "Apple Music" : providerName(row.source) || "";
+    if (row.id === "new_releases") return { title: t("discover_new_releases"), source: t("discover_source_followed") };
+    if (row.id === "fresh_tracks") return { title: t("discover_fresh"), source: t("discover_source_similar") };
+    if (row.id === "recent") return { title: t("discover_recent"), source: "" };
+    if (row.id.startsWith("similar")) return { title: t("discover_similar", { name: row.seed ?? "" }), source: t("discover_source_similar") };
+    return { title: row.title || t("discover_for_you"), source: source || row.source };
+  }
+
+  private _renderDiscoverRow(t: Translate, row: DiscoverRow, index: number): TemplateResult {
+    const { title: heading, source } = this._discoverHeading(t, row);
+    const tracks = row.kind === "tracks";
+    return html`<section class="shelf mx-row-in" style="--i:${index}">
+      <div class="shelf-head">
+        <span class="shelf-text">
+          <b>${heading}</b>
+          ${source ? html`<span class="sub">${source}</span>` : nothing}
+        </span>
+        ${tracks
+          ? html`<span class="shelf-actions">
+              <button class="pill" ?disabled=${!this.player} @click=${() => this._addMany(row.items, heading, "play")}>${icon("play")}<span>${t("play_all")}</span></button>
+            </span>`
+          : nothing}
+      </div>
+      ${tracks
+        ? html`<div class="list">${this._rows(t, row.items.slice(0, 12), true)}</div>`
+        : html`<div class="shelf-scroll" role="list">
+            ${row.items.map(
+              (item) => html`<button class="card" role="listitem" title=${title(item)} @click=${() => this._tapCard(item)}>
+                ${item.image
+                  ? html`<img class="card-art ${item.media_type === "artist" ? "round" : ""}" src=${item.image} alt="" loading="lazy" draggable="false" />`
+                  : html`<span class="card-art ${item.media_type === "artist" ? "round" : ""}">${icon(item.media_type === "artist" ? "person" : "music")}</span>`}
+                <span class="card-title">${title(item)}</span>
+                <span class="card-sub">${cardLine(t, item)}</span>
+              </button>`,
+            )}
+          </div>`}
+    </section>`;
+  }
+
+  private _renderShelfSkeleton(): TemplateResult {
+    return html`<div class="shelf" aria-busy="true">
+      <div class="shelf-head"><span class="shelf-text"><b class="bone"></b></span></div>
+      <div class="shelf-scroll">${Array.from({ length: 5 }, () => html`<span class="card"><span class="card-art bone"></span><b class="bone"></b></span>`)}</div>
+    </div>`;
+  }
+
+  private _tapCard(item: MediaItem): void {
+    if (item.media_type === "track") this._menu(item);
+    else void this._enter(item);
+  }
+
+  /** Several tracks into the queue at once, e.g. the fresh tracks of the Discover view. */
+  private async _addMany(items: MediaItem[], name: string, mode: Mode): Promise<void> {
+    const t = translator(this.hass);
+    const player = this.player;
+    if (!player || !this.hass) return this._toast(t("need_player"));
+    const uris = items.map((item) => item.uri).filter(Boolean);
+    if (!uris.length) return;
+    try {
+      await this.hass.callWS({ type: "cloudless_mixtape/queue/add", player_id: player.player_id, uris, mode });
+    } catch (err) {
+      return this._fail(err);
+    }
+    this.dispatchEvent(new CustomEvent("mx-queued", { detail: { mode }, bubbles: true, composed: true }));
+    this._toast(t(mode === "play" ? "playing_now" : "added_end", { title: name }));
   }
 
   /** Search results in two parts: what is in the library, and what the music service's catalog adds. */
@@ -738,12 +1016,23 @@ export class MixtapeLibrary extends LitElement {
       </div>
       <div class="head-actions">
         <button class="pill primary" ?disabled=${!this.player} @click=${() => this._add(item, "play")}>${icon("play")}<span>${t("play_all")}</span></button>
+        <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "play", false, null, true)}>${icon("shuffle")}<span>${t("shuffle_play")}</span></button>
         <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
         <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "end")}>${icon("addEnd")}<span>${t("add_end")}</span></button>
         <button class="pill" aria-label=${t("tags_all_songs")} title=${t("tags_all_songs")} ?disabled=${!tracks} @click=${() => this._tagAll(item, songs)}>
           ${icon("tag")}
         </button>
         ${songs.length ? html`<button class="pill ${this._selecting ? "on" : ""}" @click=${this._toggleSelect}>${icon("select")}<span>${t("select")}</span></button>` : nothing}
+        ${item.media_type === "artist" && this._follow?.uri === item.uri
+          ? html`<button
+              class="pill ${this._follow.id !== null ? "on" : ""}"
+              aria-pressed=${this._follow.id !== null ? "true" : "false"}
+              ?disabled=${this._follow.busy}
+              @click=${() => this._toggleFollow(item)}
+            >
+              ${icon(this._follow.id !== null ? "check" : "bell")}<span>${t(this._follow.id !== null ? "following" : "follow")}</span>
+            </button>`
+          : nothing}
         <button class="pill" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>${icon("more")}</button>
       </div>
       ${!tracks
@@ -959,6 +1248,7 @@ export class MixtapeLibrary extends LitElement {
       this._found = Object.fromEntries(SEARCH_ORDER.map((type) => [type, apply(found[type] ?? [])])) as SearchResult;
     }
     this._stack = this._stack.map((detail) => ({ ...detail, tracks: detail.tracks ? apply(detail.tracks) : null }));
+    if (this._discover) this._discover = { ...this._discover, rows: this._discover.rows.map((row) => ({ ...row, items: apply(row.items) })) };
   }
 
   /** The way into the rating window: a small star or heart that shows the rating. */
@@ -1037,8 +1327,8 @@ export class MixtapeLibrary extends LitElement {
     return html`<div class="confirm" role="alertdialog">
       <span>${t("replace_question")}</span>
       <span class="buttons">
-        <button class="pill primary" @click=${() => this._add(item, "play", true)}>${t("replace")}</button>
-        <button class="pill" @click=${() => this._add(item, "next")}>${t("rather_next")}</button>
+        <button class="pill primary" @click=${() => this._add(item, "play", true, null, this._confirmShuffle)}>${t("replace")}</button>
+        <button class="pill" @click=${() => this._add(item, "next", false, null, this._confirmShuffle)}>${t("rather_next")}</button>
         <button class="pill quiet" @click=${() => (this._confirm = null)}>${t("cancel")}</button>
       </span>
     </div>`;
@@ -1084,12 +1374,13 @@ export class MixtapeLibrary extends LitElement {
   }
 
   /** Put something into the queue. Playing at once asks first while music runs. */
-  private async _add(item: MediaItem, mode: Mode, confirmed = false, row?: MixtapeSwipe | null): Promise<void> {
+  private async _add(item: MediaItem, mode: Mode, confirmed = false, row?: MixtapeSwipe | null, shuffle = false): Promise<void> {
     const t = translator(this.hass);
     const player = this.player;
     if (!player || !this.hass) return this._toast(t("need_player"));
     if (mode === "play" && this.playing && !confirmed) {
       this._confirm = item;
+      this._confirmShuffle = shuffle;
       return;
     }
     this._confirm = null;
@@ -1100,6 +1391,7 @@ export class MixtapeLibrary extends LitElement {
         player_id: player.player_id,
         uris: [item.uri],
         mode,
+        ...(shuffle ? { shuffle: true } : {}),
       });
     } catch (err) {
       return this._fail(err);
@@ -1119,7 +1411,10 @@ export class MixtapeLibrary extends LitElement {
             }
           }
         : undefined;
-    this._toast(t(mode === "play" ? "playing_now" : mode === "next" ? "moved_next" : "added_end", { title: item.title }), undo);
+    this._toast(
+      t(shuffle ? "shuffle_playing" : mode === "play" ? "playing_now" : mode === "next" ? "moved_next" : "added_end", { title: item.title }),
+      undo,
+    );
   }
 
   // ------------------------------------------------------- out of the library
@@ -1273,6 +1568,7 @@ export class MixtapeLibrary extends LitElement {
       this._found = Object.fromEntries(SEARCH_ORDER.map((type) => [type, apply(found[type] ?? [])])) as SearchResult;
     }
     this._stack = this._stack.map((detail) => ({ ...detail, tracks: detail.tracks ? apply(detail.tracks) : null, albums: apply(detail.albums) }));
+    if (this._discover) this._discover = { ...this._discover, rows: this._discover.rows.map((row) => ({ ...row, items: apply(row.items) })) };
   }
 
   private _fail(err: any): void {
@@ -1296,6 +1592,14 @@ interface Places {
   items: number;
   found: { type: SearchType; index: number } | null;
   stack: { tracks: number; albums: number }[];
+}
+
+/** The small line under a card of the Discover view. */
+function cardLine(t: Translate, item: MediaItem): string {
+  if (item.media_type === "album") return [item.artists.join(", "), item.year].filter(Boolean).join(" · ");
+  if (item.media_type === "artist") return t("cat_artist_one");
+  if (item.media_type === "playlist") return item.owner || t("cat_playlist_one");
+  return item.artists.join(", ");
 }
 
 function providerName(provider: string | undefined): string {

@@ -248,6 +248,43 @@
     },
     "unknown_user": {
       "message": "There is no such user."
+    },
+    "nothing_to_resume": {
+      "message": "There is no interrupted Rotation on this player."
+    },
+    "too_late": {
+      "message": "The queue from before can no longer come back."
+    },
+    "unknown_tag": {
+      "message": "This tag does not exist."
+    },
+    "tag_exists": {
+      "message": "A tag with this name exists already."
+    },
+    "not_owner": {
+      "message": "Only the owner of this tag can do that."
+    },
+    "not_an_artist": {
+      "message": "This is not an artist."
+    },
+    "no_releases_source": {
+      "message": "Music Assistant knows no releases of this artist."
+    },
+    "unknown_follow": {
+      "message": "This artist is not followed."
+    }
+  },
+  "issues": {
+    "token_expiring": {
+      "title": "The Music Assistant token runs out in {days} days",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Renew the Music Assistant token",
+            "description": "Mixtape signs in to Music Assistant with a long-lived token that runs out on {date}. After that, Mixtape loses its connection.\n\nCreate a new long-lived token in Music Assistant ({url}, your user profile), then confirm here and paste it into the sign-in that opens."
+          }
+        }
+      }
     }
   }
 }

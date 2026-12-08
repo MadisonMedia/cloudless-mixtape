@@ -96,6 +96,7 @@ class FakeMusicAssistant:
         self.queues: dict[str, dict[str, Any]] = {}
         self.queue_items: dict[str, list[dict[str, Any]]] = {}
         self.answers: dict[str, Any] = {}  # canned results for other commands
+        self.tokens: list[dict[str, Any]] = []  # what auth/tokens answers
         self.sleep: dict[str, float] = {}
         self.playlists: dict[str, list[str]] = {}  # library playlist id -> track URIs
         self._next_item = 0
@@ -333,6 +334,15 @@ class FakeClient:
             uris = server.playlists[str(args["db_playlist_id"])]
             uris[:] = [uri for i, uri in enumerate(uris) if i + 1 not in set(args["positions_to_remove"])]
             return None
+        if command == "auth/tokens":
+            return server.tokens
+        if command in (
+            "music/recommendations",
+            "music/recommendations/items",
+            "music/artists/artist_albums",
+            "music/recently_played_items",
+        ):
+            return []
         raise AssertionError(f"Unexpected command {command}")
 
 

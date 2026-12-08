@@ -49,6 +49,16 @@ Every profile has its own tags. A tag can be shared with everybody: then everybo
 
 The settings list your former songs: songs outside your library that you removed, or rated or tagged without adding them. They keep their rating, tags, dates and plays. From there a song is played, taken back into the library, linked to a track, or forgotten for good. Buttons empty the list of songs removed more than 30 days, six months or a year ago, or all of it; Mixtape asks first and never empties it by itself.
 
+## Discover and follow
+
+The Library tab starts with Discover: new releases of the artists you follow, the provider's own picks for its account holder (for example Apple Music's stations for you), artists similar to the ones you love that are not in your library yet, a mix of their best songs, and what was played lately. Albums, playlists, artists and tags also play shuffled.
+
+You follow an artist from its view or its menu, or let Mixtape follow every artist with two, three or five hearts. Once a day Mixtape looks for new albums and singles at the provider and tells you in a notification.
+
+When something else replaces the queue while Rotation runs, for example an album started in the Music Assistant app, the player offers to resume the mix after it and, for ten minutes, to bring the queue from before back.
+
+Before the Music Assistant token runs out, Home Assistant shows a repair 30 days ahead that leads to signing in with a new token.
+
 ## Actions
 
 All actions take a media player of Music Assistant as their target. `rate`, `set_favorite`, `start_rotation`, `set_rotation` and `export` also take a `profile` by name or id; without it they act for the person who runs them, or for whom the player plays. Only admins and automations act in another person's profile.

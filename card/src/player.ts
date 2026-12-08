@@ -281,6 +281,12 @@ export class MixtapePlayer extends LitElement {
 
   /** The library keeps its place while other tabs show, once it was opened. */
   private _libraryUsed = false;
+  /** Songs taken into the library from the player, so its button goes before the next snapshot says so. */
+  @state() private _addedUris: Set<string> = new Set();
+  /** Interruptions of Rotation already announced, as "player|at". */
+  private _announced = new Set<string>();
+  /** Whether the profile follows the artist an item menu is open for; null while unknown. */
+  @state() private _sheetFollow: { uri: string; id: number | null } | null = null;
 
   override willUpdate(changed: PropertyValues): void {
     if (this.tab === "library") this._libraryUsed = true;
@@ -319,6 +325,57 @@ export class MixtapePlayer extends LitElement {
     this._watchList();
     this._watchScroll();
     this._hintUpdate();
+    this._announceInterruption();
+  }
+
+  /** Right after something replaced the queue under a running Rotation: one message with an undo. */
+  private _announceInterruption(): void {
+    const player = this._player;
+    const gap = player?.interrupted;
+    if (!player || !gap) return;
+    const key = `${player.player_id}|${gap.at}`;
+    if (this._announced.has(key)) return;
+    this._announced.add(key);
+    if (Date.now() / 1000 - gap.at > 30) return;
+    const t = translator(this._hass);
+    this._showToast({ text: t("rotation_interrupted_toast"), undo: gap.undo ? () => void this._resumeRotation(true) : undefined });
+  }
+
+  /** Go on with an interrupted Rotation behind what plays now, or bring the old queue back. */
+  private async _resumeRotation(restore: boolean): Promise<void> {
+    const player = this._player;
+    if (!player || !this._hass) return;
+    const t = translator(this._hass);
+    try {
+      await this._hass.callWS({ type: "cloudless_mixtape/rotation/resume", player_id: player.player_id, ...(restore ? { restore: true } : {}) });
+    } catch (err: any) {
+      if (err?.code === "too_late" || err?.code === "nothing_to_resume") {
+        this._showToast({ text: t(err.code === "too_late" ? "rotation_too_late" : "rotation_nothing_to_resume") });
+        return;
+      }
+      this._fail(err);
+      return;
+    }
+    this._bumpQueue();
+    this._showToast({ text: t(restore ? "rotation_restored" : "rotation_resumed") });
+  }
+
+  private async _dismissInterruption(): Promise<void> {
+    const player = this._player;
+    if (player) await this._ws({ type: "cloudless_mixtape/rotation/dismiss", player_id: player.player_id });
+  }
+
+  /** The hint under the title while a Rotation waits to go on. */
+  private _renderInterrupted(t: Translate, player: PlayerState | undefined): TemplateResult | typeof nothing {
+    const gap = player?.interrupted;
+    if (!gap) return nothing;
+    // While the undo is offered there is no room for words beside three buttons on a phone: the icon says it
+    return html`<span class="chip paused-rotation mx-fade-in" role="group" aria-label=${t("rotation_interrupted")} title=${t("rotation_interrupted")}>
+      ${icon("shuffle")}${gap.undo ? nothing : html`<span>${t("rotation_paused_short")}</span>`}
+      <button class="chip-act" @click=${() => this._resumeRotation(false)}>${t("rotation_resume")}</button>
+      ${gap.undo ? html`<button class="chip-act" @click=${() => this._resumeRotation(true)}>${t("undo")}</button>` : nothing}
+      <button class="chip-x" aria-label=${t("rotation_dismiss")} title=${t("rotation_dismiss")} @click=${this._dismissInterruption}>${icon("close")}</button>
+    </span>`;
   }
 
   /** Queue rows show their actions at once when the panel is wide enough. */
@@ -733,9 +790,11 @@ export class MixtapePlayer extends LitElement {
         <div class="idle-box">
           ${icon("music", "idle-icon")}
           ${tier !== "mini" ? html`<div class="idle-text">${message}</div>` : nothing}
-          ${player && tier !== "mini"
-            ? html`<button class="pill primary" @click=${this._toggleRotation}>${icon("shuffle")}<span>${t("rotation_start")}</span></button>`
-            : nothing}
+          ${player && tier !== "mini" && player.interrupted
+            ? html`<button class="pill primary" @click=${() => this._resumeRotation(false)}>${icon("shuffle")}<span>${t("rotation_resume_long")}</span></button>`
+            : player && tier !== "mini"
+              ? html`<button class="pill primary" @click=${this._toggleRotation}>${icon("shuffle")}<span>${t("rotation_start")}</span></button>`
+              : nothing}
           ${player && tier !== "mini" && this._snapshot?.presets.length
             ? html`<div class="chips center">
                 ${this._snapshot.presets.slice(0, 4).map(
@@ -810,6 +869,7 @@ export class MixtapePlayer extends LitElement {
                   ${icon("sleep")}<span><cloudless-mixtape-countdown .until=${player.sleep_until}></cloudless-mixtape-countdown></span>
                 </button>`
               : nothing}
+            ${rotation ? nothing : this._renderInterrupted(t, player)}
             ${song ? this._renderSongTags(t, song) : nothing}
           </div>
         </div>
@@ -850,6 +910,16 @@ export class MixtapePlayer extends LitElement {
                   this._rate(event.detail, song.song_id ? { song_id: song.song_id } : { player_id: player!.player_id }, song, true)}
               ></cloudless-mixtape-rating>`
             : html`<span></span>`}
+          ${song && song.in_library === false && song.uri && !this._addedUris.has(song.uri)
+            ? html`<button
+                class="lib-add mx-fade-in ${tier === "compact" ? "small" : ""}"
+                aria-label=${t("add_library")}
+                title=${t("add_library")}
+                @click=${() => this._addPlaying(song.uri, attributes.media_title ?? song.title)}
+              >
+                ${icon("libAdd")}${tier === "compact" ? nothing : html`<span>${t("add_library_short")}</span>`}
+              </button>`
+            : nothing}
           ${showNext
             ? html`<button class="next-up" @click=${() => this._open("queue")}>
                 ${icon("queue")}<span class="next-text">${next.title}</span>${this._queue!.total > 1
@@ -2505,6 +2575,35 @@ export class MixtapePlayer extends LitElement {
         if (this._sheet === sheet) this._sheetData = Array.isArray(found) ? found : [];
       });
     }
+    if (sheet.kind === "item" && sheet.item.media_type === "artist" && this._hass) {
+      const uri = sheet.item.uri;
+      this._sheetFollow = null;
+      this._hass
+        .callWS<{ following: boolean; follow_id?: number }>({ type: "cloudless_mixtape/follow/state", uri })
+        .then((state) => {
+          if (this._sheet === sheet) this._sheetFollow = { uri, id: state?.following ? (state.follow_id ?? null) : null };
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  private async _toggleSheetFollow(item: MediaItem): Promise<void> {
+    const follow = this._sheetFollow;
+    if (!follow || !this._hass) return;
+    const t = translator(this._hass);
+    this._closeSheet();
+    try {
+      if (follow.id !== null) {
+        await this._hass.callWS({ type: "cloudless_mixtape/follow/remove", follow_id: follow.id });
+        this._showToast({ text: t("unfollowed", { name: item.title }) });
+      } else {
+        await this._hass.callWS({ type: "cloudless_mixtape/follow/add", uri: item.uri, name: item.title });
+        this._showToast({ text: t("followed", { name: item.title }) });
+      }
+    } catch (err: any) {
+      if (err?.code === "not_an_artist" || err?.code === "no_releases_source") this._showToast({ text: t("follow_unavailable") });
+      else this._fail(err);
+    }
   }
 
   /** The sheet slides down first, then it is gone. */
@@ -2661,9 +2760,19 @@ export class MixtapePlayer extends LitElement {
                 : nothing}`
           : player
             ? html`<button class="sheet-item" @click=${() => this._queueUri(item, "play")}>${icon("play")}<span>${t("play_now")}</span></button>
+                ${item.media_type !== "track"
+                  ? html`<button class="sheet-item" @click=${() => this._queueUri(item, "play", false, true)}>
+                      ${icon("shuffle")}<span>${t("shuffle_play_long")}</span>
+                    </button>`
+                  : nothing}
                 <button class="sheet-item" @click=${() => this._queueUri(item, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
                 <button class="sheet-item" @click=${() => this._queueUri(item, "end")}>${icon("addEnd")}<span>${t("add_end")}</span></button>`
             : nothing}
+        ${item.media_type === "artist" && this._sheetFollow?.uri === item.uri
+          ? html`<button class="sheet-item ${this._sheetFollow.id !== null ? "on" : ""}" @click=${() => this._toggleSheetFollow(item)}>
+              ${icon("bell")}<span>${t(this._sheetFollow.id !== null ? "unfollow" : "follow")}</span>
+            </button>`
+          : nothing}
         ${!item.in_library && item.media_type !== "tag"
           ? html`<button class="sheet-item" @click=${() => this._addToLibrary(item.uri, item.title)}>${icon("libAdd")}<span>${t("add_library")}</span></button>`
           : nothing}
@@ -2871,7 +2980,7 @@ export class MixtapePlayer extends LitElement {
   }
 
   /** Put an item into this player's queue from the menu. Playing at once asks first while music runs. */
-  private async _queueUri(item: MediaItem, mode: "play" | "next" | "end", confirmed = false): Promise<void> {
+  private async _queueUri(item: MediaItem, mode: "play" | "next" | "end", confirmed = false, shuffle = false): Promise<void> {
     const player = this._player;
     if (!player) return;
     const t = translator(this._hass);
@@ -2880,20 +2989,33 @@ export class MixtapePlayer extends LitElement {
       this._showToast({
         text: t("replace_question"),
         actions: [
-          { label: t("replace"), run: () => void this._queueUri(item, "play", true), primary: true },
-          { label: t("rather_next"), run: () => void this._queueUri(item, "next") },
+          { label: t("replace"), run: () => void this._queueUri(item, "play", true, shuffle), primary: true },
+          { label: t("rather_next"), run: () => void this._queueUri(item, "next", false, shuffle) },
           { label: t("cancel"), run: () => undefined },
         ],
       });
       return;
     }
-    await this._enqueue(player, item.uri, item.title, mode);
+    await this._enqueue(player, item.uri, item.title, mode, "", shuffle);
   }
 
   /** Into the queue of a player, with a message that can take it out again. */
-  private async _enqueue(target: PlayerState, uri: string, title: string, mode: "play" | "next" | "end", prefix = ""): Promise<void> {
+  private async _enqueue(
+    target: PlayerState,
+    uri: string,
+    title: string,
+    mode: "play" | "next" | "end",
+    prefix = "",
+    shuffle = false,
+  ): Promise<void> {
     const t = translator(this._hass);
-    const result = await this._ws<{ item_ids?: string[] }>({ type: "cloudless_mixtape/queue/add", player_id: target.player_id, uris: [uri], mode });
+    const result = await this._ws<{ item_ids?: string[] }>({
+      type: "cloudless_mixtape/queue/add",
+      player_id: target.player_id,
+      uris: [uri],
+      mode,
+      ...(shuffle ? { shuffle: true } : {}),
+    });
     if (!result) return;
     if (target.player_id === this._player?.player_id) this._bumpQueue();
     const ids = result === true ? [] : (result.item_ids ?? []);
@@ -2906,15 +3028,25 @@ export class MixtapePlayer extends LitElement {
             this._showToast({ text: t("removed", { title }) });
           }
         : undefined;
-    const text = t(mode === "play" ? "playing_now" : mode === "next" ? "moved_next" : "added_end", { title });
+    const text = t(shuffle ? "shuffle_playing" : mode === "play" ? "playing_now" : mode === "next" ? "moved_next" : "added_end", { title });
     this._showToast({ text: prefix ? `${prefix}: ${text}` : text, undo });
   }
 
-  private async _addToLibrary(uri: string, title: string): Promise<void> {
+  /** The playing song into the library, from the button beside its rating. */
+  private async _addPlaying(uri: string, title: string): Promise<void> {
+    this._addedUris = new Set([...this._addedUris, uri]);
+    if (await this._addToLibrary(uri, title)) return;
+    // Nothing came of it: the button comes back
+    const left = new Set(this._addedUris);
+    left.delete(uri);
+    this._addedUris = left;
+  }
+
+  private async _addToLibrary(uri: string, title: string): Promise<boolean> {
     const t = translator(this._hass);
     const result = await this._ws<{ uri?: string }>({ type: "cloudless_mixtape/library/add", uri });
     this._closeSheet();
-    if (!result) return;
+    if (!result) return false;
     const libraryUri = result === true ? undefined : result.uri;
     this._library()?.markInLibrary(uri, libraryUri);
     const undo = libraryUri
@@ -2926,6 +3058,7 @@ export class MixtapePlayer extends LitElement {
         }
       : undefined;
     this._showToast({ text: t("added_library", { title }), undo });
+    return true;
   }
 
   private async _addToPlaylist(playlist: MediaItem, uris: string[]): Promise<void> {

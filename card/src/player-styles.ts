@@ -240,6 +240,70 @@ export const playerStyles = css`
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .chip.paused-rotation {
+    gap: 4px;
+    padding-right: 4px;
+    pointer-events: auto;
+    position: relative;
+    z-index: 3;
+  }
+  .chip.paused-rotation .chip-act {
+    flex: none;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--mx-on-accent, #111);
+    background: var(--mx-accent);
+  }
+  .chip.paused-rotation .chip-act + .chip-act {
+    color: var(--mx-text);
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .chip.paused-rotation .chip-x {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+  }
+  .chip.paused-rotation .chip-x .ic {
+    width: 14px;
+    height: 14px;
+    color: var(--mx-sub);
+  }
+  .lib-add {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    margin-left: auto;
+    padding: 0 12px 0 10px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    background: rgba(0, 0, 0, 0.38);
+    border: 1px solid var(--mx-line);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    transition: transform calc(var(--mx-t) * 0.15s) var(--mx-ease);
+  }
+  .lib-add:active {
+    transform: scale(0.94);
+  }
+  .lib-add.small {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+  .lib-add .ic {
+    width: 18px;
+    height: 18px;
+    color: var(--mx-accent);
+  }
   .top-actions {
     flex: none;
     display: flex;

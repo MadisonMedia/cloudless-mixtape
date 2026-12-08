@@ -128,6 +128,9 @@ class LibrarySensor(SensorEntity):
             "connected": manager.connected,
             "syncing": manager.syncing,
             "last_sync": datetime.fromtimestamp(last_sync, UTC).isoformat() if last_sync else None,
+            "token_expires": (
+                datetime.fromtimestamp(manager.token_expires, UTC).isoformat() if manager.token_expires else None
+            ),
             "known_songs": stats.songs,
             "favorites": stats.favorites,
             "rated": stats.rated,

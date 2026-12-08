@@ -24,6 +24,9 @@ _LOGGER = logging.getLogger(__name__)
 QUEUE_TARGET = 10  # songs that always wait after the current one; fewer are topped up at once
 PLAYLIST_CACHE = 600  # seconds the members of a source playlist are kept
 SETTING_LAST = "rotation_last:"  # + queue id: what the queue used last
+SETTING_INTERRUPTED = "rotation_interrupted"  # queue id -> a Rotation that something else replaced
+INTERRUPT_UNDO = 600  # seconds in which the queue from before can come back
+INTERRUPT_KEEP = 200  # songs of the queue from before that are kept for that
 
 # What a fresh start does with songs that already wait after the current one
 UPCOMING_AUTO = "auto"  # keep a few, replace a long list such as the rest of an album
@@ -49,6 +52,8 @@ class Session:
     autoplay_before: bool | None = None
     moved: set[str] = field(default_factory=set)  # items we already moved up once
     profile_id: int | None = None  # whose library, ratings and plays it draws from; None: the main profile
+    # The queue as last seen, from the current song on: (uri, whether Rotation put it there)
+    snapshot: list[tuple[str, bool]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +84,7 @@ class RotationEngine:
         self._clock = clock
         self._on_change = on_change
         self._sessions: dict[str, Session] = {}
+        self._interrupted: dict[str, dict[str, Any]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._playlists: dict[tuple[str, str], tuple[float, set[int]]] = {}  # members of source playlists
 
@@ -95,6 +101,37 @@ class RotationEngine:
                 stored["autoplay_before"],
                 profile_id=stored.get("profile_id"),
             )
+        stored = await self._run(self._library.get_setting, SETTING_INTERRUPTED, {})
+        self._interrupted = {str(key): value for key, value in (stored or {}).items() if isinstance(value, dict)}
+
+    def interrupted(self, queue_id: str) -> dict[str, Any] | None:
+        """A Rotation on this queue that something else replaced: its settings and the queue from before."""
+        return self._interrupted.get(queue_id)
+
+    def can_undo(self, queue_id: str) -> bool:
+        """Whether the queue from before an interruption can still come back."""
+        record = self._interrupted.get(queue_id)
+        return bool(record and record.get("queue") and self._clock() - record.get("at", 0) <= INTERRUPT_UNDO)
+
+    async def dismiss(self, queue_id: str) -> None:
+        """Forget an interrupted Rotation."""
+        if self._interrupted.pop(queue_id, None) is not None:
+            await self._run(self._library.set_setting, SETTING_INTERRUPTED, self._interrupted)
+            self._changed(queue_id)
+
+    async def _interrupt(self, session: Session) -> None:
+        self._interrupted[session.queue_id] = {
+            "settings": session.settings,
+            "preset_id": session.preset_id,
+            "profile_id": session.profile_id,
+            "at": self._clock(),
+            "queue": [[uri, ours] for uri, ours in session.snapshot[:INTERRUPT_KEEP]],
+        }
+        await self._run(self._library.set_setting, SETTING_INTERRUPTED, self._interrupted)
+
+    async def _forget_interruption(self, queue_id: str) -> None:
+        if self._interrupted.pop(queue_id, None) is not None:
+            await self._run(self._library.set_setting, SETTING_INTERRUPTED, self._interrupted)
 
     def session(self, queue_id: str) -> Session | None:
         return self._sessions.get(queue_id)
@@ -212,6 +249,7 @@ class RotationEngine:
             await self._run(
                 self._library.set_setting, SETTING_LAST + queue_id, {"settings": settings, "preset_id": preset_id}
             )
+            await self._forget_interruption(queue_id)
         self._changed(queue_id)
         return session
 
@@ -242,6 +280,7 @@ class RotationEngine:
             SETTING_LAST + queue_id,
             {"settings": session.settings, "preset_id": session.preset_id},
         )
+        await self._forget_interruption(queue_id)
         return session
 
     async def update(self, queue_id: str, settings: dict[str, Any], preset_id: int | None = None) -> Session:
@@ -258,6 +297,7 @@ class RotationEngine:
         """
         async with self._lock(queue_id):
             session = self._sessions.pop(queue_id, None)
+            await self._forget_interruption(queue_id)
             if session is None:
                 return
             await self._end(session, forget)
@@ -300,12 +340,18 @@ class RotationEngine:
                 items = await backend.queue_items(queue_id)
                 before = list(session.auto_items)
                 ended = await self._reconcile(backend, session, queue, items)
+                if not ended:
+                    ours = set(session.auto_items)
+                    current = max(queue.current_index or 0, 0)
+                    session.snapshot = [(item.uri, item.item_id in ours) for item in items[current:] if item.uri]
             except BackendError as err:
                 _LOGGER.debug("Rotation could not look after queue %s: %s", queue_id, err)
                 return
             if ended:
                 self._sessions.pop(queue_id, None)
                 await self._end(session)
+                # Something else replaced the queue: Rotation can be resumed, or the queue brought back
+                await self._interrupt(session)
             elif session.auto_items != before:
                 await self._save(session)
         if ended or self._sessions.get(queue_id) is not None:

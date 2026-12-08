@@ -196,6 +196,29 @@ async def ws_rotation_start(hass: HomeAssistant, connection: Any, msg: dict[str,
     return manager.player_state(queue_id, _pid(msg))
 
 
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/rotation/resume",
+        vol.Required("player_id"): str,
+        vol.Optional("restore", default=False): bool,
+    }
+)
+async def ws_rotation_resume(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Go on with a Rotation something else replaced; with `restore`, bring the queue from before back."""
+    queue_id = _queue(manager, msg["player_id"])
+    await manager.async_resume_rotation(queue_id, msg["restore"])
+    return manager.player_state(queue_id, _pid(msg))
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/rotation/dismiss", vol.Required("player_id"): str})
+async def ws_rotation_dismiss(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    queue_id = _queue(manager, msg["player_id"])
+    await manager.async_dismiss_rotation(queue_id)
+    return manager.player_state(queue_id, _pid(msg))
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/rotation/stop", vol.Required("player_id"): str})
 async def ws_rotation_stop(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     queue_id = _queue(manager, msg["player_id"])
@@ -277,12 +300,15 @@ async def ws_queue_play(hass: HomeAssistant, connection: Any, msg: dict[str, Any
         vol.Required("uris"): vol.All([str], vol.Length(min=1, max=500)),
         vol.Optional("mode", default="end"): vol.In(["end", "next", "play"]),
         vol.Optional("position"): vol.All(int, vol.Range(min=0)),
+        vol.Optional("shuffle", default=False): bool,
     }
 )
 async def ws_queue_add(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    """Put tracks into a queue. The answer names the new items, to take them out again."""
+    """Put tracks into a queue, or albums and the like shuffled. The answer names the new items, to take them out."""
     queue_id = _queue(manager, msg["player_id"])
-    item_ids = await manager.async_queue_add(queue_id, msg["uris"], msg["mode"], msg.get("position"), _pid(msg))
+    item_ids = await manager.async_queue_add(
+        queue_id, msg["uris"], msg["mode"], msg.get("position"), _pid(msg), msg["shuffle"]
+    )
     return {"item_ids": item_ids}
 
 
@@ -669,6 +695,46 @@ async def ws_former_delete(hass: HomeAssistant, connection: Any, msg: dict[str, 
     )
 
 
+# ------------------------------------------------------- discover and follow
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/discover", vol.Optional("refresh", default=False): bool})
+async def ws_discover(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Suggestions: new releases of followed artists, the provider's picks, similar artists and new songs."""
+    return await manager.async_discover(_pid(msg), msg["refresh"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/follow/list"})
+async def ws_follow_list(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_follows(_pid(msg))
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/follow/add", vol.Required("uri"): str, vol.Optional("name"): str})
+async def ws_follow_add(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_follow(msg["uri"], msg.get("name"), msg["_actor"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/follow/remove", vol.Required("follow_id"): int})
+async def ws_follow_remove(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.async_unfollow(msg["follow_id"], msg["_actor"])
+    return {}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/follow/state", vol.Required("uri"): str, vol.Optional("name"): str})
+async def ws_follow_state(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_follow_state(msg["uri"], msg.get("name"), _pid(msg))
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/follow/settings", vol.Required("auto_min"): vol.In([0, 2, 3, 5])})
+async def ws_follow_settings(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_follow_settings(msg["auto_min"], msg["_actor"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/follow/check"})
+async def ws_follow_check(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    return await manager.async_check_follows()
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/unlinked"})
 async def ws_unlinked(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """Songs with a rating or a heart that are not in the library."""
@@ -905,5 +971,14 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_former,
         ws_former_restore,
         ws_former_delete,
+        ws_rotation_resume,
+        ws_rotation_dismiss,
+        ws_discover,
+        ws_follow_list,
+        ws_follow_add,
+        ws_follow_remove,
+        ws_follow_state,
+        ws_follow_settings,
+        ws_follow_check,
     ):
         websocket_api.async_register_command(hass, command)

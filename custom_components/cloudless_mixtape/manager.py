@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import logging
 from pathlib import Path
+import random
 import time
 from typing import Any
 import uuid
@@ -21,6 +22,7 @@ from homeassistant.const import CONF_TOKEN, CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
@@ -32,6 +34,7 @@ from .const import (
     DATABASE_FILE,
     DEFAULT_PRESETS,
     DEFAULT_SYNC_INTERVAL,
+    DOMAIN,
     PLAYLIST_INTERVAL,
     PLAYLIST_PREFIX,
     PLAYLIST_SIZE,
@@ -49,6 +52,7 @@ from .core.library import (
     OWN_PROVIDER,
     SETTING_PRESETS_SEEDED,
     Library,
+    follow_key,
     own_uri,
 )
 from .core.lyrics import parse_lrc, strip_lrc
@@ -127,6 +131,17 @@ SETTING_PLAYER_PROFILES = "player_profiles"  # queue -> the profile that started
 SETTING_PLAYER_DEFAULTS = "player_default_profiles"  # queue -> the profile it plays for when nobody started it
 SETTING_CHANGE_DAYS = "change_log_days"
 DEFAULT_CHANGE_DAYS = 365
+TOKEN_WARN_DAYS = 30  # a repair issue this long before the Music Assistant token runs out
+TOKEN_URGENT_DAYS = 7  # from then on it is an error
+ISSUE_TOKEN = "token_expiring"
+DAILY = timedelta(hours=24)
+SETTING_FOLLOW_CHECKED = "follow_checked_at"
+SETTING_FOLLOW_AUTO = "follow_auto_min"  # per profile: follow artists with this many hearts, 0 = off
+SETTING_FOLLOW_TOLD = "follow_notified_at"  # per profile: releases up to then were announced
+FOLLOW_AUTO_CHOICES = (0, 2, 3, 5)
+FOLLOW_DUE = 20 * 3600  # a check after connecting only when the last one is this old
+DISCOVER_TTL = 6 * 3600  # seconds suggestions are kept per profile
+DISCOVER_CALL_TIMEOUT = 25  # lookups at the provider take a few seconds each
 
 
 class MixtapeManager:
@@ -171,6 +186,11 @@ class MixtapeManager:
         self._sync_handle: asyncio.TimerHandle | None = None
         self._unsub_interval: Any = None
         self._unsub_playlists: Any = None
+        self._unsub_daily: Any = None
+        self.token_expires: int | None = None  # when the Music Assistant token runs out
+        self._follow_lock = asyncio.Lock()
+        self._discover: dict[int, dict[str, Any]] = {}  # profile -> suggestions and when they were built
+        self._discover_locks: dict[int, asyncio.Lock] = {}
         self._playlist_lock = asyncio.Lock()
         self._stopping = False
         self.groups = GroupKeeper(self)
@@ -201,10 +221,13 @@ class MixtapeManager:
             self._unsub_playlists = async_track_time_interval(
                 self.hass, self._async_playlist_interval, timedelta(minutes=PLAYLIST_INTERVAL)
             )
+        self._unsub_daily = async_track_time_interval(self.hass, self._async_daily, DAILY)
 
     async def async_stop(self) -> None:
         self._stopping = True
         self.groups.stop()
+        if self._unsub_daily is not None:
+            self._unsub_daily()
         if self._unsub_interval is not None:
             self._unsub_interval()
         if self._unsub_playlists is not None:
@@ -725,6 +748,43 @@ class MixtapeManager:
         await self._async_refresh_songs()
         if self.entry.options.get(CONF_PRESET_PLAYLISTS):
             await self.async_write_playlists()
+        await self._async_check_token()
+        await self.async_check_follows(due_only=True)
+
+    async def _async_daily(self, _now: Any) -> None:
+        await self._async_check_token()
+        await self.async_check_follows()
+
+    async def _async_check_token(self) -> None:
+        """Warn in Home Assistant's repairs before the Music Assistant token runs out."""
+        backend = self.backend
+        if backend is None or self._stopping:
+            return
+        try:
+            expires = await backend.token_expires(str(self.entry.data.get(CONF_TOKEN, "")))
+        except BackendError as err:
+            _LOGGER.debug("Could not read when the token runs out: %s", err)
+            return
+        self.token_expires = expires
+        days = None if expires is None else (expires - time.time()) / 86400
+        if days is None or days > TOKEN_WARN_DAYS:
+            ir.async_delete_issue(self.hass, DOMAIN, ISSUE_TOKEN)
+        else:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                ISSUE_TOKEN,
+                is_fixable=True,
+                severity=ir.IssueSeverity.ERROR if days <= TOKEN_URGENT_DAYS else ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_TOKEN,
+                translation_placeholders={
+                    "days": str(max(0, int(days))),
+                    "date": datetime.fromtimestamp(expires, UTC).astimezone().strftime("%Y-%m-%d"),
+                    "url": str(self.entry.data.get(CONF_URL, "")),
+                },
+                data={"entry_id": self.entry.entry_id},
+            )
+        async_dispatcher_send(self.hass, self.signal)
 
     async def _async_playlist_interval(self, _now: Any) -> None:
         await self.async_write_playlists()
@@ -962,16 +1022,22 @@ class MixtapeManager:
         mode: str = "end",
         position: int | None = None,
         profile: int | None = None,
+        shuffle: bool = False,
     ) -> list[str]:
         """Put tracks into a queue: at the end, next, or playing at once.
 
         With a position, one track lands at that place of what comes next. That takes a removal back.
+        With `shuffle`, albums, playlists, artists and tags become their tracks in a random order; the
+        backend's own shuffle stays off, because it works against Rotation.
         Who plays something at once owns the player from then on.
         Returns the queue item ids of what came in, so it can be taken out again.
         """
         backend = self._queue_backend(queue_id)
         if not uris:
             return []
+        if shuffle:
+            uris = await self._async_track_uris(uris, profile)
+            random.shuffle(uris)
         uris = await self._async_playable(uris, profile)
         if mode == "play" and position is None:
             await self._async_claim(queue_id, profile)
@@ -994,6 +1060,55 @@ class MixtapeManager:
             return [items[fresh].item_id]
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
+
+    async def _async_track_uris(self, uris: list[str], profile: int | None) -> list[str]:
+        """The tracks behind albums, playlists, artists and tags, in their order."""
+        found: list[str] = []
+        for uri in uris:
+            provider, media_type, item_id = split_uri(uri)
+            if provider == OWN_PROVIDER:
+                song_ids = await self.hass.async_add_executor_job(self.library.songs_of, uri, profile)
+                found.extend(await self.hass.async_add_executor_job(self.library.play_uris, song_ids))
+            elif media_type in ("album", "playlist", "artist"):
+                try:
+                    children = await self._browse_backend().children(media_type, item_id, provider)
+                except BackendError as err:
+                    raise MixtapeError("backend_failed", str(err)) from err
+                found.extend(entry.uri for entry in children.get("tracks", [])[:CHILDREN_LIMIT] if entry.uri)
+            else:
+                found.append(uri)
+        if not found:
+            raise MixtapeError("unknown_song")
+        return list(dict.fromkeys(found))
+
+    async def async_resume_rotation(self, queue_id: str, restore: bool = False) -> None:
+        """Go on with a Rotation that something else replaced: behind what plays now, or with the queue from before."""
+        self._queue_backend(queue_id)
+        record = self.engine.interrupted(queue_id)
+        if record is None:
+            raise MixtapeError("nothing_to_resume")
+        settings, preset_id, profile = record["settings"], record.get("preset_id"), record.get("profile_id")
+        adopt = None
+        if restore:
+            if not self.engine.can_undo(queue_id):
+                raise MixtapeError("too_late")
+            backend = self._queue_backend(queue_id)
+            before = [(str(uri), bool(ours)) for uri, ours in record["queue"]]
+            try:
+                await backend.enqueue(queue_id, [uri for uri, _ in before], ENQUEUE_REPLACE)
+                after = await backend.queue_items(queue_id)
+            except BackendError as err:
+                raise MixtapeError("backend_failed", str(err)) from err
+            adopt = _carried(before, [(entry.item_id, entry.uri) for entry in after])
+        try:
+            await self.engine.start(queue_id, settings, preset_id, UPCOMING_KEEP, profile, adopt=adopt)
+        except RotationError as err:
+            raise MixtapeError("rotation_failed", str(err)) from err
+        await self._async_claim(queue_id, profile)
+
+    async def async_dismiss_rotation(self, queue_id: str) -> None:
+        self._queue_backend(queue_id)
+        await self.engine.dismiss(queue_id)
 
     async def async_transfer(self, source_id: str, target_id: str) -> None:
         """Move the music from one player to another. A running Rotation moves along."""
@@ -1546,6 +1661,314 @@ class MixtapeManager:
             await self._async_refresh_songs()
             await self._async_refresh_stats()
         return result
+
+    # ---------------------------------------------------------- followed artists
+
+    async def async_follows(self, profile: int | None = None) -> dict[str, Any]:
+        pid = profile or self.main_profile
+        artists = await self.hass.async_add_executor_job(self.library.follows, pid)
+        auto = await self.hass.async_add_executor_job(self.library.get_profile_setting, pid, SETTING_FOLLOW_AUTO, 0)
+        checked = await self.hass.async_add_executor_job(self.library.get_setting, SETTING_FOLLOW_CHECKED, None)
+        return {"artists": artists, "auto_min": auto or 0, "checked_at": checked}
+
+    async def async_follow(self, uri: str, name: str | None = None, actor: Actor | None = None) -> dict[str, Any]:
+        """Follow an artist from the library or a provider. Its releases are looked at once."""
+        actor = actor or Actor(self.main_profile)
+        pid = actor.profile_id or self.main_profile
+        source, found_name, image, albums = await self._async_artist_source(uri, name, pid)
+        entry = await self.hass.async_add_executor_job(
+            lambda: self.library.follow(found_name, source, uri, image, False, pid)
+        )
+        await self.hass.async_add_executor_job(self.library.record_releases, source, albums, datetime.now(UTC).year)
+        self._discover.pop(pid, None)
+        return await self._async_follow_entry(pid, entry["id"]) if entry else entry
+
+    async def _async_follow_entry(self, profile: int, follow_id: int) -> dict[str, Any]:
+        follows = await self.hass.async_add_executor_job(self.library.follows, profile)
+        return next((entry for entry in follows if entry["id"] == follow_id), {})
+
+    async def async_unfollow(self, follow_id: int, actor: Actor | None = None) -> None:
+        actor = actor or Actor(self.main_profile)
+        try:
+            await self.hass.async_add_executor_job(self.library.unfollow, follow_id, actor.profile_id)
+        except KeyError as err:
+            raise MixtapeError("unknown_follow") from err
+        self._discover.pop(actor.profile_id or self.main_profile, None)
+
+    async def async_follow_state(self, uri: str, name: str | None, profile: int | None = None) -> dict[str, Any]:
+        found = await self.hass.async_add_executor_job(self.library.follow_state, uri, name or "", profile)
+        return {"following": found is not None, **({"follow_id": found["id"]} if found else {})}
+
+    async def async_follow_settings(self, auto_min: int, actor: Actor | None = None) -> dict[str, Any]:
+        actor = actor or Actor(self.main_profile)
+        if auto_min not in FOLLOW_AUTO_CHOICES:
+            raise MixtapeError("unsupported")
+        await self.hass.async_add_executor_job(
+            self.library.set_profile_setting, actor.profile_id, SETTING_FOLLOW_AUTO, auto_min
+        )
+        if auto_min:
+            self._background(self.async_check_follows())
+        return {"auto_min": auto_min}
+
+    async def _async_artist_source(
+        self, uri: str, name: str | None, profile: int | None
+    ) -> tuple[str, str, str | None, list[dict[str, Any]]]:
+        """The address at a provider where an artist's releases are listed, with name, picture and releases."""
+        backend = self._browse_backend()
+        provider, media_type, _ = split_uri(uri)
+        try:
+            if provider == OWN_PROVIDER:
+                # An artist of a library that lives in Mixtape: ask the backend through one of its songs
+                song_ids = await self.hass.async_add_executor_job(self.library.songs_of, uri, profile)
+                tracks = await self.hass.async_add_executor_job(self.library.play_uris, song_ids[:1])
+                artists = await backend.track_artists(tracks[0]) if tracks else []
+                if not artists:
+                    raise MixtapeError("no_releases_source")
+                uri = artists[0].uri
+                provider, media_type, _ = split_uri(uri)
+            elif media_type == "track":
+                artists = await backend.track_artists(uri)
+                if not artists:
+                    raise MixtapeError("not_an_artist")
+                uri = artists[0].uri
+                provider, media_type, _ = split_uri(uri)
+            if media_type != "artist":
+                raise MixtapeError("not_an_artist")
+            entry = await backend.item(uri)
+            raw = await backend.raw_item(uri)
+            candidates = [] if provider == "library" else [uri]
+            for mapping in (raw or {}).get("provider_mappings") or []:
+                domain, instance, item_id = (
+                    mapping.get("provider_domain"),
+                    mapping.get("provider_instance"),
+                    mapping.get("item_id"),
+                )
+                if domain in ("library", "builtin") or not instance or not item_id:
+                    continue
+                candidates.append(f"{instance}://artist/{item_id}")
+            for candidate in dict.fromkeys(candidates):
+                with contextlib.suppress(BackendError):
+                    albums = await backend.artist_albums(candidate)
+                    if albums:
+                        title = name or (entry.title if entry else "") or str((raw or {}).get("name") or "")
+                        return candidate, title, entry.image if entry else None, albums
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        raise MixtapeError("no_releases_source")
+
+    async def async_check_follows(self, due_only: bool = False) -> dict[str, int]:
+        """Look for new releases of followed artists, follow artists with enough hearts, and tell people."""
+        backend = self.backend
+        if backend is None or self._stopping:
+            return {"artists": 0, "new": 0}
+        async with self._follow_lock:
+            now = int(time.time())
+            last = await self.hass.async_add_executor_job(self.library.get_setting, SETTING_FOLLOW_CHECKED, 0)
+            if due_only and now - int(last or 0) < FOLLOW_DUE:
+                return {"artists": 0, "new": 0}
+            year = datetime.now(UTC).year
+            for profile in [entry["id"] for entry in self.profiles]:
+                minimum = await self.hass.async_add_executor_job(
+                    self.library.get_profile_setting, profile, SETTING_FOLLOW_AUTO, 0
+                )
+                if not minimum:
+                    continue
+                for artist in (await self.hass.async_add_executor_job(self.library.hearted_artists, profile, minimum))[
+                    :20
+                ]:
+                    try:
+                        source, name, image, albums = await self._async_artist_source(
+                            artist["uri"], artist["name"], profile
+                        )
+                    except MixtapeError as err:
+                        _LOGGER.debug("Cannot follow %s: %s", artist["name"], err)
+                        continue
+                    await self.hass.async_add_executor_job(
+                        lambda s=source, n=name, i=image, p=profile: self.library.follow(n, s, "", i, True, p)
+                    )
+                    await self.hass.async_add_executor_job(self.library.record_releases, source, albums, year)
+            uris = await self.hass.async_add_executor_job(self.library.followed_artist_uris)
+            fresh: list[dict[str, Any]] = []
+            for uri in uris:
+                try:
+                    albums = await backend.artist_albums(uri)
+                except BackendError as err:
+                    _LOGGER.debug("No releases for %s: %s", uri, err)
+                    continue
+                fresh += await self.hass.async_add_executor_job(self.library.record_releases, uri, albums, year)
+            await self.hass.async_add_executor_job(self.library.set_setting, SETTING_FOLLOW_CHECKED, now)
+            for profile in [entry["id"] for entry in self.profiles]:
+                await self._async_announce(profile, now)
+            if fresh:
+                self._discover.clear()
+            return {"artists": len(uris), "new": len(fresh)}
+
+    async def _async_announce(self, profile: int, now: int) -> None:
+        """One notification per profile with the releases it was not told about yet."""
+        told = await self.hass.async_add_executor_job(
+            self.library.get_profile_setting, profile, SETTING_FOLLOW_TOLD, None
+        )
+        # Releases found from now on are told about; on the first look there are none yet anyway
+        releases = await self.hass.async_add_executor_job(
+            self.library.announced_since, profile, int(told) if told is not None else now - 1
+        )
+        if not releases:
+            return
+        german = (self.hass.config.language or "en").startswith("de")
+        lines = "\n".join(
+            f"- {release['artist']} – {release['name']}" + (f" ({release['year']})" if release.get("year") else "")
+            for release in releases[:20]
+        )
+        several = len(self.profiles) > 1
+        who = f" ({self.profile_name(profile)})" if several else ""
+        title = f"Neu von deinen Künstlern{who}" if german else f"New from your artists{who}"
+        hint = (
+            "Zu finden in der Mixtape-Card unter Mediathek → Entdecken."
+            if german
+            else "Find them in the Mixtape card under Library → Discover."
+        )
+        persistent_notification.async_create(
+            self.hass, f"{lines}\n\n{hint}", title, notification_id=f"cloudless_mixtape_releases_{profile}"
+        )
+        newest = max(int(release["first_seen"]) for release in releases)
+        await self.hass.async_add_executor_job(self.library.set_profile_setting, profile, SETTING_FOLLOW_TOLD, newest)
+
+    # ------------------------------------------------------------------ discover
+
+    async def async_discover(self, profile: int | None = None, refresh: bool = False) -> dict[str, Any]:
+        """Suggestions for a profile: new releases of its artists, the provider's picks, similar artists, new songs."""
+        pid = profile or self.main_profile
+        cached = self._discover.get(pid)
+        if cached and not refresh and time.time() - cached["built_at"] < DISCOVER_TTL:
+            return cached
+        async with self._discover_locks.setdefault(pid, asyncio.Lock()):
+            cached = self._discover.get(pid)
+            if cached and not refresh and time.time() - cached["built_at"] < DISCOVER_TTL:
+                return cached
+            rows: list[dict[str, Any]] = []
+            releases = await self.hass.async_add_executor_job(self.library.new_releases, pid)
+            if releases:
+                rows.append(
+                    {
+                        "id": "new_releases",
+                        "kind": "albums",
+                        "title": "",
+                        "source": "followed",
+                        "items": [_release_entry(release) for release in releases[:40]],
+                    }
+                )
+            if self._is_main_profile(pid):
+                rows += await self._async_provider_rows(pid)
+            rows += await self._async_similar_rows(pid)
+            with contextlib.suppress(MixtapeError):
+                recent = await self.async_recent(12, pid)
+                if recent:
+                    rows.append(
+                        {"id": "recent", "kind": "mixed", "title": "", "source": "music_assistant", "items": recent}
+                    )
+            result = {"rows": rows, "built_at": int(time.time())}
+            # Rows that came out empty because the provider did not answer are tried again next time
+            if rows:
+                self._discover[pid] = result
+            return result
+
+    async def _async_provider_rows(self, profile: int) -> list[dict[str, Any]]:
+        """The provider's own picks for its account, such as Apple Music's stations for you."""
+        backend = self._browse_backend()
+        try:
+            listing = await asyncio.wait_for(backend.recommendations(), DISCOVER_CALL_TIMEOUT)
+        except (BackendError, TimeoutError) as err:
+            _LOGGER.debug("No recommendations: %s", err)
+            return []
+        rows = []
+        for row in listing:
+            provider = str(row.get("provider") or "")
+            # Music Assistant's own rows come from the library and bring nothing new
+            if not provider or provider in ("recommendations", "musicbrainz", "library", "builtin"):
+                continue
+            try:
+                entries = await asyncio.wait_for(
+                    backend.recommendation_items(provider, str(row.get("item_id"))), DISCOVER_CALL_TIMEOUT
+                )
+            except (BackendError, TimeoutError) as err:
+                _LOGGER.debug("No items for %s: %s", row.get("name"), err)
+                continue
+            if not entries:
+                continue
+            kinds = {entry.media_type for entry in entries}
+            rows.append(
+                {
+                    "id": f"provider:{provider}:{row.get('item_id')}",
+                    "kind": f"{kinds.pop()}s" if len(kinds) == 1 else "mixed",
+                    "title": str(row.get("name") or ""),
+                    "source": provider.split("--")[0],
+                    "items": await self._async_entries(entries[:30], profile),
+                }
+            )
+        return rows
+
+    async def _async_similar_rows(self, profile: int) -> list[dict[str, Any]]:
+        """Artists like those a profile loves that it does not have yet, and their best songs."""
+        backend = self._browse_backend()
+        seeds = await self.hass.async_add_executor_job(self.library.taste_artists, profile, 10)
+        if not seeds:
+            return []
+        known = await self.hass.async_add_executor_job(self.library.library_artist_keys, profile)
+        chosen = random.sample(seeds, min(3, len(seeds)))
+
+        async def similar(seed: dict[str, Any]) -> tuple[dict[str, Any], list[MediaEntry]]:
+            artists = await asyncio.wait_for(backend.track_artists(seed["uri"]), DISCOVER_CALL_TIMEOUT)
+            if not artists:
+                return seed, []
+            found = await asyncio.wait_for(backend.similar_artists(artists[0].uri, 15), DISCOVER_CALL_TIMEOUT)
+            return seed, [artist for artist in found if follow_key(artist.title) not in known][:12]
+
+        rows: list[dict[str, Any]] = []
+        pool: list[MediaEntry] = []
+        for outcome in await asyncio.gather(*(similar(seed) for seed in chosen), return_exceptions=True):
+            if isinstance(outcome, BaseException):
+                _LOGGER.debug("No similar artists: %s", outcome)
+                continue
+            seed, artists = outcome
+            if not artists:
+                continue
+            rows.append(
+                {
+                    "id": f"similar:{seed['artist_key']}",
+                    "kind": "artists",
+                    "title": "",
+                    "seed": seed["name"],
+                    "source": "similar",
+                    "items": await self._async_entries(artists, profile),
+                }
+            )
+            pool.extend(artists[:4])
+        fresh = await self._async_fresh_tracks(pool[:8], profile)
+        if fresh:
+            rows.append({"id": "fresh_tracks", "kind": "tracks", "title": "", "source": "similar", "items": fresh})
+        return rows
+
+    async def _async_fresh_tracks(self, artists: list[MediaEntry], profile: int) -> list[dict[str, Any]]:
+        """Two of the best songs of each artist that the profile neither has nor rated low, mixed."""
+        backend = self._browse_backend()
+        found = await asyncio.gather(
+            *(asyncio.wait_for(backend.artist_top_tracks(artist.uri, 6), DISCOVER_CALL_TIMEOUT) for artist in artists),
+            return_exceptions=True,
+        )
+        picked: list[MediaEntry] = []
+        for tracks in found:
+            if isinstance(tracks, BaseException):
+                continue
+            known = await self.async_lookup([track.uri for track in tracks], profile)
+            fitting = [
+                track
+                for track in tracks
+                if not known.get(track.uri, {}).get("in_library")
+                and (known.get(track.uri, {}).get("rating") or 100) >= 50
+            ]
+            picked.extend(fitting[:2])
+        random.shuffle(picked)
+        return await self._async_entries(picked[:16], profile)
 
     # ------------------------------------------------------------- player extras
 
@@ -2115,6 +2538,7 @@ class MixtapeManager:
             "lyrics_offset": self.lyrics_offsets.get(queue_id, 0),
             "song": self.song_view(queue_id, profile),
             "profile": {"id": owner, "name": self.profile_name(owner)},
+            "interrupted": self._interruption(queue_id, profile),
             "rotation": None
             if session is None
             else {
@@ -2124,6 +2548,19 @@ class MixtapeManager:
                 "auto_items": list(session.auto_items),
                 "profile_id": rotation_profile,
             },
+        }
+
+    def _interruption(self, queue_id: str, profile: int) -> dict[str, Any] | None:
+        record = self.engine.interrupted(queue_id)
+        if record is None or self.engine.session(queue_id) is not None:
+            return None
+        owner = record.get("profile_id") or self.main_profile
+        preset = next((p for p in self.presets_of(owner) if p["id"] == record.get("preset_id")), None)
+        return {
+            "at": record.get("at"),
+            "preset": preset["name"] if preset else None,
+            "profile_id": owner,
+            "undo": self.engine.can_undo(queue_id),
         }
 
     def snapshot(self, profile: int | None = None) -> dict[str, Any]:
@@ -2139,6 +2576,7 @@ class MixtapeManager:
                 {key: tag[key] for key in ("id", "name", "color", "shared", "own", "can_edit")}
                 for tag in self.tags_of(profile)
             ],
+            "token_expires": self.token_expires,
             "saved_groups": self.saved_groups,
             "active_groups": self.groups.snapshot(),
             "players": [
@@ -2206,6 +2644,29 @@ def _cell(key: str, value: Any) -> Any:
     if key.endswith("_at") or key == "last_played":
         return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S")
     return value
+
+
+def _release_entry(release: dict[str, Any]) -> dict[str, Any]:
+    """A release of a followed artist as an entry of a list."""
+    provider, _, item_id = split_uri(release["uri"])
+    return {
+        "media_type": "album",
+        "uri": release["uri"],
+        "item_id": item_id,
+        "provider": provider,
+        "title": release["name"],
+        "version": "",
+        "artists": [release["artist"]],
+        "album": "",
+        "duration": 0,
+        "year": release.get("year"),
+        "owner": "",
+        "image": release.get("image"),
+        "favorite": False,
+        "in_library": False,
+        "album_type": release.get("album_type") or "",
+        "first_seen": release.get("first_seen"),
+    }
 
 
 def _carried(before: list[tuple[str, bool]], after: list[tuple[str, str]]) -> list[str]:

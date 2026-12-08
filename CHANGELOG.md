@@ -52,6 +52,13 @@ The foundation. Not released yet.
 - Shared tags: a tag can be shared with every profile. Everybody can put it on songs, from their library or the catalog, and a mix with it plays every song that has it, also those outside one's own library. Everybody may rename and recolour a shared tag unless its owner switches that off; sharing and deleting stay with the owner.
 - Former songs in the settings: every song outside the library that the profile knows something about, removed ones and others rated or tagged, with rating, tags, dates and plays, sorted and filtered. From there a song is played, taken back into the library, linked, or forgotten for good. Buttons empty the list of songs removed more than 30 days, six months or a year ago, or all of it, after a question with the numbers. The list of unlinked songs is part of it now.
 
+- Rotation remembers an interruption: when something else replaces the queue, the player offers "Resume" (the mix goes on after what plays now) and, for ten minutes, "Undo", which brings the queue from before back with Rotation's part. It survives a restart.
+- A repair in Home Assistant before the Music Assistant token runs out: a warning 30 days ahead, an error 7 days ahead, and fixing it opens the sign-in for a new token. The date is also on the library sensor and in the card's settings for admins.
+- Discover: the Library tab starts with new releases of followed artists, the provider's picks for the main profile (such as Apple Music's stations for you), artists similar to the ones you love that you do not have yet, new songs by them, and what was played lately. Suggestions are kept for six hours and can be reloaded.
+- Following artists: from an artist's view or menu, or automatically for artists with 2, 3 or 5 hearts. Mixtape looks for new albums and singles every day and tells each profile in a notification. Followed artists are listed in the settings.
+- Shuffle: albums, playlists, artists and tags play in a random order from their view or menu, without Music Assistant's own shuffle.
+- A visible "Add to library" button in the player for a song that is not in the library, for example from one of the provider's automatic playlists.
+
 ### Changed
 
 - Zero stars are gone: zero means not rated, the lowest rating is half a star. Old zero ratings become unrated.

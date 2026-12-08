@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -265,6 +265,37 @@ _SCHEMA_V7 = """
 ALTER TABLE tags ADD COLUMN editable INTEGER NOT NULL DEFAULT 1;
 """
 
+# Artists a person follows, and what their providers have released
+_SCHEMA_V8 = """
+CREATE TABLE followed_artists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    artist_key TEXT NOT NULL,
+    uri TEXT NOT NULL,                       -- the artist at a provider, where releases are looked up
+    source_uri TEXT NOT NULL DEFAULT '',     -- the address it was followed from, e.g. library://artist/12
+    image TEXT,
+    auto INTEGER NOT NULL DEFAULT 0,         -- followed because of its hearts
+    active INTEGER NOT NULL DEFAULT 1,       -- 0: an automatic one that was taken away, so it does not come back
+    created_at INTEGER NOT NULL,
+    UNIQUE (profile_id, artist_key)
+);
+
+CREATE TABLE artist_releases (
+    artist_uri TEXT NOT NULL,
+    uri TEXT NOT NULL,
+    name TEXT NOT NULL,
+    album_type TEXT NOT NULL DEFAULT '',
+    year INTEGER,
+    image TEXT,
+    first_seen INTEGER NOT NULL,
+    new INTEGER NOT NULL DEFAULT 0,          -- shown as new
+    announced INTEGER NOT NULL DEFAULT 0,    -- came after the first look, so people are told
+    PRIMARY KEY (artist_uri, uri)
+);
+CREATE INDEX artist_releases_seen ON artist_releases (first_seen);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -273,6 +304,7 @@ _MIGRATIONS: dict[int, str] = {
     5: _SCHEMA_V5,
     6: _SCHEMA_V6,
     7: _SCHEMA_V7,
+    8: _SCHEMA_V8,
 }
 
 

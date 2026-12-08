@@ -49,6 +49,16 @@ Jedes Profil hat eigene Tags. Ein Tag lässt sich für alle freigeben: Dann kann
 
 Die Einstellungen zeigen deine früheren Songs: Songs außerhalb deiner Mediathek, die du entfernt oder bewertet oder getaggt hast, ohne sie hinzuzufügen. Sie behalten Bewertung, Tags, Daten und Wiedergaben. Von dort lässt sich ein Song anhören, wieder zur Mediathek hinzufügen, mit einem Titel verknüpfen oder endgültig löschen. Knöpfe leeren die Liste von Songs, die vor mehr als 30 Tagen, sechs Monaten oder einem Jahr entfernt wurden, oder ganz; Mixtape fragt vorher und leert sie nie von selbst.
 
+## Entdecken und folgen
+
+Der Tab „Mediathek“ beginnt mit „Entdecken“: Neuerscheinungen der Künstler, denen du folgst, die eigenen Vorschläge des Anbieters für den Inhaber des Kontos (z. B. Apple Musics Sender für dich), Künstler ähnlich denen, die du magst, die noch nicht in deiner Mediathek stehen, ein Mix aus ihren besten Titeln und was zuletzt lief. Alben, Playlists, Künstler und Tags lassen sich auch zufällig abspielen.
+
+Einem Künstler folgst du in seiner Ansicht oder in seinem Menü, oder Mixtape folgt allen Künstlern mit zwei, drei oder fünf Herzen. Einmal am Tag sieht Mixtape beim Anbieter nach neuen Alben und Singles und sagt dir per Benachrichtigung Bescheid.
+
+Ersetzt etwas anderes die Warteschlange, während die Rotation läuft, zum Beispiel ein Album aus der App von Music Assistant, bietet der Player an, den Mix danach fortzusetzen, und zehn Minuten lang, die Warteschlange von vorher zurückzuholen.
+
+Bevor der Token für Music Assistant abläuft, zeigt Home Assistant 30 Tage vorher eine Reparatur-Meldung, die zur Anmeldung mit einem neuen Token führt.
+
 ## Aktionen
 
 Alle Aktionen haben einen Media-Player von Music Assistant als Ziel. `rate`, `set_favorite`, `start_rotation`, `set_rotation` und `export` nehmen zusätzlich ein `profile` mit Name oder ID; ohne es handeln sie für die Person, die sie auslöst, oder für das Profil, für das der Player spielt. In einem fremden Profil handeln nur Admins und Automationen.
