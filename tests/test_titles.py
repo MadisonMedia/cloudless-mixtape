@@ -165,3 +165,12 @@ def test_artists_and_albums_are_kept(library: Library) -> None:
         (results[0].song_id,),
     ).fetchone()
     assert tuple(linked) == ("00602445472826", "Virgin", "2018")
+
+
+def test_a_heart_on_the_title_reaches_versions_without_a_rating(library: Library) -> None:
+    from custom_components.cloudless_mixtape.core.models import Actor
+
+    results = sync(library, [track("1", "Heroes"), track("2", "Heroes", version="Live", duration=260)])
+    library.set_title_rating(results[1].song_id, 80, Actor())
+    candidates = {c.song_id: c for c in library.candidates()}
+    assert candidates[results[0].song_id].favorite and candidates[results[1].song_id].favorite

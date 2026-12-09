@@ -3006,13 +3006,16 @@ class Library:
             rows = self.db.conn.execute(query, args).fetchall()
             tags = self._tags_by_song(self.db.conn, pid)
             titles = self._titles_for(self.db.conn, pid)
+        threshold = self.threshold_for(pid)
         return [
             Candidate(
                 row["id"],
                 row["uri"],
                 row["artist_key"],
                 row["rating"],
-                bool(row["favorite"]),
+                # A version without a rating of its own inherits the title's heart too
+                bool(row["favorite"])
+                or (row["rating"] is None and row["title_rating"] is not None and row["title_rating"] >= threshold),
                 row["added_at"],
                 row["released"],
                 json.loads(row["genres"]),
