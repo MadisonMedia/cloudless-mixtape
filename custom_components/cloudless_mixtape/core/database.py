@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -419,6 +419,29 @@ CREATE INDEX open_items_state ON open_items (state, kind);
 """
 
 
+# Imports: each one a job that can be looked at before, continued later and taken back as a whole.
+# Play counts from a file (e.g. "played 45 times" in Apple Music) have no times; they are kept apart
+# from the plays Mixtape saw, so statistics and listening volume stay true.
+_SCHEMA_V10 = """
+CREATE TABLE import_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER REFERENCES profiles (id) ON DELETE CASCADE,
+    format TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'preview',   -- preview, applied, undone, discarded
+    rules TEXT NOT NULL DEFAULT '{}',        -- JSON
+    stats TEXT NOT NULL DEFAULT '{}',        -- JSON
+    plan TEXT NOT NULL DEFAULT '{}',         -- JSON: what applying does, and what it replaced
+    change_id INTEGER,                       -- the entry in the change log
+    created_at INTEGER NOT NULL,
+    applied_at INTEGER
+);
+ALTER TABLE profile_songs ADD COLUMN imported_plays INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE profile_songs ADD COLUMN imported_skips INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE profile_songs ADD COLUMN imported_last_played INTEGER;
+CREATE INDEX plays_origin ON plays (origin);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -429,6 +452,7 @@ _MIGRATIONS: dict[int, str] = {
     7: _SCHEMA_V7,
     8: _SCHEMA_V8,
     9: _SCHEMA_V9,
+    10: _SCHEMA_V10,
 }
 
 

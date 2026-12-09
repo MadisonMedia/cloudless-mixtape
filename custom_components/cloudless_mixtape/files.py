@@ -1,11 +1,13 @@
-"""Files of Mixtape over HTTP: exports to download."""
+"""Files of Mixtape over HTTP: exports to download, files to import."""
 
 from __future__ import annotations
 
 from pathlib import Path
 import re
+import shutil
+import uuid
 
-from aiohttp import web
+from aiohttp import BodyPartReader, web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -59,3 +61,61 @@ class ExportView(HomeAssistantView):
                 "Content-Disposition": f'attachment; filename="{name}"',
             },
         )
+
+
+UPLOAD_LIMIT = 300 * 1024 * 1024  # bytes per upload
+UPLOAD_NAME = re.compile(r"[^\w.\- ]+")
+
+
+class ImportUploadView(HomeAssistantView):
+    """Files to import, sent from the card. Read piece by piece, so a large library export fits.
+
+    Answers with an upload id; the websocket command import/preview takes it from there.
+    """
+
+    url = "/api/cloudless_mixtape/import"
+    name = "api:cloudless_mixtape:import"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+
+    async def post(self, request: web.Request) -> web.Response:
+        manager = next(
+            (
+                entry.runtime_data
+                for entry in self._hass.config_entries.async_entries(DOMAIN)
+                if entry.state is ConfigEntryState.LOADED
+            ),
+            None,
+        )
+        if manager is None:
+            return web.Response(status=503)
+        upload = uuid.uuid4().hex
+        folder: Path = manager.import_dir / upload
+        await self._hass.async_add_executor_job(lambda: folder.mkdir(parents=True, exist_ok=True))
+        names: list[str] = []
+        total = 0
+        try:
+            reader = await request.multipart()
+            while (part := await reader.next()) is not None:
+                if not isinstance(part, BodyPartReader) or not part.filename:
+                    continue
+                name = UPLOAD_NAME.sub("_", Path(part.filename).name)[:120] or "upload"
+                handle = await self._hass.async_add_executor_job((folder / name).open, "wb")
+                try:
+                    while chunk := await part.read_chunk(1024 * 1024):
+                        total += len(chunk)
+                        if total > UPLOAD_LIMIT:
+                            raise web.HTTPRequestEntityTooLarge(max_size=UPLOAD_LIMIT, actual_size=total)
+                        await self._hass.async_add_executor_job(handle.write, chunk)
+                finally:
+                    await self._hass.async_add_executor_job(handle.close)
+                names.append(name)
+        except web.HTTPRequestEntityTooLarge:
+            await self._hass.async_add_executor_job(shutil.rmtree, folder, True)
+            return self.json_message("too_large", status_code=413)
+        if not names:
+            await self._hass.async_add_executor_job(shutil.rmtree, folder, True)
+            return self.json_message("no_file", status_code=400)
+        return self.json({"upload": upload, "files": names, "size": total})

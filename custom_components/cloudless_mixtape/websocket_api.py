@@ -17,6 +17,7 @@ from .const import DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
 from .core.library import FORMER_ALL, FORMER_NEVER, FORMER_REMOVED, FORMER_SORT_REMOVED, FORMER_SORTS
 from .core.models import ORIGIN_CARD, Actor
+from .core.readers import FORMATS as IMPORT_FORMATS
 from .manager import (
     EXPORT_FORMATS,
     RADIO_MODES,
@@ -919,7 +920,7 @@ async def ws_open_items(hass: HomeAssistant, connection: Any, msg: dict[str, Any
     {
         vol.Required("type"): f"{DOMAIN}/open_items/resolve",
         vol.Required("item_id"): int,
-        vol.Required("action"): vol.In(["merge", "apart", "later", "ignore"]),
+        vol.Required("action"): vol.In(["merge", "apart", "later", "ignore", "theirs", "ours", "add", "done"]),
     }
 )
 async def ws_open_items_resolve(
@@ -945,6 +946,48 @@ async def ws_queue_swap(hass: HomeAssistant, connection: Any, msg: dict[str, Any
             _queue(manager, msg["player_id"]), msg["item_id"], msg["song_id"], _pid(msg)
         )
     }
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/import/preview",
+        vol.Required("upload"): str,
+        vol.Optional("format"): vol.In(list(IMPORT_FORMATS)),
+        vol.Optional("mapping"): {str: str},
+        vol.Optional("source_profile"): str,
+        vol.Optional("rules"): dict,
+    }
+)
+async def ws_import_preview(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Read an uploaded file and show what importing it would do. A table without known columns asks for a mapping."""
+    return await manager.async_import_preview(
+        msg["upload"], msg["_actor"], msg.get("format"), msg.get("mapping"), msg.get("source_profile"), msg.get("rules")
+    )
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/import/apply", vol.Required("job_id"): int})
+async def ws_import_apply(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Import what the preview showed; questions go to the open questions."""
+    return await manager.async_import_apply(msg["job_id"], msg["_actor"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/import/undo", vol.Required("job_id"): int})
+async def ws_import_undo(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Take a whole import back."""
+    return await manager.async_import_undo(msg["job_id"], msg["_actor"])
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/import/discard", vol.Required("job_id"): int})
+async def ws_import_discard(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Drop a preview without importing."""
+    await manager.async_import_discard(msg["job_id"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/import/jobs"})
+async def ws_import_jobs(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The imports of the profile, newest first."""
+    return await manager.async_import_jobs(_pid(msg))
 
 
 _FILTERS = {
@@ -1106,6 +1149,11 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_open_items,
         ws_open_items_resolve,
         ws_queue_swap,
+        ws_import_preview,
+        ws_import_apply,
+        ws_import_undo,
+        ws_import_discard,
+        ws_import_jobs,
         ws_changes,
         ws_change_parts,
         ws_changes_undo,

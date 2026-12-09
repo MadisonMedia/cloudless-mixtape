@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 import random
 import re
+import shutil
 import time
 from typing import Any
 import uuid
@@ -44,7 +45,7 @@ from .const import (
     SIGNAL_PLAYERS,
     SIGNAL_UPDATE,
 )
-from .core import oml
+from .core import importer, oml, readers
 from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
 from .core.database import Database, DatabaseTooNew
 from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
@@ -112,6 +113,7 @@ SYNC_DEBOUNCE = 20  # seconds after Music Assistant finished its own sync
 PROCESS_DELAY = 4.0
 QUEUE_LIMIT = 200  # upcoming items a player surface gets at most
 EXPORT_DIR = "export"
+IMPORT_DIR = "import"
 EXPORT_OML = "oml"
 EXPORT_CSV = "csv"
 EXPORT_CSV_PLAYS = "csv_plays"
@@ -1468,6 +1470,12 @@ class MixtapeManager:
         return await self.hass.async_add_executor_job(self.library.open_items, profile)
 
     async def async_resolve_open_item(self, item_id: int, action: str, actor: Actor) -> None:
+        if action == "add":
+            items = await self.async_open_items(actor.profile_id)
+            item = next((entry for entry in items if entry["id"] == item_id), None)
+            if item is None or not item["song"] or not item["song"]["uri"]:
+                raise MixtapeError("not_playable")
+            await self.async_add_to_library(item["song"]["uri"], actor)
         try:
             pushes = await self.hass.async_add_executor_job(self.library.resolve_open_item, item_id, action, actor)
         except KeyError as err:
@@ -2422,6 +2430,126 @@ class MixtapeManager:
     @property
     def export_dir(self) -> Path:
         return Path(self.db.path).parent / EXPORT_DIR
+
+    @property
+    def import_dir(self) -> Path:
+        return Path(self.db.path).parent / IMPORT_DIR
+
+    # ------------------------------------------------------------------- import
+
+    def _read_upload(
+        self, upload: str, file_format: str | None, mapping: dict[str, str] | None, source_profile: str | None
+    ) -> tuple[readers.ImportBatch, dict[str, Any]]:
+        """Read the files of an upload in their format, found by itself unless given."""
+        if not re.fullmatch(r"[0-9a-f]{32}", upload):
+            raise MixtapeError("unknown_upload")
+        folder = self.import_dir / upload
+        if not folder.is_dir():
+            raise MixtapeError("unknown_upload")
+        files: list[tuple[str, bytes]] = []
+        for path in sorted(folder.iterdir()):
+            data = path.read_bytes()
+            if path.suffix == ".gz":
+                data = gzip.decompress(data)
+                files.append((path.stem, data))
+            elif path.suffix == ".zip":
+                with zipfile.ZipFile(path) as archive:
+                    for member in archive.namelist():
+                        lowered = member.casefold()
+                        if lowered.endswith((".json", ".jsonl", ".csv", ".xml", ".log", ".txt")) and (
+                            "video" not in lowered
+                        ):
+                            files.append((member.rsplit("/", 1)[-1], archive.read(member)))
+            else:
+                files.append((path.name, data))
+        if not files:
+            raise MixtapeError("no_file")
+        name, first = files[0]
+        found = file_format or readers.detect(name, first)
+        info: dict[str, Any] = {"format": found, "files": [n for n, _ in files]}
+        try:
+            if found == readers.FORMAT_OML:
+                batch = readers.read_oml(first, source_profile)
+                info["profiles"] = batch.profiles
+            elif found == readers.FORMAT_ITUNES:
+                batch = readers.read_itunes_xml(first)
+            elif found == readers.FORMAT_SPOTIFY_HISTORY:
+                batch = readers.read_spotify_history(
+                    [data for n, data in files if n.casefold().endswith(".json") and b"ms_played" in data[:5000]]
+                    or [first]
+                )
+            elif found == readers.FORMAT_LISTENBRAINZ:
+                batch = readers.ImportBatch(readers.FORMAT_LISTENBRAINZ)
+                for n, data in files:
+                    if n.casefold().endswith((".json", ".jsonl")) and b"listened_at" in data[:5000]:
+                        part = readers.read_listenbrainz(data)
+                        batch.entries.update(part.entries)
+                        batch.plays.extend(part.plays)
+            elif found == readers.FORMAT_SCROBBLER_LOG:
+                batch = readers.read_scrobbler_log(first)
+            else:
+                batch, csv_info = readers.read_csv(first, mapping)
+                info.update(csv_info)
+        except readers.ReaderError as err:
+            raise MixtapeError("unreadable", str(err)) from err
+        return batch, info
+
+    async def async_import_preview(
+        self,
+        upload: str,
+        actor: Actor,
+        file_format: str | None = None,
+        mapping: dict[str, str] | None = None,
+        source_profile: str | None = None,
+        rules: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read an upload and show what importing it would do; nothing changes yet."""
+        batch, info = await self.hass.async_add_executor_job(
+            self._read_upload, upload, file_format, mapping, source_profile
+        )
+        if info.get("needs_mapping"):
+            return {"job_id": None, "info": info, "stats": None}
+        name = ", ".join(info["files"])[:200]
+        result = await self.hass.async_add_executor_job(importer.preview, self.library, batch, name, actor, rules)
+        await self.hass.async_add_executor_job(self._forget_upload, upload)
+        return {**result, "info": info}
+
+    def _forget_upload(self, upload: str) -> None:
+        shutil.rmtree(self.import_dir / upload, ignore_errors=True)
+
+    async def async_import_apply(self, job_id: int, actor: Actor) -> dict[str, Any]:
+        try:
+            result = await self.hass.async_add_executor_job(importer.apply, self.library, job_id, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_job") from err
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        await self._async_push(result.pop("pushes", []))
+        await self._async_after_import()
+        return result
+
+    async def async_import_undo(self, job_id: int, actor: Actor) -> dict[str, Any]:
+        try:
+            result = await self.hass.async_add_executor_job(importer.undo, self.library, job_id, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_job") from err
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        await self._async_push(result.pop("pushes", []))
+        await self._async_after_import()
+        return result
+
+    async def async_import_jobs(self, profile: int | None = None) -> list[dict[str, Any]]:
+        return await self.hass.async_add_executor_job(importer.jobs, self.library, profile)
+
+    async def async_import_discard(self, job_id: int) -> None:
+        await self.hass.async_add_executor_job(importer.discard, self.library, job_id)
+
+    async def _async_after_import(self) -> None:
+        await self._async_refresh_open_items()
+        await self._async_refresh_stats()
+        await self._async_refresh_songs()
+        async_dispatcher_send(self.hass, self.signal)
 
     async def async_export(
         self,

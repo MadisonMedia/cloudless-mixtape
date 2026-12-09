@@ -19,6 +19,7 @@ import time
 from typing import Any
 from urllib.parse import quote, unquote
 
+from . import importer
 from .database import Database
 from .models import (
     ORIGIN_SYNC,
@@ -1355,7 +1356,14 @@ class Library:
                 )
 
     def _change_title(
-        self, conn: sqlite3.Connection, actor: Actor, pid: int, subject: str, label: str, values: dict[str, Any]
+        self,
+        conn: sqlite3.Connection,
+        actor: Actor,
+        pid: int,
+        subject: str,
+        label: str,
+        values: dict[str, Any],
+        parent: int | None = None,
     ) -> bool:
         """Change how a profile sees a title or a version, with an entry in the history. Returns whether it changed."""
         before = self._title_values(conn, pid, subject)
@@ -1363,7 +1371,7 @@ class Library:
         if old == values:
             return False
         self._put_title_values(conn, pid, subject, values)
-        self._log(conn, actor, CHANGE_TITLE, subject, label, old, values, pid=pid)
+        self._log(conn, actor, CHANGE_TITLE, subject, label, old, values, parent, pid=pid)
         return True
 
     def set_title_rating(self, song_id: int, rating: int | None, actor: Actor | None = None) -> bool:
@@ -1645,7 +1653,7 @@ class Library:
                 "created_at": row["created_at"],
             }
             for row in rows
-            if brief(row["song_id"]) is not None
+            if brief(row["song_id"]) is not None or (row["kind"].startswith("import_") and row["song_id"] is None)
         ]
 
     def open_count(self, profile: int | None = None) -> int:
@@ -1676,6 +1684,13 @@ class Library:
                     ("later" if action == "later" else "ignored", item_id),
                 )
                 return []
+            if item["kind"].startswith("import_"):
+                if action in ("theirs", "merge") and item["kind"] in (importer.OPEN_CONFLICT, importer.OPEN_MATCH):
+                    importer.apply_question(self, conn, item, actor)
+                elif action not in ("ours", "apart", "done", "add"):
+                    raise ValueError(action)
+                conn.execute("UPDATE open_items SET state = 'done' WHERE id = ?", (item_id,))
+                return self._pushes(conn, item["song_id"]) if item["song_id"] and pid == self.main_profile else []
             if item["kind"] != OPEN_SAME_RECORDING or item["other_id"] is None:
                 raise ValueError(action)
             first = self._require(conn, item["song_id"])
@@ -2988,7 +3003,9 @@ class Library:
         outside = sorted(self.shared_tag_songs(tags)) if tags else []
         columns = f"""SELECT s.id, s.artist_key, ps.rating, COALESCE(ps.favorite, 0) AS favorite, ps.added_at,
                    s.released, s.genres, {_PLAY_URI} AS uri,
-                   COALESCE(p.completed, 0) AS completed, p.last_played, COALESCE(p.skipped, 0) AS skipped,
+                   COALESCE(p.completed, 0) + COALESCE(ps.imported_plays, 0) AS completed,
+                   MAX(COALESCE(p.last_played, 0), COALESCE(ps.imported_last_played, 0)) AS last_played,
+                   COALESCE(p.skipped, 0) + COALESCE(ps.imported_skips, 0) AS skipped,
                    s.title_id, s.version_kind, COALESCE(ps.blocked, 0) AS blocked, pt.rating AS title_rating"""
         played = """LEFT JOIN (SELECT song_id, SUM(completed) AS completed, MAX(played_at) AS last_played,
                                   SUM(1 - completed) AS skipped
@@ -3020,7 +3037,7 @@ class Library:
                 row["released"],
                 json.loads(row["genres"]),
                 row["completed"],
-                row["last_played"],
+                row["last_played"] or None,
                 row["skipped"],
                 frozenset(tags.get(row["id"], ())),
                 titles.get(row["id"], row["title_id"]),
