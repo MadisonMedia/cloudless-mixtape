@@ -174,12 +174,15 @@ class LibraryCatalog:
             if not item_id:
                 return "missing"
             if not sure:
+                # The question belongs to whoever owns the account it was searched for
+                owner = conn.execute("SELECT profile_id FROM accounts WHERE id = ?", (task.get("account"),)).fetchone()
                 conn.execute(
                     """INSERT INTO open_items (profile_id, kind, origin, song_id, other_id, data, created_at)
-                       VALUES (NULL, ?, 'catalog', ?, NULL, ?, ?)
+                       VALUES (?, ?, 'catalog', ?, NULL, ?, ?)
                        ON CONFLICT (kind, song_id, other_id) DO UPDATE SET data = excluded.data,
                        state = CASE WHEN open_items.state = 'ignored' THEN 'ignored' ELSE 'open' END""",
                     (
+                        (owner["profile_id"] if owner and owner["profile_id"] is not None else self.main_profile),
                         OPEN_CATALOG_MATCH,
                         song_id,
                         json.dumps(
