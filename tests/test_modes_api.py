@@ -115,3 +115,19 @@ async def test_sources_and_sharing(hass: HomeAssistant, manager, hass_ws_client)
     assert (await send(hass, ws, "sources"))["result"]["order"] == ["spotify", "apple_music"]
     assert (await send(hass, ws, "accounts/share", account=ACCOUNT, everyone=True))["success"]
     assert (await send(hass, ws, "sources"))["result"]["own"][0]["everyone"] is True
+
+
+async def test_catalog_round_finds_what_could_not_play(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    ws = await hass_ws_client(hass)
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="take"))["success"]
+    lost = BackendTrack(item_id="x", uri="nowhere://track/x", title="Lost", artists=["David Bowie"], duration=250)
+    song = await hass.async_add_executor_job(manager.library.song_for_track, lost, True)
+    await hass.async_add_executor_job(manager.library.set_many_in_library, [song], True, Actor(manager.main_profile))
+    result = ma_track("a9", "Lost", ["David Bowie"], provider_id="a9", duration=251)
+    result.update(provider=ACCOUNT, uri=f"{ACCOUNT}://track/a9")
+    fake_ma.answers["music/search"] = {"tracks": [result]}
+    assert await manager._async_catalog_round() == 1
+    await settle(hass)
+    assert (await send(hass, ws, "unavailable"))["result"]["nowhere"] == 0

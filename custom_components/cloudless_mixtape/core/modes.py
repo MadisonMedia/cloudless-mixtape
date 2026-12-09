@@ -522,7 +522,11 @@ class LibraryModes:
                 self._queue_pushes(conn, data["account"], [item["song_id"]], PUSH_ADD, now)
         elif action != "keep":
             raise ValueError(action)
-        conn.execute("UPDATE open_items SET state = 'done' WHERE id = ?", (item["id"],))
+        # The answer stays: a mirrored account does not get back what the profile chose to keep out of it
+        conn.execute(
+            "UPDATE open_items SET state = 'done', data = ? WHERE id = ?",
+            (json.dumps({**data, "answer": action}), item["id"]),
+        )
 
     # ------------------------------------------------------------------ pushes
 

@@ -452,7 +452,9 @@ class RotationEngine:
         passed = [candidate.song_id for candidate in picks if not candidate.available or not candidate.uri]
         if passed:
             now = self._clock()
-            noted = [*self._unavailable.get(queue_id, []), *((song_id, now) for song_id in passed)]
+            # Each song once, at the last time it was passed over
+            noted = [entry for entry in self._unavailable.get(queue_id, []) if entry[0] not in passed]
+            noted += [(song_id, now) for song_id in dict.fromkeys(passed)]
             self._unavailable[queue_id] = noted[-UNAVAILABLE_KEPT:]
             picks = [candidate for candidate in picks if candidate.available and candidate.uri]
             if not picks:

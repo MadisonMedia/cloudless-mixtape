@@ -479,6 +479,14 @@ CREATE TABLE account_shares (
     profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
     PRIMARY KEY (account, profile_id)
 );
+-- When a song was last looked for in a service's catalog, and whether it was found
+CREATE TABLE catalog_checks (
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    checked_at INTEGER NOT NULL,
+    found INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (song_id, provider)
+);
 -- What Music Assistant must still be told for an account: add or remove a song
 CREATE TABLE pending_pushes (
     account TEXT NOT NULL,

@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from . import importer
+from .catalog import OPEN_CATALOG_MATCH, LibraryCatalog
 from .database import Database
 from .models import (
     ORIGIN_SYNC,
@@ -136,7 +137,7 @@ _OWNED_BY = """(
 )"""
 
 
-class Library(LibraryModes, LibrarySources):
+class Library(LibraryModes, LibrarySources, LibraryCatalog):
     """The songs Mixtape knows, in and outside the backend's library, and the profiles that use them."""
 
     def __init__(self, db: Database, backend: str = "music_assistant", clock: Callable[[], float] = time.time) -> None:
@@ -1825,6 +1826,9 @@ class Library(LibraryModes, LibrarySources):
             if item["kind"] == OPEN_ACCOUNT_REMOVED:
                 self.resolve_account_item(conn, item, action)
                 return []
+            if item["kind"] == OPEN_CATALOG_MATCH:
+                self.resolve_catalog_item(conn, item, action)
+                return []
             if item["kind"].startswith("import_"):
                 if action in ("theirs", "merge") and item["kind"] in (importer.OPEN_CONFLICT, importer.OPEN_MATCH):
                     importer.apply_question(self, conn, item, actor)
@@ -2190,7 +2194,7 @@ class Library(LibraryModes, LibrarySources):
             conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         for table in ("song_tags", "album_songs", "song_artists"):
             conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
-        for table in ("account_songs", "saved_library", "pending_pushes"):
+        for table in ("account_songs", "saved_library", "pending_pushes", "catalog_checks"):
             conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         conn.execute("UPDATE match_rules SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         conn.execute("UPDATE match_rules SET other_id = ? WHERE other_id = ?", (target_id, song_id))

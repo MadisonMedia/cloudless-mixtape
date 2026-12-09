@@ -160,6 +160,17 @@ class MusicAssistantBackend:
             for media_type in MEDIA_TYPES
         }
 
+    async def catalog_search(self, query: str, provider: str, limit: int = 10) -> list[BackendTrack]:
+        """Tracks a search finds that a service (by its domain) can play, with their ids and ISRCs."""
+        found = await self._command("music/search", search_query=query, media_types=["track"], limit=limit)
+        tracks = (found or {}).get("tracks") if isinstance(found, dict) else None
+        result = []
+        for raw in tracks or []:
+            track = parse_track(raw, library_only=False)
+            if track is not None and any(domain == provider for domain, _ in track.provider_ids):
+                result.append(track)
+        return result
+
     async def children(self, media_type: str, item_id: str, provider: str) -> dict[str, list[MediaEntry]]:
         args = {"item_id": item_id, "provider_instance_id_or_domain": provider}
         if media_type == "album":

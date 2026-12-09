@@ -47,6 +47,7 @@ from .const import (
 )
 from .core import importer, oml, readers
 from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
+from .core.catalog import REASON_UNAVAILABLE, best_match
 from .core.database import Database, DatabaseTooNew
 from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
 from .core.library import (
@@ -107,6 +108,7 @@ from .ma.client import MAAuthError, MAClient, MAConnectionError, MAError
 _LOGGER = logging.getLogger(__name__)
 
 UNAVAILABLE_SHOWN = 6 * 3600  # how long the queue shows a song Rotation passed over
+CATALOG_RESULTS = 10  # results looked at per catalog search
 
 RECONNECT_MIN = 5
 RECONNECT_MAX = 300
@@ -468,6 +470,7 @@ class MixtapeManager:
                 # What the services of Mixtape-led libraries changed, and what the backend must still be told
                 await self.hass.async_add_executor_job(self.library.process_account_changes)
                 await self._async_flush_pushes()
+                await self._async_catalog_round()
                 await self._async_refresh_open_items()
                 await self._async_sync_albums(backend)
                 _LOGGER.debug(
@@ -504,6 +507,46 @@ class MixtapeManager:
         await self.hass.async_add_executor_job(self.library.process_account_changes)
         await self._async_flush_pushes()
         await self._async_refresh_open_items()
+
+    async def _async_catalog_round(self) -> int:
+        """Look in catalogs for songs a mirrored service lacks and songs that cannot play. Returns how many were found.
+
+        A few dozen searches per comparison, so a big library reaches a second service over days, not in one go.
+        """
+        backend = self.backend
+        if backend is None or not any(
+            entry.get("library_mode") == MODE_MIXTAPE for entry in self.profile_settings.values()
+        ):
+            return 0
+        work = await self.hass.async_add_executor_job(self.library.catalog_work)
+        found = again = 0
+        for task in work:
+            query = " ".join(filter(None, [next(iter(task["artists"]), ""), task["title"]]))
+            try:
+                tracks = await backend.catalog_search(query, task["provider"], CATALOG_RESULTS)
+            except (BackendError, MAConnectionError, MAAuthError, MAError) as err:
+                _LOGGER.debug("Catalog search for %s stopped: %s", query, err)
+                break
+            track, sure = best_match(task, tracks, task["provider"])
+            result = await self.hass.async_add_executor_job(self.library.catalog_found, task, track, sure)
+            if result == "found":
+                found += 1
+                again += task["reason"] == REASON_UNAVAILABLE
+        if work:
+            await self._async_flush_pushes()
+        if again:
+            german = (self.hass.config.language or "en").startswith("de")
+            persistent_notification.async_create(
+                self.hass,
+                (
+                    f"{again} Songs deiner Mediathek, die nicht verfügbar waren, lassen sich wieder abspielen."
+                    if german
+                    else f"{again} songs of your library that were not available can play again."
+                ),
+                "Mixtape",
+                notification_id="cloudless_mixtape_available_again",
+            )
+        return found
 
     async def _async_flush_pushes(self) -> int:
         """Tell Music Assistant what Mixtape-led libraries changed for their accounts. Returns how many went through.
