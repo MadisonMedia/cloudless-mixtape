@@ -10,8 +10,16 @@ import { motionStyles } from "./motion";
 import { getPrefs, onPrefs, setPref, type Prefs } from "./prefs";
 import "./follow";
 import "./former";
+import "./open-items";
 import "./tags";
-import type { Hass, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
+import type { Grouping, Hass, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
+
+const GROUPINGS: Grouping[] = ["none", "edits", "all"];
+
+/** The rating settings alone, as the integration takes them: the grouping of versions has a command of its own. */
+function ratingPart(settings: RatingSettings): Pick<RatingSettings, "rating_mode" | "favorite_threshold" | "half_stars"> {
+  return { rating_mode: settings.rating_mode, favorite_threshold: settings.favorite_threshold, half_stars: settings.half_stars };
+}
 
 export class MixtapeSettings extends LitElement {
   @property({ attribute: false }) hass?: Hass;
@@ -27,6 +35,9 @@ export class MixtapeSettings extends LitElement {
   @state() private _copySource: number | null = null;
   @state() private _deleting: ProfileInfo | null = null;
   @state() private _signingOut = false;
+  /** The grouping just chosen, shown until the snapshot reports it. */
+  @state() private _grouping: Grouping | null = null;
+  @state() private _openShown = false;
   private _stopPrefs?: () => void;
   private _profilesFor: string | null = null;
 
@@ -114,6 +125,49 @@ export class MixtapeSettings extends LitElement {
         width: 20px;
         height: 20px;
       }
+      .segmented.grouping {
+        display: flex;
+        width: 100%;
+      }
+      .segmented.grouping button {
+        flex: 1 1 auto;
+        min-width: 0;
+        padding: 0 10px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .open-entry {
+        width: 100%;
+        padding: 6px 0;
+        text-align: left;
+        border-radius: 10px;
+      }
+      .open-entry .song-text .by {
+        white-space: normal;
+      }
+      .open-entry .count {
+        flex: none;
+        min-width: 22px;
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 999px;
+        display: grid;
+        place-items: center;
+        font-size: 12px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        background: var(--mx-accent);
+        color: var(--mx-on-accent);
+      }
+      .open-entry > .ic:last-child {
+        width: 20px;
+        height: 20px;
+        transition: transform 0.2s;
+      }
+      .open-entry > .ic.turned {
+        transform: rotate(180deg);
+      }
     `,
   ];
 
@@ -123,7 +177,7 @@ export class MixtapeSettings extends LitElement {
     if (!current) return html`<p class="sub">${t("not_ready")}</p>`;
     const admin = !!this.hass?.user?.is_admin;
     const draft = this._draft ?? current;
-    const changed = JSON.stringify(draft) !== JSON.stringify(current);
+    const changed = JSON.stringify(ratingPart(draft)) !== JSON.stringify(ratingPart(current));
     const profile = this.snapshot?.profile;
     return html`
       ${this._renderApp(t)} ${this._renderPrefs(t)} ${this._renderProfile(t)}
@@ -178,6 +232,7 @@ export class MixtapeSettings extends LitElement {
           </div>`}
         ></cloudless-mixtape-fold>
       </div>
+      ${this._renderVersions(t)}
       <div class="group">
         <h3>${t("export")}</h3>
         <p class="sub">${t("export_hint")}</p>
@@ -203,6 +258,55 @@ export class MixtapeSettings extends LitElement {
       </div>
       ${admin ? this._renderToken(t) : nothing} ${admin ? this._renderAdmin(t) : nothing}
     `;
+  }
+
+  /** Versions of a song: how far they form one title, and the questions about probable duplicates. */
+  private _renderVersions(t: Translate) {
+    const reported = this.snapshot?.settings.grouping ?? "all";
+    const grouping = this._grouping ?? reported;
+    const open = this.snapshot?.open_items ?? 0;
+    return html`<div class="group">
+      <h3>${t("versions_heading")}</h3>
+      <div class="field">
+        <div class="head"><span>${t("grouping")}</span></div>
+        <div class="segmented grouping" role="radiogroup" aria-label=${t("grouping")}>
+          ${GROUPINGS.map(
+            (level) =>
+              html`<button role="radio" aria-checked=${grouping === level ? "true" : "false"} class=${grouping === level ? "on" : ""} ?disabled=${this._busy} @click=${() => this._setGrouping(level)}>
+                ${t(`grouping_${level}`)}
+              </button>`,
+          )}
+        </div>
+      </div>
+      <p class="sub">${t(`grouping_hint_${grouping}`)}</p>
+      <button class="entry open-entry" aria-expanded=${this._openShown ? "true" : "false"} @click=${() => (this._openShown = !this._openShown)}>
+        ${icon("merge")}
+        <span class="song-text">
+          <span>${t("open_items")}</span>
+          <span class="by">${t("open_items_hint")}</span>
+        </span>
+        ${open ? html`<span class="count" aria-label=${String(open)}>${open.toLocaleString(this.hass?.language)}</span>` : nothing}
+        ${icon("chevron", this._openShown ? "turned" : "")}
+      </button>
+      <cloudless-mixtape-fold
+        .open=${this._openShown}
+        .content=${() => html`<cloudless-mixtape-open-items .hass=${this.hass} .count=${open}></cloudless-mixtape-open-items>`}
+      ></cloudless-mixtape-fold>
+    </div>`;
+  }
+
+  private async _setGrouping(level: Grouping): Promise<void> {
+    if (!this.hass) return;
+    const t = translator(this.hass);
+    const before = this._grouping;
+    this._grouping = level;
+    try {
+      await this.hass.callWS({ type: "cloudless_mixtape/settings/grouping", level });
+      this._toast(t("applied"));
+    } catch (err: any) {
+      this._grouping = before;
+      this._toast(t("failed", { detail: err?.message ?? String(err) }));
+    }
   }
 
   /** Inside the Mixtape app: who is signed in on this phone, and signing out. */
@@ -426,6 +530,11 @@ export class MixtapeSettings extends LitElement {
     this._stopPrefs?.();
   }
 
+  override willUpdate(): void {
+    // The chosen grouping shows ahead until the snapshot reports it
+    if (this._grouping && this._grouping === this.snapshot?.settings.grouping) this._grouping = null;
+  }
+
   override updated(): void {
     // Profiles are read again when the own one changed, e.g. after a rename
     const profile = this.snapshot?.profile;
@@ -563,7 +672,7 @@ export class MixtapeSettings extends LitElement {
     const t = translator(this.hass);
     this._busy = true;
     try {
-      await this.hass.callWS({ type: "cloudless_mixtape/settings/set", ...draft });
+      await this.hass.callWS({ type: "cloudless_mixtape/settings/set", ...ratingPart(draft) });
       this._draft = null;
       this._toast(t("applied"));
     } catch (err: any) {

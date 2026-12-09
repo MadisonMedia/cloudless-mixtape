@@ -598,6 +598,17 @@ export const playerStyles = css`
   .tabs button.on {
     color: var(--mx-text);
   }
+  /* Something waits in the settings: open questions */
+  .tabs .tab-dot {
+    position: absolute;
+    top: 9px;
+    right: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--mx-accent);
+    box-shadow: 0 0 0 2px var(--mx-bg, #101014);
+  }
   .tabs .tab-ic,
   .tabs .tab-short {
     display: none;
@@ -623,6 +634,11 @@ export const playerStyles = css`
       display: block;
       width: 22px;
       height: 22px;
+    }
+    .tabs .tab-dot {
+      top: 5px;
+      right: auto;
+      left: calc(50% + 7px);
     }
     .tabs .tab-label {
       display: none;

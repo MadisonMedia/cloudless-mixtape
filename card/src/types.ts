@@ -67,6 +67,39 @@ export interface RatingSettings {
   rating_mode: RatingMode;
   favorite_threshold: number;
   half_stars: boolean;
+  /** Which versions of a song count as one title for the profile. */
+  grouping?: Grouping;
+}
+
+/** Which versions of a song form one title: none, only edits and remasters, or all of them. */
+export type Grouping = "none" | "edits" | "all";
+
+export type VersionKind =
+  | "original"
+  | "remaster"
+  | "edit"
+  | "extended"
+  | "remix"
+  | "live"
+  | "acoustic"
+  | "instrumental"
+  | "demo"
+  | "language"
+  | "other";
+
+/** How a song stands among the versions of its title, as lists and the queue tell it. */
+export interface VersionFields {
+  /** Its title as the profile sees it; negative for a title of its own because the profile split it. */
+  title_id?: number | null;
+  version_kind?: VersionKind;
+  /** The version in words, e.g. "2015 Remaster"; empty for an original. */
+  version_label?: string;
+  /** How many versions of its title are in the library, this one included. */
+  versions?: number;
+  /** The rating of the title, which versions without one of their own inherit. */
+  title_rating?: number | null;
+  /** Not to be played ("Don't play"). */
+  blocked?: boolean;
 }
 
 export interface MixSettings {
@@ -118,7 +151,7 @@ export interface Tag {
   can_edit?: boolean;
 }
 
-export interface Song {
+export interface Song extends VersionFields {
   song_id: number | null;
   uri: string;
   title: string;
@@ -243,6 +276,8 @@ export interface Snapshot {
   tags?: Tag[];
   /** When Mixtape's token for Music Assistant runs out, unix seconds. */
   token_expires?: number | null;
+  /** How many questions wait for an answer, e.g. probable duplicates. */
+  open_items?: number;
 }
 
 /** A row of the Discover view: releases, provider picks, similar artists or fresh tracks. */
@@ -276,7 +311,7 @@ export interface FollowList {
   checked_at: number | null;
 }
 
-export interface QueueItem {
+export interface QueueItem extends VersionFields {
   item_id: string;
   uri: string;
   title: string;
@@ -320,7 +355,7 @@ export type SearchType = "track" | "album" | "artist" | "playlist";
 /** What lists show: a tag opens like a playlist. */
 export type MediaType = SearchType | "tag";
 
-export interface MediaItem {
+export interface MediaItem extends VersionFields {
   media_type: MediaType;
   uri: string;
   item_id: string;
@@ -478,6 +513,84 @@ export interface RatingItem {
   tags?: number[];
 }
 
+/** Where a version lies: an entry at a music service with its accounts, or an identifier such as an ISRC. */
+export type TitleSource = { uri: string; present: boolean; accounts: string[] } | { kind: string; value: string };
+
+/** A version of a title, as the info view shows it. */
+export interface TitleVersion {
+  song_id: number;
+  title: string;
+  version: string;
+  version_kind: VersionKind;
+  version_label: string;
+  artists: string[];
+  album: string;
+  duration: number;
+  image: string | null;
+  uri: string | null;
+  /** Its own rating; null when it has none. */
+  rating: number | null;
+  /** Whether it has no rating of its own and takes the title's. */
+  rating_inherited: boolean;
+  effective_rating: number | null;
+  favorite: boolean;
+  in_library: boolean;
+  blocked: boolean;
+  added_at: number | null;
+  released: string | null;
+  completed_plays: number;
+  skipped_plays: number;
+  last_played: number | null;
+  /** Whether it belongs to the title at the profile's grouping level. */
+  joined: boolean;
+  sources: TitleSource[];
+}
+
+/** A title with all its versions, as the profile sees it. */
+export interface TitleInfo {
+  title_id: number | null;
+  name: string;
+  artists: string[];
+  /** A title of its own, because the profile took the song out of its title. */
+  own_title: boolean;
+  grouping: Grouping;
+  /** The title's own rating, which versions without one inherit. */
+  rating: number | null;
+  /** The highest rating of its versions. */
+  effective_rating: number | null;
+  preferred_song: number | null;
+  /** The preferred version always plays, nobody is asked. */
+  always_preferred: boolean;
+  versions: TitleVersion[];
+}
+
+/** A song in a question of the open items. */
+export interface OpenSong {
+  song_id: number;
+  title: string;
+  version: string;
+  artists: string[];
+  album: string;
+  duration: number;
+  image: string | null;
+  uri: string | null;
+}
+
+/** A question that waits for a person: for now, two songs that are probably the same recording. */
+export interface OpenItem {
+  id: number;
+  kind: string;
+  origin: string;
+  state: "open" | "later";
+  data: { gap?: number } & Record<string, unknown>;
+  song: OpenSong | null;
+  other: OpenSong | null;
+  created_at: number;
+}
+
+/** What choosing a version leads to: play it, put it into the queue, or swap a waiting one for it. */
+export type VersionMode = "play" | "queue" | "swap";
+
 /** A sheet that slides over the player: the menu and the pickers it opens. */
 export type Sheet =
   | { kind: "menu" }
@@ -488,4 +601,6 @@ export type Sheet =
   | { kind: "item"; item: MediaItem; queueItemId?: string }
   | { kind: "rate"; target: RatingItem }
   | { kind: "radio"; uri: string; title: string }
-  | { kind: "tags"; title: string; target: TagTarget; known?: number[] };
+  | { kind: "tags"; title: string; target: TagTarget; known?: number[] }
+  | { kind: "title"; song_id: number; title: string }
+  | { kind: "versions"; item: MediaItem; mode: VersionMode; ask?: boolean; queueItemId?: string; info?: TitleInfo };

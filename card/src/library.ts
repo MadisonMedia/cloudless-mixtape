@@ -13,6 +13,7 @@ import { getPrefs, onPrefs, type Prefs } from "./prefs";
 import "./swipe";
 import type { MixtapeSwipe, SwipeAction, SwipeDetail } from "./swipe";
 import { tagColor, tagDots, tagStyles, type TagsDetail } from "./tags";
+import { hasVersions, versionMarks, versionStyles, type TitlePatch } from "./titles";
 import type {
   DiscoverResult,
   DiscoverRow,
@@ -60,6 +61,16 @@ const PROVIDERS: Record<string, string> = {
 
 type Mode = "play" | "next" | "end";
 
+/** A row's place among versions of one title that follow each other in a list. */
+interface RowFold {
+  /** The first of them, which stands for all: the key of its group, how many it hides, whether they show. */
+  group?: string;
+  hidden?: number;
+  open?: boolean;
+  /** One of the others, shown indented under the first. */
+  sub?: boolean;
+}
+
 interface Detail {
   item: MediaItem;
   tracks: MediaItem[] | null;
@@ -101,6 +112,8 @@ export class MixtapeLibrary extends LitElement {
   /** Picking songs to do something with all of them at once, by URI. */
   @state() private _selecting = false;
   @state() private _picked: Map<string, MediaItem> = new Map();
+  /** Groups of versions shown unfolded, by group key. */
+  @state() private _expanded: Set<string> = new Set();
 
   private _listKey = "";
   private _searchTimer: number | undefined;
@@ -121,6 +134,7 @@ export class MixtapeLibrary extends LitElement {
     controls,
     motionStyles,
     tagStyles,
+    versionStyles,
     css`
       :host {
         display: block;
@@ -625,6 +639,35 @@ export class MixtapeLibrary extends LitElement {
         margin: 0;
         padding: 0;
       }
+      .row.sub-version {
+        margin-left: 30px;
+      }
+      .row.sub-version .art {
+        width: 38px;
+        height: 38px;
+      }
+      .fold-btn {
+        flex: none;
+        width: 36px;
+        height: 36px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        color: var(--mx-sub);
+      }
+      .fold-btn .ic {
+        width: 20px;
+        height: 20px;
+        transition: transform calc(var(--mx-t) * 0.2s) var(--mx-ease);
+      }
+      .fold-btn.open .ic {
+        transform: rotate(180deg);
+      }
+      .fold-btn:hover,
+      .fold-btn:focus-visible {
+        color: var(--mx-text);
+        background: rgba(255, 255, 255, 0.08);
+      }
     `,
   ];
 
@@ -1046,7 +1089,7 @@ export class MixtapeLibrary extends LitElement {
     `;
   }
 
-  private _renderRow(t: Translate, item: MediaItem, showLibrary: boolean, index = 0, key = item.uri): TemplateResult {
+  private _renderRow(t: Translate, item: MediaItem, showLibrary: boolean, index = 0, key = item.uri, fold: RowFold = {}): TemplateResult {
     const settings = this.snapshot?.settings;
     const stars = settings?.rating_mode === "stars";
     const track = item.media_type === "track";
@@ -1068,7 +1111,7 @@ export class MixtapeLibrary extends LitElement {
     const selecting = this._selecting;
     const picked = selecting && track && this._picked.has(item.uri);
     return html`<cloudless-mixtape-swipe
-      class="row mx-row-in ${open && !ghost && !selecting ? "open" : ""} ${picked ? "picked" : ""} ${selecting && !track ? "unpickable" : ""}"
+      class="row mx-row-in ${open && !ghost && !selecting ? "open" : ""} ${picked ? "picked" : ""} ${selecting && !track ? "unpickable" : ""} ${fold.sub ? "sub-version" : ""} ${track && item.blocked ? "blocked" : ""}"
       style="--i:${index}"
       data-flip=${key}
       data-uri=${item.uri}
@@ -1098,15 +1141,28 @@ export class MixtapeLibrary extends LitElement {
           ${selecting && track ? html`<span class="pick mx-fade-in" aria-hidden="true">${icon("check")}</span>` : nothing}
           ${item.image ? html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" loading="lazy" draggable="false" />` : this._art(item, round, true)}
           <span class="text">
-            <span class="name">${title(item)}</span>
-            <span class="by">${item.media_type === "tag"
-              ? [tagLine(t, item), t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })].filter(Boolean).join(" · ")
-              : subtitle(item)}</span>
+            <span class="name">${track ? trackTitle(item) : title(item)}</span>
+            ${track
+              ? html`<span class="by ver-line">${versionMarks(t, item)}<span class="who">${subtitle(item)}</span></span>`
+              : html`<span class="by">${item.media_type === "tag"
+                  ? [tagLine(t, item), t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })].filter(Boolean).join(" · ")
+                  : subtitle(item)}</span>`}
           </span>
           ${showLibrary && item.in_library ? html`<span class="mark lib" title=${t("in_library")} aria-label=${t("in_library")}>${icon("check")}</span>` : nothing}
           ${track ? tagDots(item.tags, this.snapshot?.tags) : nothing} ${mark}
           ${track ? html`<span class="time">${item.duration ? fmtTime(item.duration) : ""}</span>` : nothing}
         </button>
+        ${fold.group
+          ? html`<button
+              class="fold-btn ${fold.open ? "open" : ""}"
+              aria-expanded=${fold.open ? "true" : "false"}
+              aria-label=${t(fold.open ? "versions_hide" : "versions_show")}
+              title=${t(fold.open ? "versions_hide" : "versions_show")}
+              @click=${() => this._toggleGroup(fold.group!)}
+            >
+              ${icon("chevron")}
+            </button>`
+          : nothing}
         ${wide && !ghost && !selecting
           ? html`<span class="inline">
               <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
@@ -1277,11 +1333,36 @@ export class MixtapeLibrary extends LitElement {
       seen.set(item.uri, count + 1);
       return { item, key: count ? `${item.uri}#${count}` : item.uri };
     });
+    // Versions of one title that follow each other fold into the first, which opens to show the others
+    const entries: { item: MediaItem; key: string; fold: RowFold }[] = [];
+    for (let at = 0; at < keyed.length; ) {
+      const first = keyed[at];
+      const titleId = first.item.media_type === "track" && (first.item.versions ?? 1) > 1 && (first.item.title_id ?? 0) > 0 ? first.item.title_id : null;
+      let end = at + 1;
+      if (titleId !== null) while (end < keyed.length && keyed[end].item.media_type === "track" && keyed[end].item.title_id === titleId) end += 1;
+      if (end - at < 2) {
+        entries.push({ ...first, fold: {} });
+        at += 1;
+        continue;
+      }
+      const group = `${titleId}|${first.key}`;
+      const open = this._expanded.has(group);
+      entries.push({ ...first, fold: { group, hidden: end - at - 1, open } });
+      if (open) for (let other = at + 1; other < end; other += 1) entries.push({ ...keyed[other], fold: { sub: true } });
+      at = end;
+    }
     return repeat(
-      keyed,
+      entries,
       (entry) => entry.key,
-      (entry, index) => this._renderRow(t, entry.item, showLibrary, index, entry.key),
+      (entry, index) => this._renderRow(t, entry.item, showLibrary, index, entry.key, entry.fold),
     );
+  }
+
+  private _toggleGroup(group: string): void {
+    const expanded = new Set(this._expanded);
+    if (expanded.has(group)) expanded.delete(group);
+    else expanded.add(group);
+    this._expanded = expanded;
   }
 
   /** Grey rows in the shape of the real ones while a list loads. */
@@ -1378,18 +1459,35 @@ export class MixtapeLibrary extends LitElement {
     const t = translator(this.hass);
     const player = this.player;
     if (!player || !this.hass) return this._toast(t("need_player"));
+    const versions = hasVersions(item);
+    if (versions && mode === "play") {
+      // Which version plays: the player asks, or plays the one that always plays
+      this._confirm = null;
+      this._open = null;
+      return this._sheet({ kind: "versions", item, mode: "play" });
+    }
     if (mode === "play" && this.playing && !confirmed) {
       this._confirm = item;
       this._confirmShuffle = shuffle;
       return;
     }
     this._confirm = null;
+    let uri = item.uri;
+    if (versions) {
+      // Into the queue goes the version the title draws: the preferred one, or one by its stars
+      try {
+        const chosen = await this.hass.callWS<{ song_id: number; uri: string | null }>({ type: "cloudless_mixtape/title/choose", song_id: item.song_id });
+        if (chosen?.uri) uri = chosen.uri;
+      } catch {
+        // The row's own version then
+      }
+    }
     let result: { item_ids?: string[] } | null;
     try {
       result = await this.hass.callWS<{ item_ids?: string[] } | null>({
         type: "cloudless_mixtape/queue/add",
         player_id: player.player_id,
-        uris: [item.uri],
+        uris: [uri],
         mode,
         ...(shuffle ? { shuffle: true } : {}),
       });
@@ -1555,6 +1653,23 @@ export class MixtapeLibrary extends LitElement {
     this._patch(uri, libraryUri ? { in_library: true, uri: libraryUri } : { in_library: true });
   }
 
+  /** Songs of a title changed (rating, blocked, taken out): their rows follow, found by song. */
+  patchSongs(patches: TitlePatch[]): void {
+    const bySong = new Map(patches.map((patch) => [patch.song_id, patch.change]));
+    const apply = (items: MediaItem[]) =>
+      items.map((item) => {
+        const change = item.song_id ? bySong.get(item.song_id) : undefined;
+        return change ? { ...item, ...change } : item;
+      });
+    if (this._items) this._items = apply(this._items);
+    if (this._found) {
+      const found = this._found;
+      this._found = Object.fromEntries(SEARCH_ORDER.map((type) => [type, apply(found[type] ?? [])])) as SearchResult;
+    }
+    this._stack = this._stack.map((detail) => ({ ...detail, tracks: detail.tracks ? apply(detail.tracks) : null }));
+    if (this._discover) this._discover = { ...this._discover, rows: this._discover.rows.map((row) => ({ ...row, items: apply(row.items) })) };
+  }
+
   /** A song was rated elsewhere: show it wherever it is listed. */
   patchSong(uri: string, change: Partial<MediaItem>): void {
     this._patch(uri, change);
@@ -1610,6 +1725,11 @@ function providerName(provider: string | undefined): string {
 
 function title(item: MediaItem): string {
   return item.version ? `${item.title} (${item.version})` : item.title;
+}
+
+/** A song's name; its version shows as a mark beside it when Mixtape knows it. */
+function trackTitle(item: MediaItem): string {
+  return item.version && item.version_label ? item.title : title(item);
 }
 
 /** Whether a tag is shared, and whose it is when it is somebody else's. */
