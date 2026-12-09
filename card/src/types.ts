@@ -57,6 +57,10 @@ export interface Hass {
   callWS<T>(message: Record<string, unknown>): Promise<T>;
   callService(domain: string, service: string, data?: Record<string, unknown>): Promise<unknown>;
   hassUrl(path?: string): string;
+  /** A request to Home Assistant with the signed-in person's token, as the frontend offers it. */
+  fetchWithAuth?(path: string, init?: RequestInit): Promise<Response>;
+  /** The frontend's sign-in: its token, to send a file with progress. */
+  auth?: { data: { access_token: string }; expired?: boolean; refreshAccessToken?(): Promise<void> };
   /** Only inside the Mixtape app. */
   mixtape_app?: MixtapeApp;
 }
@@ -544,7 +548,15 @@ export interface TitleVersion {
   /** Whether it belongs to the title at the profile's grouping level. */
   joined: boolean;
   sources: TitleSource[];
+  genres?: string[];
+  /** What the household corrected, by field; such a field shows the correction above. */
+  corrections?: Partial<Record<CorrectField, string | string[] | null>>;
+  /** The values as the source has them, before any correction. */
+  source_values?: { title: string; artists: string[]; album: string; genres: string[]; released: string | null };
 }
+
+/** What a correction can change, for everybody in the household. */
+export type CorrectField = "title" | "artists" | "album" | "genres" | "released" | "version_kind";
 
 /** A title with all its versions, as the profile sees it. */
 export interface TitleInfo {
@@ -576,13 +588,30 @@ export interface OpenSong {
   uri: string | null;
 }
 
-/** A question that waits for a person: for now, two songs that are probably the same recording. */
+/** What an import knows about a song of a question: from the file, not from Mixtape. */
+export interface OpenItemData {
+  gap?: number;
+  field?: string;
+  ours?: number | null;
+  theirs?: number | null;
+  title?: string;
+  artists?: string[];
+  album?: string;
+  version?: string;
+  duration?: number;
+  values?: { rating?: number; loved?: boolean; plays?: number; skips?: number; added_at?: number; tags?: string[] };
+}
+
+/**
+ * A question that waits for a person: two songs that are probably the same recording (kind same_recording,
+ * origin "sync"), or from an import (origin "import:<job>"): import_conflict, import_match, import_missing, import_add.
+ */
 export interface OpenItem {
   id: number;
   kind: string;
   origin: string;
   state: "open" | "later";
-  data: { gap?: number } & Record<string, unknown>;
+  data: OpenItemData & Record<string, unknown>;
   song: OpenSong | null;
   other: OpenSong | null;
   created_at: number;
@@ -604,3 +633,106 @@ export type Sheet =
   | { kind: "tags"; title: string; target: TagTarget; known?: number[] }
   | { kind: "title"; song_id: number; title: string }
   | { kind: "versions"; item: MediaItem; mode: VersionMode; ask?: boolean; queueItemId?: string; info?: TitleInfo };
+
+/** Export formats: the whole library as OML, songs or plays as CSV, tags as playlists in a zip. */
+export type ExportFormat = "oml" | "csv" | "csv_plays" | "jspf" | "m3u8" | "xspf";
+
+/** What an OML export contains. */
+export interface ExportContents {
+  library: boolean;
+  known: boolean;
+  ratings: boolean;
+  tags: boolean;
+  plays: "none" | "sum" | "all";
+  presets: boolean;
+  followed: boolean;
+  rules: boolean;
+  settings: boolean;
+}
+
+/** A written export: where it lies on Home Assistant and how to download it. */
+export interface ExportResult {
+  name: string;
+  path: string;
+  url: string;
+  size: number;
+  songs: number;
+  plays: number;
+  omitted: string[];
+}
+
+/** The regular export (admins): settings, the last run and the files kept. */
+export interface AutoExport {
+  enabled: boolean;
+  keep: number;
+  monthly: boolean;
+  folder: string;
+  everyone: boolean;
+  default_folder: string;
+  last: { at: number; name: string; folder: string } | null;
+  files: string[];
+}
+
+export type ImportFormat = "oml" | "itunes_xml" | "csv" | "spotify_history" | "listenbrainz" | "scrobbler_log";
+
+/** How an import treats what Mixtape knows already. */
+export interface ImportRules {
+  conflicts: "newer" | "ask";
+  plays: boolean;
+  tags: boolean;
+  blocked: boolean;
+}
+
+/** What importing a file would do, or did. */
+export interface ImportStats {
+  entries: number;
+  sure: number;
+  unsure: number;
+  missing: number;
+  outside: number;
+  ratings: number;
+  hearts: number;
+  added: number;
+  blocked: number;
+  tags: number;
+  counts: number;
+  plays: number;
+  plays_known: number;
+  conflicts: number;
+  playlists: number;
+}
+
+/** What reading a file found: its format, and for a table its columns. */
+export interface ImportInfo {
+  format: ImportFormat;
+  files: string[];
+  profiles?: { id: string; name: string }[];
+  columns?: string[];
+  mapping?: Record<string, string>;
+  delimiter?: string;
+  sample?: string[][];
+  rows?: number;
+  needs_mapping?: boolean;
+}
+
+/** The answer of import/preview: a job to apply, or a table whose columns a person maps first. */
+export interface ImportPreview {
+  job_id: number | null;
+  format?: ImportFormat;
+  name?: string;
+  stats: ImportStats | null;
+  warnings?: string[];
+  info: ImportInfo;
+}
+
+/** An import of the profile, as import/jobs lists it. */
+export interface ImportJob {
+  job_id: number;
+  format: ImportFormat;
+  name: string;
+  state: "preview" | "applied" | "undone";
+  stats: ImportStats;
+  questions: number;
+  created_at: number;
+  applied_at: number | null;
+}

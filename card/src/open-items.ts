@@ -1,4 +1,4 @@
-// Open questions: pairs of songs that are probably the same recording, waiting for a person to say so.
+// Open questions: songs that are probably the same recording, and what imports could not decide by themselves.
 
 import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
@@ -8,25 +8,44 @@ import { translator, type Key, type Translate } from "./i18n";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
-import type { Hass, MediaItem, OpenItem, OpenSong } from "./types";
+import type { Hass, MediaItem, OpenItem, OpenItemData, OpenSong, RatingSettings } from "./types";
 import { fmtTime } from "./util";
 
-type Answer = "merge" | "apart" | "later" | "ignore";
+type Answer = "merge" | "apart" | "later" | "ignore" | "theirs" | "ours" | "add" | "done";
 
 const DONE: Record<Answer, Key> = {
   merge: "open_merged",
   apart: "open_kept_apart",
   later: "open_put_off",
   ignore: "open_ignored",
+  theirs: "open_took_theirs",
+  ours: "open_kept_ours",
+  add: "open_added",
+  done: "open_done",
 };
+
+/** Questions shown per origin before "Show more". */
+const PAGE = 20;
+
+/** A group of questions from one origin: the sync, or one import. */
+interface Group {
+  origin: string;
+  items: OpenItem[];
+}
 
 export class MixtapeOpenItems extends LitElement {
   @property({ attribute: false }) hass?: Hass;
   /** How many questions the snapshot reports: the list loads anew when it changes. */
   @property({ type: Number }) count = 0;
+  /** Only the questions of this origin ("import:12"); empty for all. */
+  @property() origin = "";
+  /** How ratings show: stars or a heart. */
+  @property({ attribute: false }) settings?: RatingSettings;
 
   @state() private _items: OpenItem[] | null = null;
   @state() private _busy: number | null = null;
+  /** How many questions show per origin. */
+  @state() private _limit: Record<string, number> = {};
   private _loadedAt: number | null = null;
 
   static override styles = [
@@ -126,6 +145,81 @@ export class MixtapeOpenItems extends LitElement {
         padding: 0 12px;
         font-size: 13px;
       }
+      .origin {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-top: 4px;
+        font-size: 12px;
+        font-weight: 650;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--mx-sub);
+      }
+      .origin .pill {
+        min-height: 30px;
+        padding: 0 12px;
+        font-size: 12.5px;
+        letter-spacing: 0;
+        text-transform: none;
+      }
+      .file {
+        display: grid;
+        gap: 1px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px dashed var(--mx-line);
+      }
+      .file .label,
+      .compare .label {
+        font-size: 11px;
+        font-weight: 650;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        color: var(--mx-sub);
+      }
+      .file .name,
+      .file .by {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .compare {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .compare > div {
+        display: grid;
+        gap: 4px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.04);
+      }
+      .stars {
+        display: inline-flex;
+        align-items: center;
+        gap: 1px;
+        min-height: 20px;
+        color: var(--mx-accent);
+        font-size: 13px;
+      }
+      .stars .ic {
+        width: 17px;
+        height: 17px;
+      }
+      .stars.none {
+        color: var(--mx-sub);
+      }
+      .item a.pill {
+        text-decoration: none;
+        color: inherit;
+      }
+      .more {
+        justify-self: start;
+      }
       .later {
         font-size: 11.5px;
         font-weight: 600;
@@ -147,32 +241,153 @@ export class MixtapeOpenItems extends LitElement {
     const t = translator(this.hass);
     const items = this._items;
     if (!items) return html`<p class="sub">${t("loading")}</p>`;
-    if (!items.length) return html`<p class="sub mx-fade-in">${t("open_items_none")}</p>`;
-    return html`${repeat(
-      items,
-      (item) => item.id,
-      (item, index) => this._renderItem(t, item, index),
-    )}`;
+    const shown = this.origin ? items.filter((item) => item.origin === this.origin) : items;
+    const filter = this.origin
+      ? html`<div class="origin">
+          <span>${this._originName(t, this.origin, shown)}</span>
+          <button class="pill quiet" @click=${this._clearFilter}>${t("open_filter_clear")}</button>
+        </div>`
+      : nothing;
+    if (!shown.length) return html`${filter}<p class="sub mx-fade-in">${t("open_items_none")}</p>`;
+    const groups: Group[] = [];
+    for (const item of shown) {
+      const group = groups.find((entry) => entry.origin === item.origin);
+      if (group) group.items.push(item);
+      else groups.push({ origin: item.origin, items: [item] });
+    }
+    // Labels only help when there is more than one origin; a filter names its own
+    const labelled = !this.origin && (groups.length > 1 || groups[0].origin.startsWith("import:"));
+    return html`${filter}
+    ${groups.map((group) => {
+      const limit = this._limit[group.origin] ?? PAGE;
+      const rest = group.items.length - limit;
+      return html`${labelled ? html`<div class="origin"><span>${this._originName(t, group.origin, group.items)}</span></div>` : nothing}
+      ${repeat(
+        group.items.slice(0, limit),
+        (item) => item.id,
+        (item, index) => this._renderItem(t, item, index),
+      )}
+      ${rest > 0
+        ? html`<button class="pill quiet more" @click=${() => (this._limit = { ...this._limit, [group.origin]: limit + PAGE * 2 })}>
+            ${t("open_more", { n: rest.toLocaleString(this.hass?.language) })}
+          </button>`
+        : nothing}`;
+    })}`;
   }
 
+  /** "Import of 3 December" or "Sync". */
+  private _originName(t: Translate, origin: string, items: OpenItem[]): string {
+    if (!origin.startsWith("import:")) return t("open_from_sync");
+    const at = Math.min(...items.map((item) => item.created_at).filter(Boolean));
+    const date = Number.isFinite(at)
+      ? new Date(at * 1000).toLocaleDateString(this.hass?.language, { day: "numeric", month: "long", year: "numeric" })
+      : origin.slice(7);
+    return t("open_from_import", { date });
+  }
+
+  private _clearFilter = () => {
+    this.origin = "";
+    this.dispatchEvent(new CustomEvent("mx-open-filter", { detail: { origin: "" }, bubbles: true, composed: true }));
+  };
+
   private _renderItem(t: Translate, item: OpenItem, index: number): TemplateResult {
-    const gap = Math.round(Math.abs(item.data?.gap ?? 0));
     const busy = this._busy === item.id;
-    // Merging or keeping apart needs both songs; a question about a song that is gone can only go
-    const both = !!item.song && !!item.other;
-    return html`<div class="item mx-row-in" style="--i:${index}">
-      <div class="item-head">
-        <span>${t("open_same_recording")} ${item.state === "later" ? html`<span class="later">${t("open_later_mark")}</span>` : nothing}</span>
-        <span class="sub">${gap ? t("open_gap", { n: gap }) : t("open_gap_none")}</span>
-      </div>
-      ${this._renderSong(t, item.song)} ${this._renderSong(t, item.other)}
-      <div class="chips">
-        <button class="pill primary" ?disabled=${busy || !both} @click=${() => this._answer(item, "merge")}>${icon("merge")}<span>${t("open_merge")}</span></button>
-        <button class="pill" ?disabled=${busy || !both} @click=${() => this._answer(item, "apart")}>${icon("linkOff")}<span>${t("open_apart")}</span></button>
-        ${item.state === "later" ? nothing : html`<button class="pill quiet" ?disabled=${busy} @click=${() => this._answer(item, "later")}>${t("open_later")}</button>`}
-        <button class="pill quiet" ?disabled=${busy} @click=${() => this._answer(item, "ignore")}>${t("open_ignore")}</button>
-      </div>
+    const later = item.state === "later" ? html`<span class="later">${t("open_later_mark")}</span>` : nothing;
+    const button = (action: Answer, label: Key, cls = "", symbol?: Parameters<typeof icon>[0], disabled = false) =>
+      html`<button class="pill ${cls}" ?disabled=${busy || disabled} @click=${() => this._answer(item, action)}>
+        ${symbol ? icon(symbol) : nothing}<span>${t(label)}</span>
+      </button>`;
+    const putOff = item.state === "later" ? nothing : button("later", "open_later", "quiet");
+    const ignore = button("ignore", "open_ignore", "quiet");
+    const head = (title: Key, side: string | TemplateResult | typeof nothing = nothing) =>
+      html`<div class="item-head">
+        <span>${t(title)} ${later}</span>
+        ${side ? html`<span class="sub">${side}</span>` : nothing}
+      </div>`;
+    let body: TemplateResult;
+    switch (item.kind) {
+      case "import_conflict":
+        body = html`${head("open_conflict")} ${this._renderSong(t, item.song)}
+          <div class="compare">
+            <div><span class="label">${t("open_in_mixtape")}</span>${this._rating(t, item.data.ours ?? null)}</div>
+            <div><span class="label">${t("open_in_file")}</span>${this._rating(t, item.data.theirs ?? null)}</div>
+          </div>
+          <div class="chips">
+            ${button("theirs", "open_theirs", "primary", undefined, !item.song)} ${button("ours", "open_ours")} ${putOff} ${ignore}
+          </div>`;
+        break;
+      case "import_match":
+        body = html`${head("open_match")} ${this._renderFile(t, item.data, true)} ${this._renderSong(t, item.song)}
+          <div class="chips">
+            ${button("merge", "open_match_yes", "primary", "merge", !item.song)} ${button("apart", "open_match_no", "", "linkOff")} ${putOff} ${ignore}
+          </div>`;
+        break;
+      case "import_missing": {
+        const query = [(item.data.artists ?? []).join(" "), item.data.title ?? ""].join(" ").trim();
+        body = html`${head("open_missing")} ${this._renderFile(t, item.data, false)}
+          <p class="sub">${t("open_missing_hint")}</p>
+          <div class="chips">
+            ${query
+              ? html`<a class="pill" href="https://www.youtube.com/results?search_query=${encodeURIComponent(query)}" target="_blank" rel="noopener noreferrer">
+                  ${icon("search")}<span>${t("open_youtube")}</span>
+                </a>`
+              : nothing}
+            ${putOff} ${ignore}
+          </div>`;
+        break;
+      }
+      case "import_add":
+        body = html`${head("open_add")} ${this._renderSong(t, item.song)}
+          <div class="chips">
+            ${button("add", "open_add_go", "primary", "libAdd", !item.song?.uri)} ${button("done", "open_not_wanted")} ${putOff}
+          </div>`;
+        break;
+      default: {
+        // Merging or keeping apart needs both songs; a question about a song that is gone can only go
+        const gap = Math.round(Math.abs(item.data?.gap ?? 0));
+        const both = !!item.song && !!item.other;
+        body = html`${head("open_same_recording", gap ? t("open_gap", { n: gap }) : t("open_gap_none"))} ${this._renderSong(t, item.song)}
+          ${this._renderSong(t, item.other)}
+          <div class="chips">
+            ${button("merge", "open_merge", "primary", "merge", !both)} ${button("apart", "open_apart", "", "linkOff", !both)} ${putOff} ${ignore}
+          </div>`;
+      }
+    }
+    return html`<div class="item mx-row-in" style="--i:${Math.min(index, 12)}">${body}</div>`;
+  }
+
+  /** What the file says about a song: its name, and for an unsure match the values it brings. */
+  private _renderFile(t: Translate, data: OpenItemData, values: boolean): TemplateResult {
+    const language = this.hass?.language;
+    const name = data.version ? `${data.title ?? ""} (${data.version})` : (data.title ?? "");
+    const line = [(data.artists ?? []).join(", "), data.album ?? "", data.duration ? fmtTime(data.duration) : ""].filter(Boolean).join(" · ");
+    const brings = values ? data.values : undefined;
+    const rated = brings?.rating !== undefined && brings?.rating !== null ? brings.rating : brings?.loved ? (this.settings?.favorite_threshold ?? 80) : null;
+    return html`<div class="file">
+      <span class="label">${t("open_in_file")}</span>
+      <span class="name">${name}</span>
+      ${line ? html`<span class="by">${line}</span>` : nothing}
+      ${brings && (rated !== null || brings.plays)
+        ? html`<span class="by" style="display:flex;gap:8px;align-items:center">
+            ${rated !== null ? this._rating(t, rated) : nothing}
+            ${brings.plays ? html`<span>${t("open_file_plays", { n: brings.plays.toLocaleString(language) })}</span>` : nothing}
+          </span>`
+        : nothing}
     </div>`;
+  }
+
+  /** A rating as the profile shows it: stars, or a heart from the threshold on. */
+  private _rating(t: Translate, value: number | null): TemplateResult {
+    const settings = this.settings;
+    if (value === null || value === undefined) return html`<span class="stars none">${t("open_no_rating")}</span>`;
+    if (settings?.rating_mode === "heart") {
+      const loved = value >= (settings.favorite_threshold ?? 80);
+      return html`<span class="stars ${loved ? "" : "none"}" aria-label=${String(value / 20)}>${icon(loved ? "heart" : "heartOutline")}</span>`;
+    }
+    const stars = value / 20;
+    return html`<span class="stars" aria-label=${String(stars)} title=${String(stars)}>
+      ${[1, 2, 3, 4, 5].map((n) => icon(stars >= n ? "star" : stars >= n - 0.5 ? "starHalf" : "starOutline"))}
+    </span>`;
   }
 
   private _renderSong(t: Translate, song: OpenSong | null): TemplateResult {
@@ -242,7 +457,7 @@ export class MixtapeOpenItems extends LitElement {
       action === "later"
         ? (this._items ?? []).map((entry) => (entry.id === item.id ? { ...entry, state: "later" } : entry))
         : (this._items ?? []).filter((entry) => entry.id !== item.id);
-    this._toast(t(DONE[action]));
+    this._toast(t(action === "merge" && item.kind === "import_match" ? "open_matched" : DONE[action]));
   }
 
   private _fail(err: any): void {

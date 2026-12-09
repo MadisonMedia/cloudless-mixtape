@@ -5,14 +5,19 @@ import { property, state } from "lit/decorators.js";
 
 import { translator, type Translate } from "./i18n";
 import { controls } from "./styles";
-import { icon } from "./icons";
+import { icon, type IconName } from "./icons";
 import { motionStyles } from "./motion";
 import { getPrefs, onPrefs, setPref, type Prefs } from "./prefs";
 import "./follow";
 import "./former";
+import "./library-io";
+import type { OpenQuestionsDetail } from "./library-io";
 import "./open-items";
 import "./tags";
-import type { Grouping, Hass, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
+import type { AutoExport, Grouping, Hass, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
+
+/** The parts of the library area that fold open. */
+type LibraryPart = "import" | "export" | "auto" | "open";
 
 const GROUPINGS: Grouping[] = ["none", "edits", "all"];
 
@@ -37,7 +42,12 @@ export class MixtapeSettings extends LitElement {
   @state() private _signingOut = false;
   /** The grouping just chosen, shown until the snapshot reports it. */
   @state() private _grouping: Grouping | null = null;
-  @state() private _openShown = false;
+  /** Which parts of the library area are open. */
+  @state() private _shown: Partial<Record<LibraryPart, boolean>> = {};
+  /** The open questions shown only for one import, e.g. "import:12"; empty for all. */
+  @state() private _openOrigin = "";
+  @state() private _auto: AutoExport | null = null;
+  private _autoLoaded = false;
   private _stopPrefs?: () => void;
   private _profilesFor: string | null = null;
 
@@ -168,6 +178,9 @@ export class MixtapeSettings extends LitElement {
       .open-entry > .ic.turned {
         transform: rotate(180deg);
       }
+      .library .part {
+        padding: 2px 0 12px;
+      }
     `,
   ];
 
@@ -232,15 +245,7 @@ export class MixtapeSettings extends LitElement {
           </div>`}
         ></cloudless-mixtape-fold>
       </div>
-      ${this._renderVersions(t)}
-      <div class="group">
-        <h3>${t("export")}</h3>
-        <p class="sub">${t("export_hint")}</p>
-        <div class="chips">
-          <button class="pill" ?disabled=${this._busy} @click=${() => this._export("json")}>${icon("download")}<span>JSON</span></button>
-          <button class="pill" ?disabled=${this._busy} @click=${() => this._export("csv")}>${icon("download")}<span>CSV</span></button>
-        </div>
-      </div>
+      ${this._renderVersions(t)} ${this._renderLibrary(t, admin)}
       <div class="group">
         <h3>${t("tags")}</h3>
         <p class="sub">${t("tags_hint")}</p>
@@ -264,7 +269,6 @@ export class MixtapeSettings extends LitElement {
   private _renderVersions(t: Translate) {
     const reported = this.snapshot?.settings.grouping ?? "all";
     const grouping = this._grouping ?? reported;
-    const open = this.snapshot?.open_items ?? 0;
     return html`<div class="group">
       <h3>${t("versions_heading")}</h3>
       <div class="field">
@@ -279,21 +283,74 @@ export class MixtapeSettings extends LitElement {
         </div>
       </div>
       <p class="sub">${t(`grouping_hint_${grouping}`)}</p>
-      <button class="entry open-entry" aria-expanded=${this._openShown ? "true" : "false"} @click=${() => (this._openShown = !this._openShown)}>
-        ${icon("merge")}
-        <span class="song-text">
-          <span>${t("open_items")}</span>
-          <span class="by">${t("open_items_hint")}</span>
-        </span>
-        ${open ? html`<span class="count" aria-label=${String(open)}>${open.toLocaleString(this.hass?.language)}</span>` : nothing}
-        ${icon("chevron", this._openShown ? "turned" : "")}
-      </button>
+    </div>`;
+  }
+
+  /** The library in and out: importing, exporting, the regular export (admins) and the open questions. */
+  private _renderLibrary(t: Translate, admin: boolean) {
+    const open = this.snapshot?.open_items ?? 0;
+    const auto = this._auto;
+    return html`<div class="group library">
+      <h3>${t("lib_heading")}</h3>
+      ${this._libraryEntry("import", "upload", t("lib_import"), t("lib_import_hint"))}
       <cloudless-mixtape-fold
-        .open=${this._openShown}
-        .content=${() => html`<cloudless-mixtape-open-items .hass=${this.hass} .count=${open}></cloudless-mixtape-open-items>`}
+        .open=${!!this._shown.import}
+        .content=${() => html`<div class="part">
+          <cloudless-mixtape-import .hass=${this.hass} .settings=${this.snapshot?.settings} @mx-open-questions=${this._onOpenQuestions}></cloudless-mixtape-import>
+        </div>`}
+      ></cloudless-mixtape-fold>
+      ${this._libraryEntry("export", "download", t("export"), t("lib_export_hint"))}
+      <cloudless-mixtape-fold
+        .open=${!!this._shown.export}
+        .content=${() => html`<div class="part"><cloudless-mixtape-export .hass=${this.hass}></cloudless-mixtape-export></div>`}
+      ></cloudless-mixtape-fold>
+      ${admin
+        ? html`${this._libraryEntry("auto", "clock", t("lib_auto"), auto ? t(auto.enabled ? "lib_auto_on" : "lib_auto_off") : "")}
+            <cloudless-mixtape-fold
+              .open=${!!this._shown.auto}
+              .content=${() => html`<div class="part">
+                <cloudless-mixtape-auto-export .hass=${this.hass} @mx-auto-export=${(event: CustomEvent<AutoExport>) => (this._auto = event.detail)}></cloudless-mixtape-auto-export>
+              </div>`}
+            ></cloudless-mixtape-fold>`
+        : nothing}
+      ${this._libraryEntry("open", "merge", t("open_items"), t("open_items_hint"), open)}
+      <cloudless-mixtape-fold
+        .open=${!!this._shown.open}
+        .content=${() => html`<div class="part">
+          <cloudless-mixtape-open-items
+            .hass=${this.hass}
+            .count=${open}
+            .settings=${this.snapshot?.settings}
+            .origin=${this._openOrigin}
+            @mx-open-filter=${(event: CustomEvent<OpenQuestionsDetail>) => (this._openOrigin = event.detail.origin)}
+          ></cloudless-mixtape-open-items>
+        </div>`}
       ></cloudless-mixtape-fold>
     </div>`;
   }
+
+  private _libraryEntry(part: LibraryPart, symbol: IconName, title: string, hint: string, count = 0) {
+    const shown = !!this._shown[part];
+    return html`<button class="entry open-entry" data-part=${part} aria-expanded=${shown ? "true" : "false"} @click=${() => (this._shown = { ...this._shown, [part]: !shown })}>
+      ${icon(symbol)}
+      <span class="song-text">
+        <span>${title}</span>
+        ${hint ? html`<span class="by">${hint}</span>` : nothing}
+      </span>
+      ${count ? html`<span class="count" aria-label=${String(count)}>${count.toLocaleString(this.hass?.language)}</span>` : nothing}
+      ${icon("chevron", shown ? "turned" : "")}
+    </button>`;
+  }
+
+  /** An import's questions: open them, only those, and bring them into view. */
+  private _onOpenQuestions = (event: CustomEvent<OpenQuestionsDetail>) => {
+    event.stopPropagation();
+    this._openOrigin = event.detail.origin;
+    this._shown = { ...this._shown, open: true };
+    void this.updateComplete.then(() =>
+      window.setTimeout(() => this.renderRoot.querySelector(".open-entry[data-part='open']")?.scrollIntoView({ behavior: "smooth", block: "start" }), 80),
+    );
+  };
 
   private async _setGrouping(level: Grouping): Promise<void> {
     if (!this.hass) return;
@@ -536,6 +593,14 @@ export class MixtapeSettings extends LitElement {
   }
 
   override updated(): void {
+    // The regular export's state, for the line under its entry
+    if (this.hass?.user?.is_admin && !this._autoLoaded) {
+      this._autoLoaded = true;
+      this.hass
+        .callWS<AutoExport>({ type: "cloudless_mixtape/export/auto" })
+        .then((value) => (this._auto = this._auto ?? value))
+        .catch(() => undefined);
+    }
     // Profiles are read again when the own one changed, e.g. after a rename
     const profile = this.snapshot?.profile;
     const stamp = profile ? `${profile.id}|${profile.name}` : null;
@@ -634,19 +699,6 @@ export class MixtapeSettings extends LitElement {
       void this._loadProfiles();
     } catch (err: any) {
       this._toast(t("failed", { detail: err?.message ?? String(err) }));
-    }
-  }
-
-  private async _export(format: "json" | "csv"): Promise<void> {
-    const t = translator(this.hass);
-    this._busy = true;
-    try {
-      const result = await this.hass!.callWS<{ path: string; songs: number }>({ type: "cloudless_mixtape/export", format });
-      this._toast(t("exported", { n: result.songs.toLocaleString(this.hass?.language), path: result.path }));
-    } catch (err: any) {
-      this._toast(t("failed", { detail: err?.message ?? String(err) }));
-    } finally {
-      this._busy = false;
     }
   }
 

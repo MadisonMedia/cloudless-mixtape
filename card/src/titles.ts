@@ -9,13 +9,54 @@ import { motionStyles } from "./motion";
 import "./rating";
 import type { RateDetail } from "./rating";
 import { controls } from "./styles";
-import type { Hass, MediaItem, RatingSettings, TitleInfo, TitleSource, TitleVersion, VersionFields, VersionKind, VersionMode } from "./types";
+import type {
+  CorrectField,
+  Hass,
+  MediaItem,
+  RatingSettings,
+  TitleInfo,
+  TitleSource,
+  TitleVersion,
+  VersionFields,
+  VersionKind,
+  VersionMode,
+} from "./types";
 import { fmtTime } from "./util";
 
 /** What changed for a song after a change to its title, for the rows that show it. */
 export interface TitlePatch {
   song_id: number;
-  change: Partial<VersionFields> & { rating?: number | null; favorite?: boolean };
+  change: Partial<VersionFields> & { rating?: number | null; favorite?: boolean; title?: string; artists?: string[]; album?: string };
+}
+
+const KINDS: VersionKind[] = ["original", "remaster", "edit", "extended", "remix", "live", "acoustic", "instrumental", "demo", "language", "other"];
+
+/** The fields of the correction form, in its order; lists are written with ";" between their entries. */
+const CORRECT_FIELDS: CorrectField[] = ["title", "artists", "album", "genres", "released", "version_kind"];
+const LIST_FIELDS: CorrectField[] = ["artists", "genres"];
+const RELEASED = /^\d{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?)?$/;
+
+type Draft = Record<CorrectField, string>;
+
+/** A version's values as the form shows them. */
+function draftOf(version: TitleVersion): Draft {
+  return {
+    title: version.title,
+    artists: version.artists.join("; "),
+    album: version.album,
+    genres: (version.genres ?? []).join("; "),
+    released: version.released ?? "",
+    version_kind: version.version_kind,
+  };
+}
+
+/** The source's value of a corrected field, in words; null when the source has none to show. */
+function sourceText(version: TitleVersion, field: CorrectField): string | null {
+  const source = version.source_values;
+  if (!source || field === "version_kind") return null;
+  const value = source[field];
+  if (Array.isArray(value)) return value.join("; ");
+  return value ?? "";
 }
 
 export interface TitleChangedDetail {
@@ -383,6 +424,63 @@ const sheetStyles = css`
   .src .gone {
     color: #ff8a80;
   }
+  /* correcting a version */
+  .edit {
+    display: grid;
+    gap: 10px;
+  }
+  .ef {
+    display: grid;
+    gap: 4px;
+  }
+  .ef label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--mx-sub);
+  }
+  .ef input,
+  .ef select {
+    width: 100%;
+  }
+  .ef.fixed input,
+  .ef.fixed select {
+    border-color: color-mix(in srgb, var(--mx-accent) 60%, transparent);
+  }
+  .mark {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: var(--mx-on-accent);
+    background: var(--mx-accent);
+  }
+  .was {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--mx-sub);
+  }
+  .was > span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .was .pill {
+    min-height: 28px !important;
+    padding: 0 10px !important;
+    font-size: 12px !important;
+  }
+  .ef .bad {
+    font-size: 12px;
+    color: #ff8a80;
+  }
   /* the chooser */
   .cv {
     display: flex;
@@ -474,6 +572,10 @@ export class MixtapeTitleInfo extends LitElement {
   @state() private _failed = false;
   @state() private _open: number | null = null;
   @state() private _busy = false;
+  /** The version being corrected, its form's values, and the fields that go back to the source. */
+  @state() private _editing: number | null = null;
+  @state() private _draft: Draft | null = null;
+  @state() private _resets: CorrectField[] = [];
   private _loadedFor = 0;
 
   static override styles = [controls, motionStyles, sheetStyles];
@@ -483,6 +585,7 @@ export class MixtapeTitleInfo extends LitElement {
       this._loadedFor = this.songId;
       this._open = this.songId;
       this._info = null;
+      this._editing = null;
       void this._load();
     }
   }
@@ -577,6 +680,7 @@ export class MixtapeTitleInfo extends LitElement {
           ? t("inherits_heart")
           : "";
     const label = versionItem(t, version).title;
+    if (this._editing === version.song_id && this._draft) return html`<div class="tv-body">${this._renderEdit(t, version, this._draft)}</div>`;
     return html`<div class="tv-body">
       ${settings
         ? html`<div class="tv-rate">
@@ -637,6 +741,60 @@ export class MixtapeTitleInfo extends LitElement {
               ${icon("undo")}<span>${t("reset_rule")}</span>
             </button>`
           : nothing}
+        <button class="pill" ?disabled=${busy} @click=${() => this._startEdit(version)}>${icon("pencil")}<span>${t("corr_edit")}</span></button>
+      </div>
+    </div>`;
+  }
+
+  /** The correction form: every field, the corrected ones marked with the source's value and a way back. */
+  private _renderEdit(t: Translate, version: TitleVersion, draft: Draft): TemplateResult {
+    const changes = this._corrections(version, draft);
+    const bad = draft.released.trim() !== "" && !RELEASED.test(draft.released.trim());
+    const empty = !draft.title.trim() || !draft.artists.split(";").some((part) => part.trim());
+    const set = (field: CorrectField, value: string) => {
+      this._draft = { ...draft, [field]: value };
+      this._resets = this._resets.filter((entry) => entry !== field);
+    };
+    const field = (name: CorrectField, label: Key, control: TemplateResult, extra: TemplateResult | typeof nothing = nothing) => {
+      const fixed = name in (version.corrections ?? {}) && !this._resets.includes(name);
+      const was = fixed ? sourceText(version, name) : null;
+      return html`<div class="ef ${fixed ? "fixed" : ""}">
+        <label for="ef-${name}">${t(label)}${fixed ? html`<span class="mark">${t("corr_marked")}</span>` : nothing}</label>
+        ${control} ${extra}
+        ${fixed
+          ? html`<div class="was">
+              <span>${was !== null ? t("corr_source", { value: was || t("corr_source_empty") }) : t("corr_source_kind")}</span>
+              <button class="pill quiet" ?disabled=${this._busy} @click=${() => this._resetField(version, name)}>${icon("undo")}<span>${t("corr_reset")}</span></button>
+            </div>`
+          : nothing}
+      </div>`;
+    };
+    const text = (name: CorrectField, placeholder = "") =>
+      html`<input
+        id="ef-${name}"
+        type="text"
+        autocomplete="off"
+        placeholder=${placeholder}
+        .value=${draft[name]}
+        @input=${(event: Event) => set(name, (event.target as HTMLInputElement).value)}
+      />`;
+    return html`<div class="edit">
+      <p class="sub">${t("corr_hint")}</p>
+      ${field("title", "corr_title", text("title"))} ${field("artists", "corr_artists", text("artists"), html`<span class="sub">${t("corr_list_hint")}</span>`)}
+      ${field("album", "corr_album", text("album"))} ${field("genres", "corr_genres", text("genres"), html`<span class="sub">${t("corr_list_hint")}</span>`)}
+      ${field("released", "corr_released", text("released", t("corr_released_placeholder")), bad ? html`<span class="bad">${t("corr_released_bad")}</span>` : nothing)}
+      ${field(
+        "version_kind",
+        "corr_kind",
+        html`<select id="ef-version_kind" @change=${(event: Event) => set("version_kind", (event.target as HTMLSelectElement).value)}>
+          ${KINDS.map((kind) => html`<option value=${kind} ?selected=${draft.version_kind === kind}>${t(`kind_${kind}` as Key)}</option>`)}
+        </select>`,
+      )}
+      <div class="chips">
+        <button class="pill primary" ?disabled=${this._busy || bad || empty || !changes.length} @click=${() => void this._saveEdit(version)}>
+          ${icon("check")}<span>${t("save")}</span>
+        </button>
+        <button class="pill quiet" ?disabled=${this._busy} @click=${this._stopEdit}>${t("cancel")}</button>
       </div>
     </div>`;
   }
@@ -673,6 +831,91 @@ export class MixtapeTitleInfo extends LitElement {
       this._fail(err);
       return null;
     }
+  }
+
+  private _startEdit(version: TitleVersion): void {
+    this._editing = version.song_id;
+    this._draft = draftOf(version);
+    this._resets = [];
+  }
+
+  private _stopEdit = () => {
+    this._editing = null;
+    this._draft = null;
+    this._resets = [];
+  };
+
+  /** A field back to the source: the form shows the source's value until it is saved. */
+  private _resetField(version: TitleVersion, field: CorrectField): void {
+    if (!this._draft) return;
+    const source = version.source_values;
+    const value = field === "version_kind" || !source ? this._draft[field] : (sourceText(version, field) ?? "");
+    this._draft = { ...this._draft, [field]: value };
+    if (!this._resets.includes(field)) this._resets = [...this._resets, field];
+  }
+
+  /** What saving sends: one value per changed field, null for a field back to the source. */
+  private _corrections(version: TitleVersion, draft: Draft): { field: CorrectField; value: string | string[] | null }[] {
+    const before = draftOf(version);
+    const out: { field: CorrectField; value: string | string[] | null }[] = [];
+    for (const field of CORRECT_FIELDS) {
+      if (this._resets.includes(field)) {
+        out.push({ field, value: null });
+        continue;
+      }
+      const now = draft[field].trim();
+      if (LIST_FIELDS.includes(field)) {
+        const list = now
+          .split(";")
+          .map((part) => part.trim())
+          .filter(Boolean);
+        if (list.join("; ") !== before[field]) out.push({ field, value: list });
+      } else if (now !== before[field].trim()) {
+        // An emptied year can only go back to the source
+        if (field === "released" && !now) {
+          if (field in (version.corrections ?? {})) out.push({ field, value: null });
+        } else out.push({ field, value: now });
+      }
+    }
+    return out;
+  }
+
+  private async _saveEdit(version: TitleVersion): Promise<void> {
+    if (!this.hass || !this._draft || this._busy) return;
+    const t = translator(this.hass);
+    const changes = this._corrections(version, this._draft);
+    if (!changes.length) return this._stopEdit();
+    const before = this._info;
+    this._busy = true;
+    let done = 0;
+    try {
+      for (const change of changes) {
+        await this.hass.callWS({ type: "cloudless_mixtape/correct", song_ids: [version.song_id], field: change.field, value: change.value });
+        done += 1;
+      }
+    } catch (err) {
+      this._fail(err);
+    }
+    if (done) {
+      await this._refresh(before, (after) => {
+        const fresh = after.versions.find((entry) => entry.song_id === version.song_id);
+        return fresh
+          ? { song_id: fresh.song_id, change: { title: fresh.title, artists: fresh.artists, album: fresh.album, version_kind: fresh.version_kind } }
+          : undefined;
+      });
+      if (done === changes.length) {
+        this._stopEdit();
+        this._toast(t("corr_saved"));
+      } else {
+        // What went through stays; the form shows what is left
+        const fresh = this._info?.versions.find((entry) => entry.song_id === version.song_id);
+        if (fresh) {
+          this._draft = draftOf(fresh);
+          this._resets = [];
+        }
+      }
+    }
+    this._busy = false;
   }
 
   private _play(version: TitleVersion): void {
@@ -767,10 +1010,13 @@ export class MixtapeTitleInfo extends LitElement {
    * Load anew and tell the rows what changed. Versions that left the title (taken out) are asked for
    * through one of them, so their rows count right as well.
    */
-  private async _refresh(before: TitleInfo | null): Promise<void> {
+  private async _refresh(before: TitleInfo | null, corrected?: (after: TitleInfo) => TitlePatch | undefined): Promise<void> {
     const after = await this._load();
     if (!after || !this.hass) return;
     const patches = titlePatches(after);
+    // A correction changes what rows show of the song itself
+    const extra = corrected?.(after);
+    if (extra) for (const patch of patches) if (patch.song_id === extra.song_id) patch.change = { ...patch.change, ...extra.change };
     const left = (before?.versions ?? []).filter((old) => !after.versions.some((entry) => entry.song_id === old.song_id));
     if (left.length) {
       try {
