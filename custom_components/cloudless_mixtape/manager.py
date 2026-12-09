@@ -471,6 +471,7 @@ class MixtapeManager:
                 await self.hass.async_add_executor_job(self.library.process_account_changes)
                 await self._async_flush_pushes()
                 await self._async_catalog_round()
+                await self._async_playlist_round()
                 await self._async_refresh_open_items()
                 await self._async_sync_albums(backend)
                 _LOGGER.debug(
@@ -1462,6 +1463,8 @@ class MixtapeManager:
             return {"items": tags[offset : offset + limit], "offset": offset, "more": len(tags) > offset + limit}
         if media_type not in MEDIA_TYPES:
             raise MixtapeError("unknown_media_type")
+        if media_type == "playlist" and self._own_playlists_lead(profile):
+            return await self._async_own_playlist_page(search, limit, offset, profile)
         if not self._backend_leads(profile) and media_type != "playlist":
             items = await self.hass.async_add_executor_job(
                 lambda: self.library.own_items(media_type, profile, search, favorite, limit, offset)
@@ -1480,6 +1483,96 @@ class MixtapeManager:
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
         return {"items": await self._async_entries(entries, profile), "offset": offset, "more": len(entries) >= limit}
+
+    async def _async_own_playlist_page(
+        self, search: str | None, limit: int, offset: int, profile: int | None
+    ) -> dict[str, Any]:
+        """Mixtape's own playlists, then the automatic ones of the services, which stay there and are only shown."""
+        words = (search or "").casefold().split()
+        own = await self.hass.async_add_executor_job(self.library.playlist_items, profile)
+        automatic: list[dict[str, Any]] = []
+        with contextlib.suppress(BackendError, MixtapeError):
+            found = await self._browse_backend().browse("playlist", search=None, favorite=None, limit=500, offset=0)
+            automatic = [
+                {**entry, "automatic": True}
+                for entry in await self._async_entries([e for e in found if not e.editable], profile)
+            ]
+        items = [item for item in [*own, *automatic] if all(word in item["title"].casefold() for word in words)]
+        return {"items": items[offset : offset + limit], "offset": offset, "more": len(items) > offset + limit}
+
+    async def async_change_own_playlist(self, playlist_id: int, actor: Actor, **changes: Any) -> dict[str, Any]:
+        try:
+            result = await self.hass.async_add_executor_job(
+                lambda: self.library.change_own_playlist(playlist_id, actor, **changes)
+            )
+        except KeyError as err:
+            raise MixtapeError("unknown_playlist") from err
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        if result["changed"]:
+            self._background(self._async_playlist_round())
+        return result
+
+    async def async_delete_own_playlist(self, playlist_id: int, actor: Actor) -> None:
+        try:
+            await self.hass.async_add_executor_job(self.library.delete_own_playlist, playlist_id, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_playlist") from err
+
+    async def _async_playlist_round(self) -> int:
+        """Compare the main profile's own playlists with Music Assistant's, once Mixtape leads its library.
+
+        Returns how many playlists went to Music Assistant. Preset playlists are Mixtape's output, not taken.
+        """
+        backend = self.backend
+        if backend is None or not self._own_playlists_lead(self.main_profile):
+            return 0
+        written = 0
+        async with self._playlist_lock:
+            try:
+                entries = await backend.browse("playlist", search=None, favorite=None, limit=500, offset=0)
+                found = []
+                for entry in entries:
+                    if not entry.editable or entry.provider != "library" or entry.title.startswith(PLAYLIST_PREFIX):
+                        continue
+                    uris = [uri for _, uri in await backend.playlist_positions(entry.item_id) if uri]
+                    found.append(
+                        {"item_id": entry.item_id, "name": entry.title, "songs": await self._async_known_songs(uris)}
+                    )
+            except BackendError as err:
+                _LOGGER.debug("Could not read the playlists of Music Assistant: %s", err)
+                return 0
+            plans = await self.hass.async_add_executor_job(
+                self.library.take_backend_playlists, self.main_profile, found
+            )
+            for plan in plans:
+                uris = await self.hass.async_add_executor_job(self.library.play_uris, plan["songs"], self.main_profile)
+                try:
+                    item_id = plan["item_id"]
+                    if item_id is None:
+                        item_id = (await backend.create_playlist(plan["name"])).item_id
+                    await backend.replace_playlist(str(item_id), uris, plan["name"])
+                except BackendError as err:
+                    _LOGGER.debug("Playlist %s not taken by Music Assistant: %s", plan["name"], err)
+                    continue
+                kept = await self._async_known_songs(uris)
+                await self.hass.async_add_executor_job(
+                    self.library.playlist_mirrored, plan["playlist_id"], str(item_id), kept
+                )
+                written += 1
+        return written
+
+    async def _async_known_songs(self, uris: list[str]) -> list[int]:
+        """The songs behind track URIs, in order; a track Mixtape does not know yet is asked for and noted."""
+        known = await self.async_lookup(uris)
+        songs = []
+        for uri in uris:
+            if uri in known:
+                songs.append(known[uri]["song_id"])
+                continue
+            with contextlib.suppress(MixtapeError):
+                songs.append(await self._async_own_song(uri))
+        return songs
 
     async def async_search(self, query: str, limit: int, profile: int | None = None) -> dict[str, Any]:
         """Search the library and the providers."""
@@ -1522,8 +1615,15 @@ class MixtapeManager:
             raise MixtapeError("backend_failed", str(err)) from err
         return {key: await self._async_entries(entries[:CHILDREN_LIMIT], profile) for key, entries in found.items()}
 
-    async def async_playlists(self) -> list[dict[str, Any]]:
-        """Playlists of the library that tracks can be added to."""
+    def _own_playlists_lead(self, profile: int | None) -> bool:
+        """Whether a profile keeps its own playlists: once Mixtape leads its library."""
+        pid = profile or self.main_profile
+        return self.settings_of(pid).get("library_mode") == MODE_MIXTAPE
+
+    async def async_playlists(self, profile: int | None = None) -> list[dict[str, Any]]:
+        """Playlists of the library that tracks can be added to: Mixtape's own once Mixtape leads the library."""
+        if self._own_playlists_lead(profile):
+            return await self.hass.async_add_executor_job(self.library.playlist_items, profile)
         try:
             found = await self._browse_backend().browse("playlist", search=None, favorite=None, limit=500, offset=0)
         except BackendError as err:
@@ -1553,6 +1653,18 @@ class MixtapeManager:
         actor: Actor | None = None,
         name: str | None = None,
     ) -> None:
+        if self._own_playlists_lead(profile):
+            song_ids = await self._async_song_ids(uris, [], profile, True)
+            try:
+                await self.hass.async_add_executor_job(
+                    lambda: self.library.change_own_playlist(
+                        int(playlist_id), actor or Actor(profile or self.main_profile), add=song_ids
+                    )
+                )
+            except (KeyError, ValueError) as err:
+                raise MixtapeError("unknown_playlist") from err
+            self._background(self._async_playlist_round())
+            return
         uris = await self._async_playable(uris, profile)
         try:
             await self._browse_backend().add_to_playlist(playlist_id, uris)
@@ -1568,20 +1680,56 @@ class MixtapeManager:
             {"playlist_id": playlist_id, "uris": uris},
         )
 
-    async def async_create_playlist(self, name: str) -> dict[str, Any]:
-        """A new playlist with Music Assistant's own provider, the one that can create them."""
+    async def async_create_playlist(self, name: str, actor: Actor | None = None) -> dict[str, Any]:
+        """A new playlist with Music Assistant's own provider, the one that can create them; in Mixtape once it leads."""
         # Music Assistant refuses names with path separators
         name = " ".join(name.replace("/", "-").replace("\\", "-").split())
         if not name:
             raise MixtapeError("no_name")
+        profile = actor.profile_id if actor is not None else None
+        if self._own_playlists_lead(profile):
+            # Only the main profile's playlists go to Music Assistant: its playlists are the main account's
+            mirror = self._is_main_profile(profile)
+            playlist_id = await self.hass.async_add_executor_job(
+                lambda: self.library.create_own_playlist(name, (), mirror, actor or Actor(self.main_profile))
+            )
+            if mirror:
+                self._background(self._async_playlist_round())
+            items = await self.hass.async_add_executor_job(self.library.playlist_items, profile)
+            return next(item for item in items if item["item_id"] == str(playlist_id))
         try:
             entry = await self._browse_backend().create_playlist(name)
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
         return (await self._async_entries([entry]))[0]
 
-    async def async_remove_from_playlist(self, playlist_id: str, uris: list[str]) -> int:
+    async def async_remove_from_playlist(self, playlist_id: str, uris: list[str], actor: Actor | None = None) -> int:
         """Take each track out of a playlist once, where it comes last. That takes an addition back."""
+        profile = actor.profile_id if actor is not None else None
+        if self._own_playlists_lead(profile):
+            song_ids = await self._async_song_ids(uris, [], profile, False)
+
+            def remove() -> int:
+                order = self.library.playlist_song_ids(int(playlist_id), profile)
+                positions: list[int] = []
+                for song_id in song_ids:
+                    found = next(
+                        (i for i in range(len(order) - 1, -1, -1) if order[i] == song_id and i not in positions), None
+                    )
+                    if found is not None:
+                        positions.append(found)
+                if positions:
+                    self.library.change_own_playlist(
+                        int(playlist_id), actor or Actor(self.main_profile), remove_positions=positions
+                    )
+                return len(positions)
+
+            try:
+                removed = await self.hass.async_add_executor_job(remove)
+            except (KeyError, ValueError) as err:
+                raise MixtapeError("unknown_playlist") from err
+            self._background(self._async_playlist_round())
+            return removed
         backend = self._browse_backend()
         try:
             tracks = await backend.playlist_positions(playlist_id)

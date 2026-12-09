@@ -393,7 +393,11 @@ class MusicAssistantBackend:
             raise BackendError(f"Could not create the playlist {name}")
         if playlist.get("is_editable") is False:
             raise BackendError(f"The playlist {name} cannot be changed")
-        playlist_id = playlist["item_id"]
+        await self.replace_playlist(str(playlist["item_id"]), uris, name)
+
+    async def replace_playlist(self, playlist_id: str, uris: list[str], name: str = "") -> None:
+        """Make a library playlist hold exactly these tracks."""
+        name = name or playlist_id
         args = {"item_id": playlist_id, "provider_instance_id_or_domain": "library", "force_refresh": True}
         current = await self._command("music/playlists/playlist_tracks", **args) or []
         if current:

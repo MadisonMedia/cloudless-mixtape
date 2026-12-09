@@ -522,7 +522,7 @@ async def ws_library_playlists(
     hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
 ) -> Any:
     """Playlists that tracks can be added to."""
-    return await manager.async_playlists()
+    return await manager.async_playlists(_pid(msg))
 
 
 @_command(
@@ -549,7 +549,7 @@ async def ws_remove_from_playlist(
     hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
 ) -> Any:
     """Take tracks out of a playlist again, each where it comes last."""
-    return {"removed": await manager.async_remove_from_playlist(msg["playlist_id"], msg["uris"])}
+    return {"removed": await manager.async_remove_from_playlist(msg["playlist_id"], msg["uris"], msg["_actor"])}
 
 
 @_command(
@@ -560,7 +560,7 @@ async def ws_remove_from_playlist(
 )
 async def ws_create_playlist(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """A new, empty playlist to add tracks to."""
-    return await manager.async_create_playlist(msg["name"])
+    return await manager.async_create_playlist(msg["name"], msg["_actor"])
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/link", vol.Required("song_id"): int, vol.Required("uri"): str})
@@ -984,6 +984,39 @@ async def ws_unavailable(hass: HomeAssistant, connection: Any, msg: dict[str, An
     return await manager.async_unavailable(msg.get("provider"), msg["limit"], msg["offset"], _pid(msg))
 
 
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/playlists/change",
+        vol.Required("playlist_id"): int,
+        vol.Optional("name"): vol.All(str, vol.Length(min=1, max=200)),
+        vol.Optional("mirror"): bool,
+        vol.Optional("remove_positions"): [vol.All(int, vol.Range(min=0))],
+        vol.Optional("order"): [int],
+    }
+)
+async def ws_playlists_change(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Change one of the profile's own playlists: name, mirroring, songs taken out, or a new order."""
+    return await manager.async_change_own_playlist(
+        msg["playlist_id"],
+        msg["_actor"],
+        name=msg.get("name"),
+        mirror=msg.get("mirror"),
+        remove_positions=msg.get("remove_positions", []),
+        order=msg.get("order"),
+    )
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/playlists/delete", vol.Required("playlist_id"): int})
+async def ws_playlists_delete(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Delete one of the profile's own playlists in Mixtape; a mirrored copy at the service stays."""
+    await manager.async_delete_own_playlist(msg["playlist_id"], msg["_actor"])
+    return None
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/title", vol.Required("song_id"): int})
 async def ws_title(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """A title with all its versions, as the signed-in profile sees it."""
@@ -1292,6 +1325,8 @@ async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, An
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
     for command in (
+        ws_playlists_change,
+        ws_playlists_delete,
         ws_sources,
         ws_sources_order,
         ws_accounts_share,

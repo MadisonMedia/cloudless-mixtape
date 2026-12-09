@@ -63,6 +63,7 @@ from .normalize import (
     title_group,
     title_key,
 )
+from .playlists import LibraryPlaylists
 from .sources import LibrarySources
 
 SETTING_RATING_MODE = "rating_mode"
@@ -137,7 +138,7 @@ _OWNED_BY = """(
 )"""
 
 
-class Library(LibraryModes, LibrarySources, LibraryCatalog):
+class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
     """The songs Mixtape knows, in and outside the backend's library, and the profiles that use them."""
 
     def __init__(self, db: Database, backend: str = "music_assistant", clock: Callable[[], float] = time.time) -> None:
@@ -2190,7 +2191,7 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog):
             "UPDATE songs SET released = ?, released_source = ?, updated_at = ? WHERE id = ?",
             (released, released_source, now, target_id),
         )
-        for table in ("identifiers", "plays", "backend_items"):
+        for table in ("identifiers", "plays", "backend_items", "playlist_songs"):
             conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         for table in ("song_tags", "album_songs", "song_artists"):
             conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
@@ -3466,6 +3467,8 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog):
             condition, args = f"{_FIRST_ARTIST_KEY} = ?", [key]
         elif media_type == "tag" and isinstance(key, int) and not isinstance(key, bool):
             return {"tracks": self._tag_tracks(key, pid)}
+        elif media_type == "playlist" and isinstance(key, int) and not isinstance(key, bool):
+            return {"tracks": self._playlist_tracks(key, pid)}
         else:
             return {"tracks": []}
         with self.db.lock:
@@ -3515,6 +3518,57 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog):
                 track["in_library"] = bool(row["p_library"])
                 tracks.append(track)
             return self._with_tags(conn, pid, tracks)
+
+    def _playlist_tracks(self, playlist_id: int, pid: int) -> list[dict[str, Any]]:
+        """The songs of one of a profile's own playlists, in their order, each with its position."""
+        with self.db.lock:
+            conn = self.db.conn
+            if (
+                conn.execute("SELECT 1 FROM playlists WHERE id = ? AND profile_id = ?", (playlist_id, pid)).fetchone()
+                is None
+            ):
+                return []
+            rows = conn.execute(
+                f"""SELECT s.*, ps.rating AS p_rating, COALESCE(ps.favorite, 0) AS p_favorite,
+                    COALESCE(ps.in_library, 0) AS p_library, {_PLAY_URI} AS play_uri, pl.position AS position
+                    FROM playlist_songs pl JOIN songs s ON s.id = pl.song_id
+                    LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
+                    WHERE pl.playlist_id = ? ORDER BY pl.position""",
+                (self.backend, pid, playlist_id),
+            ).fetchall()
+            tracks = []
+            for row in rows:
+                track = _own_track(row)
+                track["in_library"] = bool(row["p_library"])
+                track["position"] = row["position"]
+                track["available"] = bool(row["play_uri"])
+                tracks.append(track)
+            return self._with_tags(conn, pid, tracks)
+
+    def playlist_items(self, profile: int | None = None) -> list[dict[str, Any]]:
+        """A profile's own playlists as entries of a list."""
+        return [
+            {
+                "media_type": "playlist",
+                "uri": own_uri("playlist", str(entry["id"])),
+                "item_id": str(entry["id"]),
+                "provider": OWN_PROVIDER,
+                "title": entry["name"],
+                "songs": entry["songs"],
+                "mirror": entry["mirror"],
+                "version": "",
+                "artists": [],
+                "album": "",
+                "duration": 0,
+                "year": None,
+                "owner": "",
+                "image": entry["image"],
+                "favorite": False,
+                "in_library": True,
+                "editable": True,
+            }
+            for entry in self.own_playlists(profile)
+        ]
 
     def _with_tags(self, conn: sqlite3.Connection, pid: int, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         tags = self._tags_by_song(conn, pid, [track["song_id"] for track in tracks])

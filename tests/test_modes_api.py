@@ -131,3 +131,39 @@ async def test_catalog_round_finds_what_could_not_play(
     assert await manager._async_catalog_round() == 1
     await settle(hass)
     assert (await send(hass, ws, "unavailable"))["result"]["nowhere"] == 0
+
+
+async def test_playlists_once_mixtape_leads(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    fake_ma.playlists["1"] = ["library://track/1"]
+
+    def listed(args: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {"media_type": "playlist", "item_id": key, "provider": "library", "name": f"List {key}",
+             "uri": f"library://playlist/{key}", "is_editable": True}
+            for key in fake_ma.playlists
+        ]  # fmt: skip
+
+    fake_ma.answers["music/playlists/library_items"] = listed
+    ws = await hass_ws_client(hass)
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="take"))["success"]
+    assert await manager._async_playlist_round() == 0
+    page = (await send(hass, ws, "library/list", media_type="playlist"))["result"]
+    (own,) = [item for item in page["items"] if item["provider"] == "mixtape"]
+    assert own["title"] == "List 1" and own["songs"] == 1
+
+    # Adding in Mixtape goes back to Music Assistant
+    targets = (await send(hass, ws, "library/playlists"))["result"]
+    assert [item["item_id"] for item in targets] == [own["item_id"]]
+    assert (await send(hass, ws, "library/add_to_playlist", playlist_id=own["item_id"], uris=["library://track/2"]))[
+        "success"
+    ]
+    await manager._async_playlist_round()
+    assert fake_ma.playlists["1"] == ["library://track/1", "library://track/2"]
+    children = await send(hass, ws, "library/open", media_type="playlist", item_id=own["item_id"], provider="mixtape")
+    assert children["success"], children
+    assert [track["title"] for track in children["result"]["tracks"]] == ["Heroes", "Low"]
+    assert (await send(hass, ws, "playlists/change", playlist_id=int(own["item_id"]), remove_positions=[0]))["success"]
+    await manager._async_playlist_round()
+    assert fake_ma.playlists["1"] == ["library://track/2"]

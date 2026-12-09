@@ -487,6 +487,27 @@ CREATE TABLE catalog_checks (
     found INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (song_id, provider)
 );
+-- Playlists of a library Mixtape leads: its own, or taken over from Music Assistant and mirrored back
+CREATE TABLE playlists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    backend_item TEXT,                       -- Music Assistant's library playlist it mirrors
+    mirror INTEGER NOT NULL DEFAULT 1,
+    seen TEXT NOT NULL DEFAULT '[]',         -- the backend's songs at the last comparison, JSON
+    changed_at INTEGER NOT NULL DEFAULT 0,   -- when Mixtape changed it
+    dirty INTEGER NOT NULL DEFAULT 0,        -- Mixtape changed it since the backend last had it
+    synced_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX playlists_profile ON playlists (profile_id);
+CREATE TABLE playlist_songs (
+    playlist_id INTEGER NOT NULL REFERENCES playlists (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    PRIMARY KEY (playlist_id, position)
+);
+CREATE INDEX playlist_songs_song ON playlist_songs (song_id);
 -- What Music Assistant must still be told for an account: add or remove a song
 CREATE TABLE pending_pushes (
     account TEXT NOT NULL,
