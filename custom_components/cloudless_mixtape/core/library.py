@@ -62,6 +62,7 @@ from .normalize import (
     title_group,
     title_key,
 )
+from .sources import LibrarySources
 
 SETTING_RATING_MODE = "rating_mode"
 SETTING_FAVORITE_THRESHOLD = "favorite_threshold"
@@ -135,7 +136,7 @@ _OWNED_BY = """(
 )"""
 
 
-class Library(LibraryModes):
+class Library(LibraryModes, LibrarySources):
     """The songs Mixtape knows, in and outside the backend's library, and the profiles that use them."""
 
     def __init__(self, db: Database, backend: str = "music_assistant", clock: Callable[[], float] = time.time) -> None:
@@ -2747,11 +2748,11 @@ class Library(LibraryModes):
             args,
         )
 
-    def former_ids(self, profile: int | None = None, removed_days: int = 0) -> list[int]:
-        """The former songs of a profile, all of them or those removed more than some days ago."""
+    def former_ids(self, profile: int | None = None, removed_days: int = 0, which: str = FORMER_ALL) -> list[int]:
+        """The former songs of a profile, all of them, of one filter, or those removed more than some days ago."""
         pid = self._pid(profile)
         before = int(self._clock()) - removed_days * 86400 if removed_days > 0 else None
-        where, args = self._former_where(pid, FORMER_ALL, before=before)
+        where, args = self._former_where(pid, which, before=before)
         with self.db.lock:
             return [int(row["id"]) for row in self.db.conn.execute(f"SELECT s.id {where} ORDER BY s.id", args)]
 
@@ -3180,10 +3181,13 @@ class Library(LibraryModes):
                 for row in self.db.conn.execute("SELECT song_id, value FROM corrections WHERE field = 'released'")
             }
         threshold = self.threshold_for(pid)
+        backend_leads = self.backend_leads(pid)
+        # A library Mixtape leads plays from the accounts the profile may use, in its order
+        sources = {} if backend_leads else self.play_sources(pid, [row["id"] for row in rows])
         return [
             Candidate(
                 row["id"],
-                row["uri"],
+                row["uri"] if backend_leads else (sources.get(row["id"]) or ""),
                 row["artist_key"],
                 row["rating"],
                 # A version without a rating of its own inherits the title's heart too
@@ -3200,9 +3204,10 @@ class Library(LibraryModes):
                 row["version_kind"],
                 bool(row["blocked"]),
                 row["title_rating"],
+                available=bool(row["uri"] if backend_leads else sources.get(row["id"])),
             )
             for row in rows
-            if row["uri"]
+            if row["uri"] or not backend_leads
         ]
 
     def _titles_for(self, conn: sqlite3.Connection, pid: int) -> dict[int, int | None]:
@@ -3551,9 +3556,15 @@ class Library(LibraryModes):
             return [int(part) for part in item_id.split(",") if part.isdigit()]
         return [entry["song_id"] for entry in self.own_children(media_type, item_id, profile)["tracks"]]
 
-    def play_uris(self, song_ids: Iterable[int]) -> list[str]:
-        """Where songs play from, in the order given; songs without a way to play are left out."""
+    def play_uris(self, song_ids: Iterable[int], profile: int | None = None) -> list[str]:
+        """Where songs play from, in the order given; songs without a way to play are left out.
+
+        For a library Mixtape leads, from the accounts the profile may use, in its order.
+        """
         song_ids = list(song_ids)
+        if profile is not None and not self.backend_leads(profile):
+            sources = self.play_sources(profile, song_ids)
+            return [uri for song_id in song_ids if (uri := sources.get(song_id))]
         found: dict[int, str] = {}
         with self.db.lock:
             for chunk in _chunks(song_ids):

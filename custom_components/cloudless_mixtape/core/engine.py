@@ -21,6 +21,8 @@ from .rotation import draw, explain, normalize_settings, preview, weigh
 
 _LOGGER = logging.getLogger(__name__)
 
+UNAVAILABLE_KEPT = 10  # how many passed-over songs the card can show per queue
+
 QUEUE_TARGET = 10  # songs that always wait after the current one; fewer are topped up at once
 PLAYLIST_CACHE = 600  # seconds the members of a source playlist are kept
 SETTING_LAST = "rotation_last:"  # + queue id: what the queue used last
@@ -87,6 +89,8 @@ class RotationEngine:
         self._interrupted: dict[str, dict[str, Any]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._playlists: dict[tuple[str, str], tuple[float, set[int]]] = {}  # members of source playlists
+        # Songs Rotation drew that no source can play: shown in the queue, passed over (song id, when)
+        self._unavailable: dict[str, list[tuple[int, float]]] = {}
 
     # -------------------------------------------------------------------- state
 
@@ -103,6 +107,10 @@ class RotationEngine:
             )
         stored = await self._run(self._library.get_setting, SETTING_INTERRUPTED, {})
         self._interrupted = {str(key): value for key, value in (stored or {}).items() if isinstance(value, dict)}
+
+    def unavailable(self, queue_id: str) -> list[tuple[int, float]]:
+        """Songs Rotation drew for this queue lately that no source could play, oldest first."""
+        return list(self._unavailable.get(queue_id, []))
 
     def interrupted(self, queue_id: str) -> dict[str, Any] | None:
         """A Rotation on this queue that something else replaced: its settings and the queue from before."""
@@ -440,6 +448,15 @@ class RotationEngine:
     ) -> list[str]:
         """Put songs into the queue and return the ids the backend gave them."""
         known = {item.item_id for item in before} if option in (ENQUEUE_ADD, ENQUEUE_REPLACE_NEXT) else set()
+        # Drawn but not available: passed over at once, without counting as a skip, and noted for the card
+        passed = [candidate.song_id for candidate in picks if not candidate.available or not candidate.uri]
+        if passed:
+            now = self._clock()
+            noted = [*self._unavailable.get(queue_id, []), *((song_id, now) for song_id in passed)]
+            self._unavailable[queue_id] = noted[-UNAVAILABLE_KEPT:]
+            picks = [candidate for candidate in picks if candidate.available and candidate.uri]
+            if not picks:
+                return []
         uris = [candidate.uri for candidate in picks]
         await backend.enqueue(queue_id, uris, option)
         fresh = [item for item in await backend.queue_items(queue_id) if item.item_id not in known]

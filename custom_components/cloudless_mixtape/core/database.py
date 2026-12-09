@@ -473,6 +473,12 @@ CREATE TABLE saved_library (
     added_at INTEGER,
     PRIMARY KEY (profile_id, song_id)
 );
+-- Profiles an account is shared with, beside its owner (accounts.shared: with everybody)
+CREATE TABLE account_shares (
+    account TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    PRIMARY KEY (account, profile_id)
+);
 -- What Music Assistant must still be told for an account: add or remove a song
 CREATE TABLE pending_pushes (
     account TEXT NOT NULL,

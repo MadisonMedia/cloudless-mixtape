@@ -110,6 +110,7 @@ class LibraryModes:
                     "name": row["name"],
                     "songs": row["songs"],
                     "direction": direction,
+                    "default_direction": DIRECTION_BOTH if index == 0 else DIRECTION_MIRROR,
                     "effective_direction": effective,
                     "on_removed": on_removed,
                     "effective_on_removed": on_removed or default_on_removed(effective),
@@ -200,10 +201,15 @@ class LibraryModes:
             here = self._in_library(conn, pid)
             there = self._at_accounts(conn, pid)
             saved = conn.execute("SELECT COUNT(*) FROM saved_library WHERE profile_id = ?", (pid,)).fetchone()[0]
-            old = conn.execute(
-                "SELECT COUNT(*) FROM profile_songs WHERE profile_id = ? AND in_library = 0 AND removed_reason IN (?, ?)",
-                (pid, REASON_OLD_LIBRARY, REASON_MIXTAPE_LIBRARY),
-            ).fetchone()[0]
+            reasons = {
+                row["removed_reason"]: row["songs"]
+                for row in conn.execute(
+                    """SELECT removed_reason, COUNT(*) AS songs FROM profile_songs
+                       WHERE profile_id = ? AND in_library = 0 AND removed_reason IN (?, ?) GROUP BY removed_reason""",
+                    (pid, REASON_OLD_LIBRARY, REASON_MIXTAPE_LIBRARY),
+                )
+            }
+            old = sum(reasons.values())
         return {
             "mode": self.library_mode(pid),
             "can_switch": bool(accounts),
@@ -213,6 +219,9 @@ class LibraryModes:
             "only_backend": len(there - here),
             "saved": saved,
             "old": old,
+            "old_library": reasons.get(REASON_OLD_LIBRARY, 0),
+            "mixtape_library": reasons.get(REASON_MIXTAPE_LIBRARY, 0),
+            "failed_pushes": self.failed_pushes(pid),
             "accounts": self.account_settings(pid),
         }
 
@@ -595,8 +604,12 @@ class LibraryModes:
                 (final, MAX_TRIES, error[:200], account, song_id),
             )
 
-    def failed_pushes(self: Library) -> int:
+    def failed_pushes(self: Library, profile: int | None = None) -> int:
+        """Changes Music Assistant did not take for good, for the accounts of a profile."""
+        pid = self._pid(profile)
         with self.db.lock:
             return self.db.conn.execute(
-                "SELECT COUNT(*) FROM pending_pushes WHERE tries >= ?", (MAX_TRIES,)
+                """SELECT COUNT(*) FROM pending_pushes p JOIN accounts a ON a.id = p.account
+                   WHERE p.tries >= ? AND COALESCE(a.profile_id, ?) = ?""",
+                (MAX_TRIES, self.main_profile, pid),
             ).fetchone()[0]

@@ -5,10 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.cloudless_mixtape.const import DOMAIN
+from custom_components.cloudless_mixtape.core.models import Actor, BackendTrack
 
 from .conftest import FakeMusicAssistant, ma_track, settle
 
@@ -28,6 +30,8 @@ async def manager(hass: HomeAssistant, entry: MockConfigEntry, fake_ma: FakeMusi
     added: list[str] = []
     fake_ma.answers["music/library/add_item"] = lambda args: added.append(args["item"])
     fake_ma.added = added  # type: ignore[attr-defined]
+    fake_ma.add_queue("kitchen", "Kitchen")
+    er.async_get(hass).async_get_or_create("media_player", "music_assistant", "kitchen", suggested_object_id="kitchen")
     assert await hass.config_entries.async_setup(entry.entry_id)
     await settle(hass)
     yield entry.runtime_data
@@ -79,3 +83,35 @@ async def test_account_directions(hass: HomeAssistant, manager, hass_ws_client) 
     (account,) = state["accounts"]
     assert (account["direction"], account["effective_on_removed"]) == ("read", "remove")
     assert not (await send(hass, ws, "accounts/sync", account="nope", direction=None))["success"]
+
+
+async def test_rotation_passes_over_what_cannot_play(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    ws = await hass_ws_client(hass)
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="take"))["success"]
+    # A song Mixtape knows but no service offers
+    lost = BackendTrack(item_id="x", uri="nowhere://track/x", title="Lost", artists=["Nobody"])
+    song = await hass.async_add_executor_job(manager.library.song_for_track, lost, True)
+    await hass.async_add_executor_job(manager.library.set_many_in_library, [song], True, Actor(manager.main_profile))
+    unavailable = (await send(hass, ws, "unavailable"))["result"]
+    assert unavailable["nowhere"] == 1 and unavailable["items"][0]["title"] == "Lost"
+
+    manager.engine._rng.seed(1)
+    await hass.services.async_call(DOMAIN, "start_rotation", {"entity_id": "media_player.kitchen"}, blocking=True)
+    await settle(hass)
+    uris = {item["media_item"]["uri"] for item in fake_ma.queue_items["kitchen"]}
+    assert uris and all(uri.startswith("library://") for uri in uris)
+    queue = await send(hass, ws, "queue", player_id="kitchen")
+    assert queue["success"], queue
+    assert [entry["title"] for entry in queue["result"]["unavailable"]] == ["Lost"]
+
+
+async def test_sources_and_sharing(hass: HomeAssistant, manager, hass_ws_client) -> None:
+    ws = await hass_ws_client(hass)
+    sources = (await send(hass, ws, "sources"))["result"]
+    assert sources["order"] == ["apple_music"] and sources["own"][0]["id"] == ACCOUNT
+    assert (await send(hass, ws, "sources/order", providers=["spotify", "apple_music"]))["success"]
+    assert (await send(hass, ws, "sources"))["result"]["order"] == ["spotify", "apple_music"]
+    assert (await send(hass, ws, "accounts/share", account=ACCOUNT, everyone=True))["success"]
+    assert (await send(hass, ws, "sources"))["result"]["own"][0]["everyone"] is True

@@ -126,6 +126,7 @@ class Candidate:
     version_kind: str = "original"
     blocked: bool = False  # "do not play"
     title_rating: int | None = None  # what versions without a rating of their own inherit
+    available: bool = True  # some source can play it for the profile
     # For a title drawn as a whole: its versions; the candidate itself stands for all of them
     members: tuple[Candidate, ...] = ()
 

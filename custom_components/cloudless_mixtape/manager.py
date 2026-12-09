@@ -106,6 +106,8 @@ from .ma.client import MAAuthError, MAClient, MAConnectionError, MAError
 
 _LOGGER = logging.getLogger(__name__)
 
+UNAVAILABLE_SHOWN = 6 * 3600  # how long the queue shows a song Rotation passed over
+
 RECONNECT_MIN = 5
 RECONNECT_MAX = 300
 SYNC_DEBOUNCE = 20  # seconds after Music Assistant finished its own sync
@@ -1147,6 +1149,8 @@ class MixtapeManager:
             "player_id": queue_id,
             "current_item_id": queue.current_item_id if queue else None,
             "total": len(upcoming),
+            # Drawn by Rotation but not available anywhere: shown greyed, passed over
+            "unavailable": await self.hass.async_add_executor_job(self._passed_over, queue_id, profile),
             "items": [
                 {
                     "item_id": entry.item_id,
@@ -1170,6 +1174,25 @@ class MixtapeManager:
                 for entry in shown
             ],
         }
+
+    def _passed_over(self, queue_id: str, profile: int | None) -> list[dict[str, Any]]:
+        since = time.time() - UNAVAILABLE_SHOWN
+        found = []
+        for song_id, at in self.engine.unavailable(queue_id):
+            if at < since:
+                continue
+            song = self.library.get_song(song_id, profile)
+            if song is not None:
+                found.append(
+                    {
+                        "song_id": song_id,
+                        "title": song["title"],
+                        "artists": song["artists"],
+                        "image": song.get("image"),
+                        "at": int(at),
+                    }
+                )
+        return found
 
     async def async_queue_remove(self, queue_id: str, item_id: str) -> None:
         await self._async_queue_action(self._queue_backend(queue_id).delete_queue_item(queue_id, item_id))
@@ -1264,7 +1287,7 @@ class MixtapeManager:
             provider, media_type, item_id = split_uri(uri)
             if provider == OWN_PROVIDER:
                 song_ids = await self.hass.async_add_executor_job(self.library.songs_of, uri, profile)
-                found.extend(await self.hass.async_add_executor_job(self.library.play_uris, song_ids))
+                found.extend(await self.hass.async_add_executor_job(self.library.play_uris, song_ids, profile))
             elif media_type in ("album", "playlist", "artist"):
                 try:
                     children = await self._browse_backend().children(media_type, item_id, provider)
@@ -1474,7 +1497,7 @@ class MixtapeManager:
                 playable.append(uri)
                 continue
             song_ids = await self.hass.async_add_executor_job(self.library.songs_of, uri, profile)
-            playable.extend(await self.hass.async_add_executor_job(self.library.play_uris, song_ids))
+            playable.extend(await self.hass.async_add_executor_job(self.library.play_uris, song_ids, profile))
         if not playable:
             raise MixtapeError("unknown_song")
         return playable
@@ -1728,9 +1751,7 @@ class MixtapeManager:
 
     async def async_library_mode(self, profile: int | None = None) -> dict[str, Any]:
         """Who leads a profile's library, what switching would move, and how each account is compared."""
-        state = await self.hass.async_add_executor_job(self.library.mode_state, profile)
-        state["failed_pushes"] = await self.hass.async_add_executor_job(self.library.failed_pushes)
-        return state
+        return await self.hass.async_add_executor_job(self.library.mode_state, profile)
 
     async def async_switch_mode(
         self, mode: str, actor: Actor, how: str, only_mixtape: str, only_backend: str
@@ -1763,6 +1784,38 @@ class MixtapeManager:
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
         async_dispatcher_send(self.hass, self.signal)
+
+    async def async_sources(self, profile: int | None = None) -> dict[str, Any]:
+        """The order of services a profile plays from, the accounts it may use, and with whom its own are shared."""
+        return await self.hass.async_add_executor_job(self.library.source_settings, profile)
+
+    async def async_set_source_order(self, providers: list[str] | None, actor: Actor) -> None:
+        await self.hass.async_add_executor_job(self.library.set_source_order, actor.profile_id, providers)
+        async_dispatcher_send(self.hass, self.signal)
+
+    async def async_share_account(
+        self, account: str, everyone: bool, profiles: list[int], actor: Actor, admin: bool
+    ) -> None:
+        """Let other profiles play from an account. Its owner or an admin decides."""
+        accounts = await self.hass.async_add_executor_job(self.library.accounts)
+        entry = next((item for item in accounts if item["id"] == account), None)
+        if entry is None:
+            raise MixtapeError("unknown_account")
+        if not admin and entry["profile_id"] != (actor.profile_id or self.main_profile):
+            raise MixtapeError("not_owner")
+        try:
+            await self.hass.async_add_executor_job(self.library.set_account_sharing, account, everyone, profiles, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_profile") from err
+        async_dispatcher_send(self.hass, self.signal)
+
+    async def async_unavailable(
+        self, provider: str | None, limit: int, offset: int, profile: int | None = None
+    ) -> dict[str, Any]:
+        """Songs of a profile's library that cannot play, or that one service does not have."""
+        return await self.hass.async_add_executor_job(
+            lambda: self.library.unavailable(profile, provider, limit, offset)
+        )
 
     async def async_add_to_library(self, uri: str, actor: Actor | None = None) -> str | None:
         """Take an item into a library. Returns its library URI, if the backend tells it.
@@ -2057,12 +2110,13 @@ class MixtapeManager:
         removed_days: int | None,
         preview: bool,
         actor: Actor | None = None,
+        which: str = FORMER_ALL,
     ) -> dict[str, int]:
-        """Forget former songs for good: some, all, or those removed more than some days ago."""
+        """Forget former songs for good: some, all of a filter, or those removed more than some days ago."""
         actor = actor or Actor(self.main_profile)
         if song_ids is None:
             song_ids = await self.hass.async_add_executor_job(
-                self.library.former_ids, actor.profile_id, removed_days or 0
+                self.library.former_ids, actor.profile_id, removed_days or 0, which
             )
         result = await self.hass.async_add_executor_job(self.library.purge, song_ids, actor, preview)
         if not preview and result["songs"]:

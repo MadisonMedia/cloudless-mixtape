@@ -298,6 +298,7 @@ def group_titles(candidates: list[Candidate], level: str = GROUP_ALL) -> list[Ca
                 skipped_plays=sum(member.skipped_plays for member in members),
                 last_played=max(played) if played else None,
                 tags=frozenset().union(*(member.tags for member in members)),
+                available=any(member.available for member in members),
                 members=tuple(members),
             )
         )
@@ -309,11 +310,13 @@ def choose_version(candidate: Candidate, settings: dict[str, Any], rng: random.R
     if not candidate.members:
         return candidate
     rng = rng or random.Random()
+    # A version that cannot play gives way to one that can
+    members = [member for member in candidate.members if member.available] or list(candidate.members)
     weights = [
         max(MIN_STARS, (member.rating / RATING_STEP) if member.rating is not None else settings["unrated_stars"])
-        for member in candidate.members
+        for member in members
     ]
-    return rng.choices(candidate.members, weights=weights, k=1)[0]
+    return rng.choices(members, weights=weights, k=1)[0]
 
 
 def weigh(

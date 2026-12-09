@@ -729,6 +729,9 @@ async def ws_former_restore(hass: HomeAssistant, connection: Any, msg: dict[str,
         vol.Exclusive("song_ids", "which"): [int],
         vol.Exclusive("removed_days", "which"): vol.All(int, vol.Range(min=0, max=36500)),
         vol.Optional("preview", default=False): bool,
+        vol.Optional("filter", default=FORMER_ALL): vol.In(
+            [FORMER_ALL, FORMER_REMOVED, FORMER_NEVER, FORMER_OLD_LIBRARY, FORMER_MIXTAPE_LIBRARY]
+        ),
     }
 )
 async def ws_former_delete(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
@@ -736,7 +739,7 @@ async def ws_former_delete(hass: HomeAssistant, connection: Any, msg: dict[str, 
     if "song_ids" not in msg and "removed_days" not in msg:
         raise MixtapeError("no_target")
     return await manager.async_former_delete(
-        msg.get("song_ids"), msg.get("removed_days"), msg["preview"], msg["_actor"]
+        msg.get("song_ids"), msg.get("removed_days"), msg["preview"], msg["_actor"], msg["filter"]
     )
 
 
@@ -932,6 +935,53 @@ async def ws_accounts_sync(hass: HomeAssistant, connection: Any, msg: dict[str, 
         msg["account"], msg["direction"], msg.get("on_removed"), msg["_actor"], connection.user.is_admin
     )
     return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/sources"})
+async def ws_sources(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The order of services the profile plays from, the accounts it may use, and its own accounts' sharing."""
+    return await manager.async_sources(_pid(msg))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/sources/order",
+        vol.Required("providers"): vol.Any(None, vol.All([str], vol.Length(max=20))),
+    }
+)
+async def ws_sources_order(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Rank the services the profile plays from; none goes back to the default."""
+    await manager.async_set_source_order(msg["providers"], msg["_actor"])
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/accounts/share",
+        vol.Required("account"): str,
+        vol.Required("everyone"): bool,
+        vol.Optional("profiles", default=[]): [int],
+    }
+)
+async def ws_accounts_share(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Let every profile, or some, play from an account of the signed-in profile."""
+    await manager.async_share_account(
+        msg["account"], msg["everyone"], msg["profiles"], msg["_actor"], connection.user.is_admin
+    )
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/unavailable",
+        vol.Optional("provider"): vol.Any(None, str),
+        vol.Optional("limit", default=50): vol.All(int, vol.Range(min=1, max=200)),
+        vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
+    }
+)
+async def ws_unavailable(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Songs of the library that cannot play anywhere, or that one service lacks."""
+    return await manager.async_unavailable(msg.get("provider"), msg["limit"], msg["offset"], _pid(msg))
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/title", vol.Required("song_id"): int})
@@ -1242,6 +1292,10 @@ async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, An
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
     for command in (
+        ws_sources,
+        ws_sources_order,
+        ws_accounts_share,
+        ws_unavailable,
         ws_library_mode,
         ws_library_mode_set,
         ws_accounts_sync,
