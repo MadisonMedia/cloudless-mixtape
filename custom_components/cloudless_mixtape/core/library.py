@@ -41,6 +41,14 @@ from .models import (
     LibraryStats,
     UpsertResult,
 )
+from .modes import (
+    MODE_MIXTAPE,
+    OPEN_ACCOUNT_REMOVED,
+    REASON_MIXTAPE_LIBRARY,
+    REASON_OLD_LIBRARY,
+    SETTING_LIBRARY_MODE,
+    LibraryModes,
+)
 from .normalize import (
     VERSION_KINDS,
     VERSION_ORIGINAL,
@@ -96,6 +104,8 @@ TAG_COLORS = ("red", "orange", "yellow", "green", "teal", "blue", "purple", "pin
 FORMER_ALL = "all"
 FORMER_REMOVED = "removed"  # songs that were in the library once
 FORMER_NEVER = "never"  # songs that never were, but have a rating, a heart or a tag
+FORMER_OLD_LIBRARY = REASON_OLD_LIBRARY  # left when Mixtape took over and started empty
+FORMER_MIXTAPE_LIBRARY = REASON_MIXTAPE_LIBRARY  # kept from Mixtape's library when going back
 FORMER_SORT_REMOVED = "removed"
 FORMER_SORTS = ("removed", "added", "rating", "plays", "title")
 
@@ -125,7 +135,7 @@ _OWNED_BY = """(
 )"""
 
 
-class Library:
+class Library(LibraryModes):
     """The songs Mixtape knows, in and outside the backend's library, and the profiles that use them."""
 
     def __init__(self, db: Database, backend: str = "music_assistant", clock: Callable[[], float] = time.time) -> None:
@@ -456,10 +466,19 @@ class Library:
             f"""INSERT INTO profile_songs (profile_id, song_id, in_library, via_account, added_at, added_source)
                 SELECT DISTINCT p.id, b.song_id, 1, 1, :now, :seen FROM backend_items b JOIN profiles p
                 WHERE b.present = 1 AND {_OWNED_BY.format(profile="p.id")}
+                AND NOT EXISTS (SELECT 1 FROM profile_settings ps WHERE ps.profile_id = p.id
+                                AND ps.key = :mode_key AND ps.value = :led)
                 ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, via_account = 1, removed_at = NULL,
+                removed_reason = NULL,
                 added_at = COALESCE(profile_songs.added_at, excluded.added_at),
                 added_source = COALESCE(profile_songs.added_source, excluded.added_source)""",
-            {"now": now, "seen": SOURCE_SEEN, "main": self.main_profile},
+            {
+                "now": now,
+                "seen": SOURCE_SEEN,
+                "main": self.main_profile,
+                "mode_key": SETTING_LIBRARY_MODE,
+                "led": json.dumps(MODE_MIXTAPE),
+            },
         )
         self._refresh_in_library(conn)
 
@@ -1071,7 +1090,8 @@ class Library:
 
         # Whose libraries the entry is in: the owners of its accounts, the main profile if it names none
         owners = self._take_accounts(conn, track.accounts, now)
-        for pid in owners:
+        led = self._mixtape_led(conn)
+        for pid in owners - led:
             state = self._state(conn, pid, song_id)
             added_at, added_source = state["added_at"], state["added_source"]
             if added_at is None:
@@ -1082,7 +1102,7 @@ class Library:
                 """INSERT INTO profile_songs (profile_id, song_id, in_library, via_account, added_at, added_source)
                    VALUES (?, ?, 1, 1, ?, ?)
                    ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, via_account = 1, removed_at = NULL,
-                   added_at = excluded.added_at, added_source = excluded.added_source""",
+                   removed_reason = NULL, added_at = excluded.added_at, added_source = excluded.added_source""",
                 (pid, song_id, added_at, added_source),
             )
 
@@ -1801,6 +1821,9 @@ class Library:
                     ("later" if action == "later" else "ignored", item_id),
                 )
                 return []
+            if item["kind"] == OPEN_ACCOUNT_REMOVED:
+                self.resolve_account_item(conn, item, action)
+                return []
             if item["kind"].startswith("import_"):
                 if action in ("theirs", "merge") and item["kind"] in (importer.OPEN_CONFLICT, importer.OPEN_MATCH):
                     importer.apply_question(self, conn, item, actor)
@@ -2166,6 +2189,8 @@ class Library:
             conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         for table in ("song_tags", "album_songs", "song_artists"):
             conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
+        for table in ("account_songs", "saved_library", "pending_pushes"):
+            conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         conn.execute("UPDATE match_rules SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         conn.execute("UPDATE match_rules SET other_id = ? WHERE other_id = ?", (target_id, song_id))
         conn.execute("DELETE FROM match_rules WHERE song_id = other_id")
@@ -2250,7 +2275,7 @@ class Library:
         """
         actor = actor or Actor()
         pid = self._pid(actor.profile_id)
-        if pid == self.main_profile:
+        if self.backend_leads(pid):
             raise ValueError("The main library is the backend's")
         song_ids = list(dict.fromkeys(song_ids))
         now = int(self._clock())
@@ -2290,7 +2315,7 @@ class Library:
                 """INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
                    VALUES (?, ?, 1, ?, ?)
                    ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
-                   added_at = COALESCE(profile_songs.added_at, excluded.added_at),
+                   removed_reason = NULL, added_at = COALESCE(profile_songs.added_at, excluded.added_at),
                    added_source = COALESCE(profile_songs.added_source, excluded.added_source)""",
                 (pid, song["id"], now, SOURCE_SEEN),
             )
@@ -2662,7 +2687,7 @@ class Library:
             total = conn.execute(f"SELECT COUNT(*) {where}", args).fetchone()[0]
             rows = conn.execute(
                 f"""SELECT s.*, ps.rating AS p_rating, COALESCE(ps.favorite, 0) AS p_favorite, ps.added_at AS p_added,
-                    ps.removed_at AS p_removed, {_PLAY_URI} AS play_uri,
+                    ps.removed_at AS p_removed, ps.removed_reason AS p_reason, {_PLAY_URI} AS play_uri,
                     (SELECT COUNT(*) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ?) AS plays,
                     (SELECT MAX(played_at) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ?) AS last_played
                     {where} ORDER BY {order} LIMIT ? OFFSET ?""",
@@ -2683,6 +2708,7 @@ class Library:
                 "tags": tags.get(row["id"], []),
                 "added_at": row["p_added"],
                 "removed_at": row["p_removed"],
+                "removed_reason": row["p_reason"],
                 "plays": row["plays"],
                 "last_played": row["last_played"],
             }
@@ -2704,6 +2730,9 @@ class Library:
             conditions.append("ps.removed_at IS NOT NULL")
         elif which == FORMER_NEVER:
             conditions.append("ps.removed_at IS NULL")
+        elif which in (FORMER_OLD_LIBRARY, FORMER_MIXTAPE_LIBRARY):
+            conditions.append("ps.removed_reason = ?")
+            args.append(which)
         if before is not None:
             conditions.append("ps.removed_at IS NOT NULL AND ps.removed_at < ?")
             args.append(before)

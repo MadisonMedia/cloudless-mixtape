@@ -73,6 +73,7 @@ from .core.models import (
     MediaEntry,
     QueueInfo,
 )
+from .core.modes import MODE_MA, MODE_MIXTAPE, PUSH_ADD
 from .core.plays import PlayTracker
 from .core.radio import (
     RADIO_LIMIT,
@@ -205,6 +206,7 @@ class MixtapeManager:
         self.syncing = False
         self.last_error: str | None = None
         self._sync_lock = asyncio.Lock()
+        self._push_lock = asyncio.Lock()
         self._sync_handle: asyncio.TimerHandle | None = None
         self._unsub_interval: Any = None
         self._unsub_playlists: Any = None
@@ -461,6 +463,9 @@ class MixtapeManager:
                 # Titles for songs that have none, then one song for one recording
                 await self.hass.async_add_executor_job(self.library.assign_titles)
                 merged = await self.hass.async_add_executor_job(self.library.merge_same_recordings)
+                # What the services of Mixtape-led libraries changed, and what the backend must still be told
+                await self.hass.async_add_executor_job(self.library.process_account_changes)
+                await self._async_flush_pushes()
                 await self._async_refresh_open_items()
                 await self._async_sync_albums(backend)
                 _LOGGER.debug(
@@ -489,6 +494,47 @@ class MixtapeManager:
             await self.hass.async_add_executor_job(self.library.link_album_songs)
         except (BackendError, MAConnectionError, MAAuthError, MAError) as err:
             _LOGGER.debug("Could not compare the albums: %s", err)
+
+    async def _async_after_backend_change(self) -> None:
+        """A single change at the backend: Mixtape-led libraries look at it at once."""
+        if not any(entry.get("library_mode") == MODE_MIXTAPE for entry in self.profile_settings.values()):
+            return
+        await self.hass.async_add_executor_job(self.library.process_account_changes)
+        await self._async_flush_pushes()
+        await self._async_refresh_open_items()
+
+    async def _async_flush_pushes(self) -> int:
+        """Tell Music Assistant what Mixtape-led libraries changed for their accounts. Returns how many went through.
+
+        A song is added through the account's own address, so it lands in that account's library. Removing takes
+        it out of Music Assistant's library as a whole, which cannot be done per account.
+        """
+        backend = self.backend
+        if backend is None:
+            return 0
+        done = 0
+        async with self._push_lock:
+            for push in await self.hass.async_add_executor_job(self.library.pending_pushes):
+                account, song_id = push["account"], push["song_id"]
+                try:
+                    if push["action"] == PUSH_ADD:
+                        if not push["provider_ids"]:
+                            # Not in this service's catalog as far as Mixtape knows
+                            await self.hass.async_add_executor_job(
+                                self.library.push_failed, account, song_id, "not_in_catalog", True
+                            )
+                            continue
+                        await backend.add_to_library(f"{account}://track/{push['provider_ids'][0]}")
+                    else:
+                        for item_id in push["library_items"]:
+                            await backend.remove_from_library("track", item_id)
+                except (BackendError, MAConnectionError, MAAuthError, MAError) as err:
+                    _LOGGER.debug("Music Assistant did not take %s of song %s: %s", push["action"], song_id, err)
+                    await self.hass.async_add_executor_job(self.library.push_failed, account, song_id, str(err))
+                    continue
+                await self.hass.async_add_executor_job(self.library.push_done, account, song_id)
+                done += 1
+        return done
 
     async def _async_push(self, pushes: list[FavoritePush]) -> None:
         """Tell Music Assistant about favorites that changed on our side."""
@@ -756,6 +802,7 @@ class MixtapeManager:
                 return
             result = await self.hass.async_add_executor_job(self.library.upsert_track, track)
             await self._async_push(result.pushes)
+            await self._async_after_backend_change()
             await self._async_refresh_stats()
         await self._async_refresh_songs()
 
@@ -764,6 +811,7 @@ class MixtapeManager:
             if self._stopping:
                 return
             await self.hass.async_add_executor_job(self.library.remove_item, item_id)
+            await self._async_after_backend_change()
             await self._async_refresh_stats()
 
     # ------------------------------------------------------------------ players
@@ -1348,7 +1396,7 @@ class MixtapeManager:
             return {"items": tags[offset : offset + limit], "offset": offset, "more": len(tags) > offset + limit}
         if media_type not in MEDIA_TYPES:
             raise MixtapeError("unknown_media_type")
-        if not self._is_main_profile(profile) and media_type != "playlist":
+        if not self._backend_leads(profile) and media_type != "playlist":
             items = await self.hass.async_add_executor_job(
                 lambda: self.library.own_items(media_type, profile, search, favorite, limit, offset)
             )
@@ -1376,7 +1424,7 @@ class MixtapeManager:
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
         result = {media_type: await self._async_entries(entries, profile) for media_type, entries in found.items()}
-        if self._is_main_profile(profile):
+        if self._backend_leads(profile):
             return result
         # A library of its own: what it has comes first, the backend's library counts as the catalog
         for media_type in ("track", "album", "artist"):
@@ -1523,6 +1571,12 @@ class MixtapeManager:
     def _is_main_profile(self, profile: int | None) -> bool:
         return profile in (None, self.main_profile)
 
+    def _backend_leads(self, profile: int | None) -> bool:
+        """Whether a profile's library is the backend's: the main profile's, while Music Assistant leads it."""
+        if not self._is_main_profile(profile):
+            return False
+        return self.settings_of(self.main_profile).get("library_mode", MODE_MA) == MODE_MA
+
     def _main_accounts_if_shared(self) -> list[str] | None:
         """The main profile's accounts, when the backend also holds accounts of others; else None for all."""
         accounts = self.library.accounts()
@@ -1613,6 +1667,7 @@ class MixtapeManager:
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
         await self._async_push(pushes)
+        await self._async_flush_pushes()
         await self._async_refresh_open_items()
         await self._async_refresh_stats()
         async_dispatcher_send(self.hass, self.signal)
@@ -1671,13 +1726,51 @@ class MixtapeManager:
             await self._async_refresh_stats()
             async_dispatcher_send(self.hass, self.signal)
 
+    async def async_library_mode(self, profile: int | None = None) -> dict[str, Any]:
+        """Who leads a profile's library, what switching would move, and how each account is compared."""
+        state = await self.hass.async_add_executor_job(self.library.mode_state, profile)
+        state["failed_pushes"] = await self.hass.async_add_executor_job(self.library.failed_pushes)
+        return state
+
+    async def async_switch_mode(
+        self, mode: str, actor: Actor, how: str, only_mixtape: str, only_backend: str
+    ) -> dict[str, Any]:
+        """Hand a profile's library to Mixtape or give it back to Music Assistant."""
+        try:
+            result = await self.hass.async_add_executor_job(
+                self.library.switch_mode, actor.profile_id, mode, how, only_mixtape, only_backend, actor
+            )
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        await self._async_refresh_settings()
+        await self._async_flush_pushes()
+        await self._async_refresh_songs()
+        await self._async_refresh_stats()
+        return result
+
+    async def async_set_account_sync(
+        self, account: str, direction: str | None, on_removed: str | None, actor: Actor, admin: bool
+    ) -> None:
+        """How an account is compared with a Mixtape-led library. Its owner or an admin decides."""
+        accounts = await self.hass.async_add_executor_job(self.library.accounts)
+        entry = next((item for item in accounts if item["id"] == account), None)
+        if entry is None:
+            raise MixtapeError("unknown_account")
+        if not admin and entry["profile_id"] != (actor.profile_id or self.main_profile):
+            raise MixtapeError("not_owner")
+        try:
+            await self.hass.async_add_executor_job(self.library.set_account_sync, account, direction, on_removed, actor)
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        async_dispatcher_send(self.hass, self.signal)
+
     async def async_add_to_library(self, uri: str, actor: Actor | None = None) -> str | None:
         """Take an item into a library. Returns its library URI, if the backend tells it.
 
         The main profile's library is the backend's, at the provider too. Other profiles keep theirs in Mixtape.
         """
-        if actor is not None and not self._is_main(actor):
-            await self._async_own_library(uri, True, actor)
+        if not self._backend_leads(actor.profile_id if actor is not None else None):
+            await self._async_own_library(uri, True, actor or Actor(self.main_profile))
             return uri
         added = await self._async_backend_add(uri)
         await self._async_record_library(actor, uri, True)
@@ -1718,8 +1811,17 @@ class MixtapeManager:
         moved = await self.hass.async_add_executor_job(
             self.library.set_many_in_library, song_ids, in_library, actor, label
         )
+        await self._async_library_pushes(actor, moved, in_library)
         await self._async_refresh_songs()
         return moved
+
+    async def _async_library_pushes(self, actor: Actor, song_ids: list[int], in_library: bool) -> None:
+        """A Mixtape-led library changed: tell the accounts it is compared with both ways or mirrored."""
+        if not song_ids:
+            return
+        pid = actor.profile_id or self.main_profile
+        if await self.hass.async_add_executor_job(self.library.library_pushes, pid, song_ids, in_library):
+            await self._async_flush_pushes()
 
     async def _async_own_song(self, uri: str) -> int:
         """The song behind a track URI; a track Mixtape does not know yet is asked for and noted."""
@@ -1763,8 +1865,8 @@ class MixtapeManager:
         Mixtape keeps the songs with their ratings, as with everything that leaves a library.
         Returns the URI to take it into the library again.
         """
-        if actor is not None and not self._is_main(actor):
-            moved = await self._async_own_library(uri, False, actor)
+        if not self._backend_leads(actor.profile_id if actor is not None else None):
+            moved = await self._async_own_library(uri, False, actor or Actor(self.main_profile))
             # Exactly these songs come back with an undo
             return own_uri("songs", ",".join(map(str, moved)))
         restore, library_uri = await self._async_backend_remove(uri)
@@ -1921,8 +2023,9 @@ class MixtapeManager:
     async def async_former_restore(self, song_ids: list[int], actor: Actor | None = None) -> dict[str, Any]:
         """Take former songs into the library again: the main profile's at the backend, others in Mixtape."""
         actor = actor or Actor(self.main_profile)
-        if not self._is_main(actor):
+        if not self._backend_leads(actor.profile_id):
             moved = await self.hass.async_add_executor_job(self.library.set_many_in_library, song_ids, True, actor, "")
+            await self._async_library_pushes(actor, moved, True)
             await self._async_refresh_songs()
             return {"restored": len(moved), "failed": []}
         by_song = dict(zip(song_ids, await self._async_uris_by_song(song_ids), strict=True))
@@ -2821,6 +2924,7 @@ class MixtapeManager:
                 "favorite_threshold": self.library.threshold_for(entry["id"]),
                 "half_stars": self.library.half_stars_for(entry["id"]),
                 "grouping": self.library.grouping_for(entry["id"]),
+                "library_mode": self.library.library_mode(entry["id"]),
             }
             for entry in profiles
         }

@@ -142,6 +142,7 @@ async def test_stars_mode_through_the_websocket(
         "favorite_threshold": 80,
         "half_stars": True,
         "grouping": "all",
+        "library_mode": "ma",
     }
     # The favorite Low from Music Assistant got four stars when it came in
     assert fake_ma.tracks["1"]["favorite"] is True

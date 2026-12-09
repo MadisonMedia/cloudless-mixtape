@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -453,6 +453,38 @@ CREATE TABLE corrections (
 );
 """
 
+# Who leads a library: Music Assistant or Mixtape. With Mixtape leading, each account is compared
+# in a direction (read, both, mirror); what an account held at the last look shows what changed.
+_SCHEMA_V11 = """
+ALTER TABLE accounts ADD COLUMN direction TEXT;       -- read, both, mirror; NULL: the default
+ALTER TABLE accounts ADD COLUMN on_removed TEXT;      -- report, remove, readd; NULL: the default
+ALTER TABLE accounts ADD COLUMN snapshot_at INTEGER;  -- when account_songs was last taken
+CREATE TABLE account_songs (
+    account TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    PRIMARY KEY (account, song_id)
+);
+CREATE INDEX account_songs_song ON account_songs (song_id);
+ALTER TABLE profile_songs ADD COLUMN removed_reason TEXT;  -- old_library, mixtape_library, account
+-- Mixtape's library of a profile that went back to Music Assistant, to be resumed later
+CREATE TABLE saved_library (
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    added_at INTEGER,
+    PRIMARY KEY (profile_id, song_id)
+);
+-- What Music Assistant must still be told for an account: add or remove a song
+CREATE TABLE pending_pushes (
+    account TEXT NOT NULL,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    action TEXT NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    at INTEGER NOT NULL,
+    PRIMARY KEY (account, song_id)
+);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -464,6 +496,7 @@ _MIGRATIONS: dict[int, str] = {
     8: _SCHEMA_V8,
     9: _SCHEMA_V9,
     10: _SCHEMA_V10,
+    11: _SCHEMA_V11,
 }
 
 

@@ -15,8 +15,30 @@ import voluptuous as vol
 from .apps import AppError
 from .const import DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
-from .core.library import CORRECTABLE, FORMER_ALL, FORMER_NEVER, FORMER_REMOVED, FORMER_SORT_REMOVED, FORMER_SORTS
+from .core.library import (
+    CORRECTABLE,
+    FORMER_ALL,
+    FORMER_MIXTAPE_LIBRARY,
+    FORMER_NEVER,
+    FORMER_OLD_LIBRARY,
+    FORMER_REMOVED,
+    FORMER_SORT_REMOVED,
+    FORMER_SORTS,
+)
 from .core.models import ORIGIN_CARD, Actor
+from .core.modes import (
+    DIRECTIONS,
+    EMPTY,
+    MODES,
+    ON_REMOVED,
+    ONLY_MA_REMOVE,
+    ONLY_MA_SHOW,
+    ONLY_MIXTAPE_ADD,
+    ONLY_MIXTAPE_DISCARD,
+    ONLY_MIXTAPE_KEEP,
+    RESUME,
+    TAKE,
+)
 from .core.readers import FORMATS as IMPORT_FORMATS
 from .manager import (
     EXPORT_FORMATS,
@@ -678,7 +700,9 @@ async def ws_tags_set(hass: HomeAssistant, connection: Any, msg: dict[str, Any],
     {
         vol.Required("type"): f"{DOMAIN}/former",
         vol.Optional("sort", default=FORMER_SORT_REMOVED): vol.In(FORMER_SORTS),
-        vol.Optional("filter", default=FORMER_ALL): vol.In([FORMER_ALL, FORMER_REMOVED, FORMER_NEVER]),
+        vol.Optional("filter", default=FORMER_ALL): vol.In(
+            [FORMER_ALL, FORMER_REMOVED, FORMER_NEVER, FORMER_OLD_LIBRARY, FORMER_MIXTAPE_LIBRARY]
+        ),
         vol.Optional("search"): vol.All(str, vol.Length(max=200)),
         vol.Optional("rated", default=False): bool,
         vol.Optional("limit", default=50): vol.All(int, vol.Range(min=1, max=200)),
@@ -868,6 +892,48 @@ async def ws_accounts_assign(hass: HomeAssistant, connection: Any, msg: dict[str
     return None
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/library_mode"})
+async def ws_library_mode(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Who leads the profile's library, what switching would move, and how its accounts are compared."""
+    return await manager.async_library_mode(_pid(msg))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library_mode/set",
+        vol.Required("mode"): vol.In(MODES),
+        vol.Optional("how", default=TAKE): vol.In([TAKE, EMPTY, RESUME]),
+        vol.Optional("only_mixtape", default=ONLY_MIXTAPE_KEEP): vol.In(
+            [ONLY_MIXTAPE_ADD, ONLY_MIXTAPE_KEEP, ONLY_MIXTAPE_DISCARD]
+        ),
+        vol.Optional("only_backend", default=ONLY_MA_SHOW): vol.In([ONLY_MA_SHOW, ONLY_MA_REMOVE]),
+    }
+)
+async def ws_library_mode_set(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Hand the profile's library to Mixtape, or give it back to Music Assistant."""
+    return await manager.async_switch_mode(
+        msg["mode"], msg["_actor"], msg["how"], msg["only_mixtape"], msg["only_backend"]
+    )
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/accounts/sync",
+        vol.Required("account"): str,
+        vol.Required("direction"): vol.Any(None, vol.In(DIRECTIONS)),
+        vol.Optional("on_removed"): vol.Any(None, vol.In(ON_REMOVED)),
+    }
+)
+async def ws_accounts_sync(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """How an account is compared with a library Mixtape leads: read, both ways, or mirror."""
+    await manager.async_set_account_sync(
+        msg["account"], msg["direction"], msg.get("on_removed"), msg["_actor"], connection.user.is_admin
+    )
+    return None
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/title", vol.Required("song_id"): int})
 async def ws_title(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """A title with all its versions, as the signed-in profile sees it."""
@@ -933,7 +999,9 @@ async def ws_open_items(hass: HomeAssistant, connection: Any, msg: dict[str, Any
     {
         vol.Required("type"): f"{DOMAIN}/open_items/resolve",
         vol.Required("item_id"): int,
-        vol.Required("action"): vol.In(["merge", "apart", "later", "ignore", "theirs", "ours", "add", "done"]),
+        vol.Required("action"): vol.In(
+            ["merge", "apart", "later", "ignore", "theirs", "ours", "add", "done", "remove", "keep", "readd"]
+        ),
     }
 )
 async def ws_open_items_resolve(
@@ -1174,6 +1242,9 @@ async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, An
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
     for command in (
+        ws_library_mode,
+        ws_library_mode_set,
+        ws_accounts_sync,
         ws_profiles,
         ws_profiles_assign,
         ws_profiles_users,
