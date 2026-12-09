@@ -857,6 +857,29 @@ export const playerStyles = css`
     color: var(--mx-accent);
     text-shadow: 0 0 12px color-mix(in srgb, var(--mx-accent) 60%, transparent);
   }
+  .q-passed {
+    opacity: 0.5;
+  }
+  .q-passed .q-main {
+    cursor: default;
+  }
+  .q-passed .q-art {
+    filter: grayscale(1);
+  }
+  .q-passed .q-artist {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .q-passed .q-artist .ic {
+    width: 14px;
+    height: 14px;
+  }
+  .q-passed .q-artist span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   cloudless-mixtape-swipe[removed] .q-title,
   cloudless-mixtape-swipe[removed] .q-artist {
     text-decoration: line-through;

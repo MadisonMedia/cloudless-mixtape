@@ -33,6 +33,7 @@ import type {
   Hass,
   HassEntity,
   MediaItem,
+  PassedOver,
   PlayerState,
   QueueData,
   QueueItem,
@@ -1118,7 +1119,9 @@ export class MixtapePlayer extends LitElement {
     if (!player) return html`<p class="sub">${t(this._error ? "not_ready" : "no_player")}</p>`;
     if (!queue && this._queueLoading) return this._renderSkeleton();
     const entries = queue ? this._withGhosts(queue.items) : [];
-    if (!queue || !entries.length) return html`<p class="sub mx-fade-in">${t("queue_empty")}</p>`;
+    const passed = queue?.unavailable ?? [];
+    if (!queue || (!entries.length && !passed.length)) return html`<p class="sub mx-fade-in">${t("queue_empty")}</p>`;
+    const skipped = passed.map((entry, index) => this._renderPassed(t, entry, index));
     const more = queue.total > queue.items.length ? html`<p class="sub">${t("queue_more", { n: queue.total - queue.items.length })}</p>` : nothing;
     const rows = (list: QueueEntry[]) =>
       repeat(
@@ -1132,14 +1135,28 @@ export class MixtapePlayer extends LitElement {
       </button>
     </div>`;
     const bar = html`<cloudless-mixtape-fold class="select-fold" .open=${this._qSelecting} .content=${() => this._renderQueueSelectBar(t)}></cloudless-mixtape-fold>`;
-    if (!player.rotation) return html`${tools}<div class="queue">${rows(entries)}${more}</div>${bar}`;
+    if (!player.rotation) return html`${tools}<div class="queue">${skipped}${rows(entries)}${more}</div>${bar}`;
     const yours = entries.filter((entry) => !entry.item.auto);
     const auto = entries.filter((entry) => entry.item.auto);
     return html`${tools}<div class="queue">
-        ${yours.length ? html`<h3 class="yours">${t("queue_yours")}</h3>${rows(yours)}` : nothing}
+        ${skipped} ${yours.length ? html`<h3 class="yours">${t("queue_yours")}</h3>${rows(yours)}` : nothing}
         ${auto.length ? html`<h3>${t("queue_auto")}</h3>${rows(auto)}` : nothing} ${more}
       </div>
       ${bar}`;
+  }
+
+  /** A song Rotation drew that no service could play: greyed, for knowing why it did not come. */
+  private _renderPassed(t: Translate, entry: PassedOver, index: number): TemplateResult {
+    const who = entry.artists.join(", ");
+    return html`<div class="q-row q-passed mx-row-in" style="--i:${index}">
+      <div class="q-main">
+        ${entry.image ? html`<img class="q-art" src=${entry.image} alt="" loading="lazy" draggable="false" />` : html`<span class="q-art">${icon("music")}</span>`}
+        <span class="q-text">
+          <span class="q-title">${entry.title}</span>
+          <span class="q-artist">${icon("block")}<span>${t("queue_unavailable")}${who ? ` · ${who}` : ""}</span></span>
+        </span>
+      </div>
+    </div>`;
   }
 
   private _toggleQueueSelect(): void {

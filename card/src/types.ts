@@ -93,6 +93,8 @@ export interface SyncAccount {
   name: string;
   songs: number;
   direction: SyncDirection | null;
+  /** The direction it has without a choice: the biggest account both ways, the others mirrored. */
+  default_direction: SyncDirection;
   effective_direction: SyncDirection;
   on_removed: OnRemoved | null;
   effective_on_removed: OnRemoved;
@@ -112,11 +114,73 @@ export interface LibraryModeState {
   only_backend: number;
   /** Songs of a kept Mixtape library that can be resumed. */
   saved: number;
-  /** Former songs from an old library or a kept Mixtape library. */
+  /** Former songs from an old library or a kept Mixtape library, both together. */
   old: number;
-  /** Changes Music Assistant did not take, after all tries. */
+  /** Former songs from the old library. */
+  old_library: number;
+  /** Former songs from a kept Mixtape library. */
+  mixtape_library: number;
+  /** Changes of this profile Music Assistant did not take, after all tries. */
   failed_pushes: number;
   accounts: SyncAccount[];
+}
+
+/** An account a profile may play from: its own, one shared with it, or one of a profile Music Assistant leads. */
+export interface UsableAccount {
+  id: string;
+  provider: string;
+  own: boolean;
+  owner: number;
+}
+
+/** One of the profile's own accounts and with whom it is shared. */
+export interface OwnAccount {
+  id: string;
+  provider: string;
+  name: string;
+  everyone: boolean;
+  profiles: number[];
+}
+
+/** Where a profile's songs play from: the order of services, the usable accounts, and its own accounts' sharing. */
+export interface SourceSettings {
+  /** Provider domains, the first one that has a song plays it. */
+  order: string[];
+  custom_order: boolean;
+  usable: UsableAccount[];
+  own: OwnAccount[];
+}
+
+/** A song of the library that cannot play, or that one service lacks. */
+export interface UnavailableSong {
+  song_id: number;
+  title: string;
+  artists: string[];
+  album: string;
+  image: string | null;
+  duration: number;
+  /** The services that have it. */
+  services: string[];
+}
+
+export interface UnavailablePage {
+  items: UnavailableSong[];
+  total: number;
+  offset: number;
+  more: boolean;
+  /** Songs no usable account can play. */
+  nowhere: number;
+  /** Per usable service, how many songs of the library it lacks. */
+  missing: Record<string, number>;
+}
+
+/** A song Rotation drew lately for a player that could not play and was passed over. */
+export interface PassedOver {
+  song_id: number;
+  title: string;
+  artists: string[];
+  image: string | null;
+  at: number;
 }
 
 /** Which versions of a song form one title: none, only edits and remasters, or all of them. */
@@ -380,6 +444,8 @@ export interface QueueData {
   current_item_id: string | null;
   total: number;
   items: QueueItem[];
+  /** Songs Rotation drew lately that could not play anywhere. */
+  unavailable?: PassedOver[];
 }
 
 export interface PreviewGroup {

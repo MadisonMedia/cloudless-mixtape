@@ -116,6 +116,8 @@ export class MixtapeLibrary extends LitElement {
   @state() private _expanded: Set<string> = new Set();
 
   private _listKey = "";
+  /** The profile and who leads its library, as last loaded; another one reads the list again. */
+  private _modeStamp: string | null = null;
   private _searchTimer: number | undefined;
   /** 1 after opening an item, -1 after going back, 0 before either: the page slides that way. */
   private _navDir = 0;
@@ -703,6 +705,13 @@ export class MixtapeLibrary extends LitElement {
       // A page that slides in does not glide its rows as well
       if (!changed.has("_stack") || (changed.get("_stack") as Detail[] | undefined)?.length === this._stack.length) flip(this.renderRoot, this._flipBefore, this);
       this._flipBefore = null;
+    }
+    const snapshot = this.snapshot;
+    const mode = snapshot ? `${snapshot.profile?.id ?? ""}|${snapshot.settings?.library_mode ?? ""}` : null;
+    if (mode !== null && mode !== this._modeStamp) {
+      // Not on the first snapshot: the list that loaded is already this one
+      if (this._modeStamp !== null) this._listKey = "";
+      this._modeStamp = mode;
     }
     if (this.hass && !this._stack.length) this._load();
     if (this._scrollTo !== null && changed.has("_stack")) {

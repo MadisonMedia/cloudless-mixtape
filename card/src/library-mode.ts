@@ -4,7 +4,7 @@
 import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
 
-import { translator, type Key, type Translate } from "./i18n";
+import { serviceName, translator, type Key, type Translate } from "./i18n";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
@@ -22,8 +22,6 @@ function fits(direction: SyncDirection, onRemoved: OnRemoved): boolean {
   return !(direction === "read" && onRemoved === "readd") && !(direction === "mirror" && onRemoved === "remove");
 }
 
-/** The direction an account has without a choice: the biggest one both ways, the others mirrored. */
-const defaultDirection = (index: number): SyncDirection => (index === 0 ? "both" : "mirror");
 const defaultOnRemoved = (direction: SyncDirection): OnRemoved => (direction === "mirror" ? "readd" : "report");
 
 export class MixtapeLibraryMode extends LitElement {
@@ -277,6 +275,7 @@ export class MixtapeLibraryMode extends LitElement {
         ${state.saved > 0 ? this._choice(how, "resume", t("lm_resume"), t("lm_resume_hint", { n: n(state.saved) }), pick) : nothing}
       </div>
       <p class="sub">${t("lm_to_mixtape_note")}</p>
+      <p class="sub">${t("lm_to_mixtape_share")}</p>
       <div class="chips">
         <button class="pill primary" ?disabled=${this._busy} @click=${() => this._switch("mixtape", how)}>${icon("swap")}<span>${t("lm_switch")}</span></button>
         <button class="pill quiet" @click=${() => (this._switching = false)}>${t("cancel")}</button>
@@ -286,7 +285,8 @@ export class MixtapeLibraryMode extends LitElement {
 
   private _renderToMa(t: Translate, state: LibraryModeState): TemplateResult {
     const n = (value: number) => value.toLocaleString(this.hass?.language);
-    const biggest = state.accounts[0]?.name || state.accounts[0]?.provider || "";
+    const first = state.accounts[0];
+    const biggest = first ? first.name || serviceName(t, first.provider) : "";
     const pickMine = (value: OnlyMixtape) => (this._onlyMixtape = value);
     const pickTheirs = (value: OnlyBackend) => (this._onlyBackend = value);
     const same = !state.only_mixtape && !state.only_backend;
@@ -320,35 +320,37 @@ export class MixtapeLibraryMode extends LitElement {
   private _renderAccounts(t: Translate, state: LibraryModeState): TemplateResult {
     const failed = state.failed_pushes;
     return html`<h4>${t("lm_accounts")}</h4>
-      ${state.accounts.map((account, index) => this._renderAccount(t, account, index))}
+      ${state.accounts.map((account) => this._renderAccount(t, account))}
       ${failed > 0
         ? html`<p class="sub warn">${icon("alert")}<span>${failed === 1 ? t("lm_failed_push_one") : t("lm_failed_pushes", { n: failed.toLocaleString(this.hass?.language) })}</span></p>`
         : nothing}`;
   }
 
-  private _renderAccount(t: Translate, account: SyncAccount, index: number): TemplateResult {
+  private _renderAccount(t: Translate, account: SyncAccount): TemplateResult {
     const busy = this._saving === account.id;
-    const fallback = defaultDirection(index);
+    const fallback = account.default_direction;
+    const service = serviceName(t, account.provider);
+    const label = account.name || service;
     const effective = account.direction ?? fallback;
     const removedDefault = defaultOnRemoved(effective);
     const onRemoved = account.on_removed && fits(effective, account.on_removed) ? account.on_removed : null;
-    const songs = t("lm_account_songs", { provider: account.provider, n: account.songs.toLocaleString(this.hass?.language) });
+    const songs = t("lm_account_songs", { provider: service, n: account.songs.toLocaleString(this.hass?.language) });
     return html`<div class="account" aria-busy=${busy ? "true" : "false"}>
       <div class="head">
         ${icon("account")}
         <span class="text">
-          <span class="name">${account.name || account.provider}</span>
+          <span class="name">${label}</span>
           <span class="by">${songs}</span>
         </span>
       </div>
       <div class="row">
         <span>${t("lm_direction")}</span>
         <select
-          aria-label="${t("lm_direction")}: ${account.name || account.provider}"
+          aria-label="${t("lm_direction")}: ${label}"
           ?disabled=${busy}
           @change=${(event: Event) => {
             const value = (event.target as HTMLSelectElement).value;
-            this._sync(account, index, value ? (value as SyncDirection) : null, onRemoved);
+            this._sync(account, value ? (value as SyncDirection) : null, onRemoved);
           }}
         >
           <option value="" ?selected=${!account.direction}>${t("lm_default", { value: t(`lm_dir_${fallback}` as Key) })}</option>
@@ -359,11 +361,11 @@ export class MixtapeLibraryMode extends LitElement {
       <div class="row">
         <span>${t("lm_on_removed")}</span>
         <select
-          aria-label="${t("lm_on_removed")}: ${account.name || account.provider}"
+          aria-label="${t("lm_on_removed")}: ${label}"
           ?disabled=${busy}
           @change=${(event: Event) => {
             const value = (event.target as HTMLSelectElement).value;
-            this._sync(account, index, account.direction, value ? (value as OnRemoved) : null);
+            this._sync(account, account.direction, value ? (value as OnRemoved) : null);
           }}
         >
           <option value="" ?selected=${!onRemoved}>${t("lm_default", { value: t(`lm_rem_${removedDefault}` as Key) })}</option>
@@ -411,10 +413,10 @@ export class MixtapeLibraryMode extends LitElement {
   }
 
   /** Save an account's direction and its answer to dropped songs; one that no longer fits goes back to the default. */
-  private async _sync(account: SyncAccount, index: number, direction: SyncDirection | null, onRemoved: OnRemoved | null): Promise<void> {
+  private async _sync(account: SyncAccount, direction: SyncDirection | null, onRemoved: OnRemoved | null): Promise<void> {
     if (!this.hass) return;
     const t = translator(this.hass);
-    const effective = direction ?? defaultDirection(index);
+    const effective = direction ?? account.default_direction;
     const answer = onRemoved && fits(effective, onRemoved) ? onRemoved : null;
     const state = this._state;
     if (state) {

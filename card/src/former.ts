@@ -17,8 +17,6 @@ const PAGE = 50;
 const SEARCH_DELAY = 350;
 const SORTS = ["removed", "added", "rating", "plays", "title"] as const;
 const FILTERS = ["all", "removed", "never", "old_library", "mixtape_library"] as const;
-/** Filters for songs that left with a change of who leads the library: shown only when there are such songs. */
-const CATEGORIES: readonly Filter[] = ["old_library", "mixtape_library"];
 /** "Removed more than …" for emptying the bin, in days; 0 is everything in the list. */
 const PURGE_DAYS = [30, 182, 365, 0] as const;
 
@@ -28,8 +26,9 @@ type Filter = (typeof FILTERS)[number];
 export class MixtapeFormer extends LitElement {
   @property({ attribute: false }) hass?: Hass;
   @property({ attribute: false }) snapshot: Snapshot | null = null;
-  /** How many songs left with a change of who leads the library. */
-  @property({ type: Number }) old = 0;
+  /** How many songs left with a change of who leads the library: from the old library, and from a kept Mixtape library. */
+  @property({ type: Number }) oldLibrary = 0;
+  @property({ type: Number }) mixtapeLibrary = 0;
 
   @state() private _sort: Sort = "removed";
   @state() private _filter: Filter = "all";
@@ -44,7 +43,8 @@ export class MixtapeFormer extends LitElement {
   @state() private _linking: number | null = null;
   @state() private _linkQuery = "";
   @state() private _found: MediaItem[] | null = null;
-  @state() private _purge: { days: number; count: PurgeCount | null } | null = null;
+  /** Emptying the bin: the span, the filter it empties (only for "all"), and what it takes away. */
+  @state() private _purge: { days: number; filter: Filter; count: PurgeCount | null } | null = null;
   @state() private _busy = false;
 
   private _key = "";
@@ -271,7 +271,7 @@ export class MixtapeFormer extends LitElement {
           @input=${(event: Event) => this._search((event.target as HTMLInputElement).value)}
         />
         <div class="segmented" role="group" aria-label=${t("former_filter")}>
-          ${FILTERS.filter((filter) => !CATEGORIES.includes(filter) || this.old > 0 || this._filter === filter).map(
+          ${FILTERS.filter((filter) => this._shows(filter)).map(
             (filter) =>
               html`<button class=${this._filter === filter ? "on" : ""} aria-pressed=${this._filter === filter ? "true" : "false"} @click=${() => this._set({ _filter: filter })}>
                 ${t(`former_filter_${filter}` as Key)}
@@ -316,6 +316,14 @@ export class MixtapeFormer extends LitElement {
                 : nothing}`}
       ${this._renderPurge(t)}
     `;
+  }
+
+  /** Songs that left with a change of who leads the library have a filter only while there are such songs. */
+  private _shows(filter: Filter): boolean {
+    if (filter === this._filter) return true;
+    if (filter === "old_library") return this.oldLibrary > 0;
+    if (filter === "mixtape_library") return this.mixtapeLibrary > 0;
+    return true;
   }
 
   private _renderSong(t: Translate, song: FormerSong, index: number): TemplateResult {
@@ -428,7 +436,7 @@ export class MixtapeFormer extends LitElement {
               : !count.songs
                 ? html`<span>${t("former_purge_nothing")}</span>
                     <div class="chips"><button class="pill quiet" @click=${() => (this._purge = null)}>${t("close")}</button></div>`
-                : html`<span>${count.songs === 1 ? t("former_purge_question_one") : t("former_purge_question", { n: count.songs.toLocaleString(this.hass?.language) })}</span>
+                : html`<span>${this._purgeQuestion(t, this._purge.filter, count.songs)}</span>
                     <span class="sub">${t("former_purge_loses", { rated: count.rated.toLocaleString(this.hass?.language), plays: count.plays.toLocaleString(this.hass?.language) })}</span>
                     <div class="chips">
                       <button class="pill danger" ?disabled=${this._busy} @click=${() => this._runPurge()}>${icon("trash")}<span>${t("former_delete")}</span></button>
@@ -439,10 +447,20 @@ export class MixtapeFormer extends LitElement {
       ></cloudless-mixtape-fold>`;
   }
 
+  /** "Delete 12 songs for good?", naming the category when only one is emptied. */
+  private _purgeQuestion(t: Translate, filter: Filter, songs: number): string {
+    const n = songs.toLocaleString(this.hass?.language);
+    if (filter === "all") return songs === 1 ? t("former_purge_question_one") : t("former_purge_question", { n });
+    const category = t(`former_filter_${filter}` as Key);
+    return songs === 1 ? t("former_purge_question_one_in", { category }) : t("former_purge_question_in", { n, category });
+  }
+
   // ---------------------------------------------------------------- actions
 
   private _set(change: { _sort?: Sort; _filter?: Filter; _rated?: boolean }): void {
     Object.assign(this, change);
+    // A question about emptying was asked for the list as it was filtered
+    if (change._filter !== undefined) this._purge = null;
     this._reload();
   }
 
@@ -525,11 +543,13 @@ export class MixtapeFormer extends LitElement {
       this._purge = null;
       return;
     }
-    const purge = { days, count: null as PurgeCount | null };
+    // "All" empties the list as it is filtered; the spans go by the date of removal alone
+    const filter: Filter = days === 0 ? this._filter : "all";
+    const purge = { days, filter, count: null as PurgeCount | null };
     this._purge = purge;
     try {
-      const count = await this.hass.callWS<PurgeCount>({ type: "cloudless_mixtape/former/delete", removed_days: days, preview: true });
-      if (this._purge === purge) this._purge = { days, count };
+      const count = await this.hass.callWS<PurgeCount>({ type: "cloudless_mixtape/former/delete", removed_days: days, filter, preview: true });
+      if (this._purge === purge) this._purge = { days, filter, count };
     } catch (err) {
       if (this._purge === purge) this._purge = null;
       this._fail(err);
@@ -542,7 +562,7 @@ export class MixtapeFormer extends LitElement {
     const t = translator(this.hass);
     this._busy = true;
     try {
-      const done = await this.hass.callWS<PurgeCount>({ type: "cloudless_mixtape/former/delete", removed_days: purge.days });
+      const done = await this.hass.callWS<PurgeCount>({ type: "cloudless_mixtape/former/delete", removed_days: purge.days, filter: purge.filter });
       this._purge = null;
       this._toast(t("former_purged", { n: (done?.songs ?? 0).toLocaleString(this.hass.language) }));
       this._reload();

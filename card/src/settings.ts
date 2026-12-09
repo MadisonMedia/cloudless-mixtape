@@ -14,11 +14,14 @@ import "./library-io";
 import "./library-mode";
 import type { OpenQuestionsDetail } from "./library-io";
 import "./open-items";
+import "./sources";
 import "./tags";
-import type { AutoExport, Grouping, Hass, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
+import "./unavailable";
+import type { UnavailableDetail } from "./unavailable";
+import type { AutoExport, Grouping, Hass, LibraryMode, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnavailablePage } from "./types";
 
 /** The parts of the library area that fold open. */
-type LibraryPart = "import" | "export" | "auto" | "open";
+type LibraryPart = "import" | "export" | "auto" | "open" | "unavailable";
 
 const GROUPINGS: Grouping[] = ["none", "edits", "all"];
 
@@ -48,9 +51,15 @@ export class MixtapeSettings extends LitElement {
   /** The open questions shown only for one import, e.g. "import:12"; empty for all. */
   @state() private _openOrigin = "";
   @state() private _auto: AutoExport | null = null;
-  /** Former songs from an old library or a kept Mixtape library, as the library mode last told. */
-  @state() private _libraryOld = 0;
+  /** Former songs from an old library and from a kept Mixtape library, as the library mode last told. */
+  @state() private _oldLibrary = 0;
+  @state() private _mixtapeLibrary = 0;
+  /** Who leads the library, as the library mode last told; the snapshot's word comes first. */
+  @state() private _mode: LibraryMode | null = null;
+  /** Songs of the library that cannot play anywhere. */
+  @state() private _nowhere = 0;
   private _autoLoaded = false;
+  private _nowhereFor: string | null = null;
   private _stopPrefs?: () => void;
   private _profilesFor: string | null = null;
 
@@ -262,7 +271,12 @@ export class MixtapeSettings extends LitElement {
       <div class="group">
         <h3>${t("former")}</h3>
         <p class="sub">${t("former_hint")}</p>
-        <cloudless-mixtape-former .hass=${this.hass} .snapshot=${this.snapshot} .old=${this._libraryOld}></cloudless-mixtape-former>
+        <cloudless-mixtape-former
+          .hass=${this.hass}
+          .snapshot=${this.snapshot}
+          .oldLibrary=${this._oldLibrary}
+          .mixtapeLibrary=${this._mixtapeLibrary}
+        ></cloudless-mixtape-former>
       </div>
       ${admin ? this._renderToken(t) : nothing} ${admin ? this._renderAdmin(t) : nothing}
     `;
@@ -293,13 +307,18 @@ export class MixtapeSettings extends LitElement {
   private _renderLibrary(t: Translate, admin: boolean) {
     const open = this.snapshot?.open_items ?? 0;
     const auto = this._auto;
+    const mixtape = (this.snapshot?.settings.library_mode ?? this._mode) === "mixtape";
+    const nowhere = this._nowhere;
     return html`<div class="group library">
       <h3>${t("lib_heading")}</h3>
       <cloudless-mixtape-library-mode
         .hass=${this.hass}
         .snapshot=${this.snapshot}
-        @mx-library-mode=${(event: CustomEvent<LibraryModeState>) => (this._libraryOld = event.detail.old)}
+        @mx-library-mode=${this._onLibraryMode}
       ></cloudless-mixtape-library-mode>
+      ${mixtape
+        ? html`<cloudless-mixtape-sources .hass=${this.hass} .snapshot=${this.snapshot} .profiles=${this._profiles}></cloudless-mixtape-sources>`
+        : nothing}
       ${this._libraryEntry("import", "upload", t("lib_import"), t("lib_import_hint"))}
       <cloudless-mixtape-fold
         .open=${!!this._shown.import}
@@ -334,8 +353,28 @@ export class MixtapeSettings extends LitElement {
           ></cloudless-mixtape-open-items>
         </div>`}
       ></cloudless-mixtape-fold>
+      ${mixtape || nowhere > 0 || this._shown.unavailable
+        ? html`${this._libraryEntry("unavailable", "block", t("unav_title"), t("unav_hint"), nowhere)}
+            <cloudless-mixtape-fold
+              .open=${!!this._shown.unavailable}
+              .content=${() => html`<div class="part">
+                <cloudless-mixtape-unavailable
+                  .hass=${this.hass}
+                  .snapshot=${this.snapshot}
+                  @mx-unavailable=${(event: CustomEvent<UnavailableDetail>) => (this._nowhere = event.detail.nowhere)}
+                ></cloudless-mixtape-unavailable>
+              </div>`}
+            ></cloudless-mixtape-fold>`
+        : nothing}
     </div>`;
   }
+
+  private _onLibraryMode = (event: CustomEvent<LibraryModeState>) => {
+    const state = event.detail;
+    this._oldLibrary = state.old_library ?? 0;
+    this._mixtapeLibrary = state.mixtape_library ?? 0;
+    this._mode = state.mode;
+  };
 
   private _libraryEntry(part: LibraryPart, symbol: IconName, title: string, hint: string, count = 0) {
     const shown = !!this._shown[part];
@@ -607,6 +646,16 @@ export class MixtapeSettings extends LitElement {
       this.hass
         .callWS<AutoExport>({ type: "cloudless_mixtape/export/auto" })
         .then((value) => (this._auto = this._auto ?? value))
+        .catch(() => undefined);
+    }
+    // How many songs play nowhere, for the count beside their entry: again for another profile or mode
+    const snapshot = this.snapshot;
+    const modeStamp = snapshot?.profile ? `${snapshot.profile.id}|${snapshot.settings?.library_mode ?? ""}` : null;
+    if (this.hass && modeStamp !== null && modeStamp !== this._nowhereFor) {
+      this._nowhereFor = modeStamp;
+      this.hass
+        .callWS<UnavailablePage>({ type: "cloudless_mixtape/unavailable", limit: 1 })
+        .then((page) => (this._nowhere = page.nowhere ?? 0))
         .catch(() => undefined);
     }
     // Profiles are read again when the own one changed, e.g. after a rename

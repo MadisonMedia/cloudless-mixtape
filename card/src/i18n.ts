@@ -917,6 +917,37 @@ const de = {
   open_readded: "Wird beim Dienst wieder eingetragen",
   open_from_accounts: "Von deinen Diensten",
   open_account_service: "deinem Dienst",
+  lm_to_mixtape_share: "Andere Profile spielen dann nur noch von deinen Diensten, wenn du sie freigibst.",
+  former_purge_question_in: "{n} Songs aus „{category}“ endgültig löschen?",
+  former_purge_question_one_in: "Einen Song aus „{category}“ endgültig löschen?",
+  src_heading: "Wiedergabe",
+  src_order: "Woher Songs spielen",
+  src_order_hint: "Mixtape spielt einen Song vom ersten Dienst in dieser Liste, der ihn hat.",
+  src_reset: "Zurücksetzen",
+  src_up: "Nach oben",
+  src_down: "Nach unten",
+  src_own: "Dein Konto",
+  src_from: "Von {names}",
+  src_none: "Noch kein Dienst, von dem Mixtape spielen kann.",
+  share_heading: "Freigabe",
+  share_hint: "Solange Music Assistant deine Mediathek führt, spielen alle Profile wie bisher über Music Assistant.",
+  share_question: "Andere Profile dürfen von diesem Konto spielen",
+  share_none: "Niemand",
+  share_all: "Alle",
+  share_some: "Ausgewählte",
+  share_no_profiles: "Es gibt noch keine anderen Profile.",
+  unav_title: "Nicht verfügbare Titel",
+  unav_hint: "Songs der Mediathek, die kein Dienst abspielen kann, und was einzelnen Diensten fehlt.",
+  unav_filter: "Welche Songs",
+  unav_nowhere: "Nirgends verfügbar",
+  unav_missing: "Fehlt bei {service}",
+  unav_nowhere_note: "Sie bleiben in der Mediathek. Rotation überspringt sie.",
+  unav_at: "bei {services}",
+  unav_at_none: "bei keinem Dienst",
+  unav_none_nowhere: "Jeder Song der Mediathek kann spielen.",
+  unav_none_missing: "{service} hat alle Songs der Mediathek.",
+  own_files: "Eigene Dateien",
+  queue_unavailable: "Nicht verfügbar, übersprungen",
 };
 
 export type Key = keyof typeof de;
@@ -1838,6 +1869,37 @@ const en: Record<Key, string> = {
   open_readded: "Will be added back at the service",
   open_from_accounts: "From your services",
   open_account_service: "your service",
+  lm_to_mixtape_share: "Other profiles then play from your services only if you share them.",
+  former_purge_question_in: "Delete {n} songs from “{category}” for good?",
+  former_purge_question_one_in: "Delete one song from “{category}” for good?",
+  src_heading: "Playback",
+  src_order: "Where songs play from",
+  src_order_hint: "Mixtape plays a song from the first service in this list that has it.",
+  src_reset: "Reset",
+  src_up: "Move up",
+  src_down: "Move down",
+  src_own: "Your account",
+  src_from: "From {names}",
+  src_none: "No service Mixtape can play from yet.",
+  share_heading: "Sharing",
+  share_hint: "While Music Assistant leads your library, every profile plays through Music Assistant as before.",
+  share_question: "Other profiles may play from this account",
+  share_none: "Nobody",
+  share_all: "Everyone",
+  share_some: "Selected",
+  share_no_profiles: "There are no other profiles yet.",
+  unav_title: "Unavailable songs",
+  unav_hint: "Songs of the library no service can play, and what single services lack.",
+  unav_filter: "Which songs",
+  unav_nowhere: "Available nowhere",
+  unav_missing: "Missing at {service}",
+  unav_nowhere_note: "They stay in the library. Rotation passes over them.",
+  unav_at: "at {services}",
+  unav_at_none: "at no service",
+  unav_none_nowhere: "Every song of the library can play.",
+  unav_none_missing: "{service} has every song of the library.",
+  own_files: "Own files",
+  queue_unavailable: "Unavailable, passed over",
 };
 
 /** "about daily", "every ~3 weeks": how often something comes up, from the days between two times. */
@@ -1853,6 +1915,23 @@ export function intervalWords(t: Translate, days: number | null | undefined): st
 }
 
 export type Translate = (key: Key, vars?: Record<string, string | number>) => string;
+
+const SERVICES: Record<string, string> = {
+  apple_music: "Apple Music",
+  spotify: "Spotify",
+  deezer: "Deezer",
+  tidal: "Tidal",
+  qobuz: "Qobuz",
+  ytmusic: "YouTube Music",
+  soundcloud: "SoundCloud",
+};
+
+/** A service as people know it, from its provider domain: "apple_music" is Apple Music. */
+export function serviceName(t: Translate, provider: string): string {
+  const domain = provider.split("--")[0];
+  if (domain.startsWith("filesystem_")) return t("own_files");
+  return SERVICES[domain] ?? provider;
+}
 
 export function translator(hass: Hass | undefined): Translate {
   const table = (hass?.language ?? navigator.language ?? "en").toLowerCase().startsWith("de") ? de : en;
