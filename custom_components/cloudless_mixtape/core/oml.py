@@ -240,7 +240,7 @@ def build(
                 "album_name": row["album"],
                 "albums": [f"al{a}" for a in albums_of.get(song_id, [])],
                 "title_id": f"t{row['title_id']}" if row["title_id"] else None,
-                "duration_ms": int(row["duration"] or 0) * 1000,
+                "duration_ms": int(row["duration"]) * 1000 if row["duration"] else None,
                 "released": row["released"],
                 "genres": json.loads(row["genres"]),
                 "image": row["image"],
