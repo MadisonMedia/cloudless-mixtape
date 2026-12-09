@@ -105,6 +105,12 @@ class Candidate:
     last_played: int | None
     skipped_plays: int = 0
     tags: frozenset[int] = frozenset()
+    title_id: int | None = None  # the title this version belongs to in the profile's view
+    version_kind: str = "original"
+    blocked: bool = False  # "do not play"
+    title_rating: int | None = None  # what versions without a rating of their own inherit
+    # For a title drawn as a whole: its versions; the candidate itself stands for all of them
+    members: tuple[Candidate, ...] = ()
 
 
 @dataclass(slots=True)

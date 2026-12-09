@@ -55,6 +55,10 @@ SETTING_LAST_SYNC = "last_sync"
 SETTING_HALF_STARS = "half_stars"
 SETTING_MAIN_PROFILE = "main_profile"
 SETTING_PRESETS_SEEDED = "presets_seeded"
+SETTING_GROUPING = "grouping"
+GROUP_NONE = "none"
+GROUP_EDITS = "edits"
+GROUP_ALL = "all"
 
 DEFAULT_FAVORITE_THRESHOLD = 80  # four stars
 DURATION_TOLERANCE = 2  # seconds
@@ -2377,10 +2381,12 @@ class Library:
         outside = sorted(self.shared_tag_songs(tags)) if tags else []
         columns = f"""SELECT s.id, s.artist_key, ps.rating, COALESCE(ps.favorite, 0) AS favorite, ps.added_at,
                    s.released, s.genres, {_PLAY_URI} AS uri,
-                   COALESCE(p.completed, 0) AS completed, p.last_played, COALESCE(p.skipped, 0) AS skipped"""
+                   COALESCE(p.completed, 0) AS completed, p.last_played, COALESCE(p.skipped, 0) AS skipped,
+                   s.title_id, s.version_kind, COALESCE(ps.blocked, 0) AS blocked, pt.rating AS title_rating"""
         played = """LEFT JOIN (SELECT song_id, SUM(completed) AS completed, MAX(played_at) AS last_played,
                                   SUM(1 - completed) AS skipped
-                           FROM plays WHERE profile_id = ? GROUP BY song_id) p ON p.song_id = s.id"""
+                           FROM plays WHERE profile_id = ? GROUP BY song_id) p ON p.song_id = s.id
+                    LEFT JOIN profile_titles pt ON pt.title_id = s.title_id AND pt.profile_id = """ + str(int(pid))
         query = f"""{columns} FROM profile_songs ps JOIN songs s ON s.id = ps.song_id {played}
                     WHERE ps.profile_id = ? AND ps.in_library = 1"""
         args: list[Any] = [self.backend, pid, pid]
@@ -2392,6 +2398,7 @@ class Library:
         with self.db.lock:
             rows = self.db.conn.execute(query, args).fetchall()
             tags = self._tags_by_song(self.db.conn, pid)
+            titles = self._titles_for(self.db.conn, pid)
         return [
             Candidate(
                 row["id"],
@@ -2406,10 +2413,31 @@ class Library:
                 row["last_played"],
                 row["skipped"],
                 frozenset(tags.get(row["id"], ())),
+                titles.get(row["id"], row["title_id"]),
+                row["version_kind"],
+                bool(row["blocked"]),
+                row["title_rating"],
             )
             for row in rows
             if row["uri"]
         ]
+
+    def _titles_for(self, conn: sqlite3.Connection, pid: int) -> dict[int, int | None]:
+        """Where a profile's own rules put songs: a title of its own (a number no title has) or another's title."""
+        moved: dict[int, int | None] = {}
+        for row in conn.execute(
+            """SELECT r.kind, r.song_id, o.title_id AS other_title FROM match_rules r
+               LEFT JOIN songs o ON o.id = r.other_id
+               WHERE r.profile_id = ? AND r.kind IN (?, ?) ORDER BY r.id""",
+            (pid, RULE_OWN_TITLE, RULE_JOIN_TITLE),
+        ):
+            moved[row["song_id"]] = -row["song_id"] if row["kind"] == RULE_OWN_TITLE else row["other_title"]
+        return moved
+
+    def grouping_for(self, profile: int | None = None) -> str:
+        """Which versions a profile sees as one title: none, edits or all (the default)."""
+        value = self.get_profile_setting(profile, SETTING_GROUPING, GROUP_ALL)
+        return value if value in (GROUP_NONE, GROUP_EDITS, GROUP_ALL) else GROUP_ALL
 
     def recent_plays(self, limit: int, profile: int | None = None) -> list[tuple[int, str]]:
         """The last songs a profile played, newest first, as (song id, artist key)."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from itertools import pairwise
 import math
 import random
@@ -285,3 +286,67 @@ def test_explain_tells_why_a_song_comes_up() -> None:
     assert worst["skip_factor"] == 0.25
     assert worst["skipped_plays"] == 6
     assert explain(weighted, 77, chosen, RATING_MODE_STARS, plays_per_day=10) is None
+
+
+# --------------------------------------------------------------------- titles
+
+
+def version(song_id: int, title_id: int, kind: str = "original", **kwargs) -> Candidate:
+    return replace(song(song_id, **kwargs), title_id=title_id, version_kind=kind)
+
+
+def test_five_remixes_count_as_one_title() -> None:
+    candidates = [version(1, 10), *(version(n, 10, "remix") for n in range(2, 7)), song(7)]
+    weighted = weigh(candidates, dict(DEFAULT_SETTINGS), RATING_MODE_STARS, NOW)
+    assert len(weighted) == 2
+    # Separately at the level "edits": remixes are titles of their own there
+    assert len(weigh(candidates, dict(DEFAULT_SETTINGS), RATING_MODE_STARS, NOW, level="edits")) == 7
+
+
+def test_a_title_has_the_best_rating_of_its_versions() -> None:
+    weighted = weigh(
+        [version(1, 10, rating=40), version(2, 10, "remix", rating=100)], dict(DEFAULT_SETTINGS), RATING_MODE_STARS, NOW
+    )
+    assert weighted[0][0].rating == 100
+    assert {member.song_id for member in weighted[0][0].members} == {1, 2}
+
+
+def test_versions_without_a_rating_inherit_the_titles() -> None:
+    lone = replace(version(1, 10), title_rating=100)
+    weighted = weigh([lone, song(2, rating=20)], dict(DEFAULT_SETTINGS), RATING_MODE_STARS, NOW)
+    assert next(c for c, _, _ in weighted if c.song_id == 1).rating == 100
+
+
+def test_the_version_is_chosen_by_its_stars() -> None:
+    settings = dict(DEFAULT_SETTINGS)
+    weighted = weigh([version(1, 10, rating=100), version(2, 10, "remix", rating=20)], settings, RATING_MODE_STARS, NOW)
+    rng = random.Random(4)
+    picks = Counter(draw(weighted, 1, settings, now=NOW, rng=rng)[0].song_id for _ in range(3000))
+    assert picks[1] / picks[2] == pytest.approx(5, rel=0.15)
+
+
+def test_a_title_in_the_queue_is_not_drawn_again_through_another_version() -> None:
+    settings = dict(DEFAULT_SETTINGS)
+    weighted = weigh([version(1, 10), version(2, 10, "remix"), song(3)], settings, RATING_MODE_STARS, NOW)
+    picks = draw(weighted, 2, settings, now=NOW, rng=random.Random(1), exclude={2})
+    assert [pick.song_id for pick in picks] == [3]
+
+
+def test_blocked_versions_never_play() -> None:
+    settings = dict(DEFAULT_SETTINGS)
+    weighted = weigh([version(1, 10), replace(version(2, 10, "remix"), blocked=True)], settings, RATING_MODE_STARS, NOW)
+    assert weighted[0][0].members == ()
+    assert weighted[0][0].song_id == 1
+
+
+def test_new_with_hearts_ends_after_two_skips_or_ninety_days() -> None:
+    settings = dict(DEFAULT_SETTINGS)
+    fresh = song(1, age_days=10)
+    skipped = song(2, age_days=10, skips=2)
+    old = song(3, age_days=100)
+    weights = {c.song_id: w for c, w, _ in weigh([fresh, skipped, old], settings, RATING_MODE_HEART, NOW)}
+    settings_flat = {**settings, "steepness": 0}
+    flat = {c.song_id: w for c, w, _ in weigh([fresh, skipped, old], settings_flat, RATING_MODE_HEART, NOW)}
+    assert flat[1] == settings["weight_new"]
+    assert flat[2] == flat[3] == settings["weight_other"]
+    assert weights

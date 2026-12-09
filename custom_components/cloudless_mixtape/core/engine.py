@@ -479,7 +479,12 @@ class RotationEngine:
         now = self._clock()
         library = self._library
         weighted = weigh(
-            library.candidates(profile, settings["tags"]), settings, library.rating_mode_for(profile), now, allowed
+            library.candidates(profile, settings["tags"]),
+            settings,
+            library.rating_mode_for(profile),
+            now,
+            allowed,
+            library.grouping_for(profile),
         )
         recent = library.recent_plays(max(settings["repeat_tracks"], settings["artist_gap"]), profile)
         picks = draw(weighted, count, settings, now=now, rng=self._rng, exclude=exclude, recent=recent)
@@ -504,6 +509,7 @@ class RotationEngine:
             library.rating_mode_for(profile),
             self._clock(),
             allowed,
+            library.grouping_for(profile),
         )
         return preview(weighted, library.plays_per_day(profile=profile))
 
@@ -523,7 +529,14 @@ class RotationEngine:
     ) -> dict[str, Any] | None:
         library = self._library
         mode = library.rating_mode_for(profile)
-        weighted = weigh(library.candidates(profile, settings["tags"]), settings, mode, self._clock(), allowed)
+        weighted = weigh(
+            library.candidates(profile, settings["tags"]),
+            settings,
+            mode,
+            self._clock(),
+            allowed,
+            library.grouping_for(profile),
+        )
         return explain(weighted, song_id, settings, mode, library.plays_per_day(profile=profile))
 
 
