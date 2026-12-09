@@ -413,13 +413,16 @@ def test_lookup_finds_many_uris_at_once(library: Library) -> None:
     found = library.lookup(uris)
 
     assert len(found) == 1202
-    assert found["library://track/1"] == {
+    first = found["library://track/1"]
+    assert {key: first[key] for key in ("song_id", "rating", "favorite", "in_library", "tags")} == {
         "song_id": results[0].song_id,
         "rating": 80,
         "favorite": True,  # four stars are a heart
         "in_library": True,
         "tags": [],
     }
+    assert (first["version_kind"], first["versions"], first["blocked"]) == ("original", 1, False)
+    assert first["title_id"] is not None
     assert found["library://track/2"]["favorite"] is True
     assert found["apple_music--abc://track/a7"]["song_id"] == results[6].song_id
     assert found["apple_music://track/a8"]["song_id"] == results[7].song_id

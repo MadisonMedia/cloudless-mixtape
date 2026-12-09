@@ -848,6 +848,86 @@ async def ws_accounts_assign(hass: HomeAssistant, connection: Any, msg: dict[str
     return None
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/title", vol.Required("song_id"): int})
+async def ws_title(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """A title with all its versions, as the signed-in profile sees it."""
+    return await manager.async_title(msg["song_id"], _pid(msg))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/title/change",
+        vol.Required("action"): vol.In(["rate", "prefer", "prefer_reset", "block", "split", "join", "reset"]),
+        vol.Required("song_id"): int,
+        vol.Optional("rating"): vol.Any(None, vol.All(int, vol.Range(min=0, max=100))),
+        vol.Optional("always"): bool,
+        vol.Optional("blocked"): bool,
+        vol.Optional("other_id"): int,
+    }
+)
+async def ws_title_change(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Rate a title as a whole, prefer a version, block one, take one out of its title or put it into another."""
+    if msg["action"] == "join" and "other_id" not in msg:
+        raise MixtapeError("invalid", "other_id is missing")
+    args = {key: msg[key] for key in ("rating", "always", "blocked", "other_id") if key in msg}
+    return {"changed": await manager.async_title_change(msg["action"], msg["song_id"], msg["_actor"], **args)}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/title/choose", vol.Required("song_id"): int})
+async def ws_title_choose(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The version that plays when this title is queued."""
+    return await manager.async_choose_version(msg["song_id"], _pid(msg))
+
+
+@_command(
+    {vol.Required("type"): f"{DOMAIN}/settings/grouping", vol.Required("level"): vol.In(["none", "edits", "all"])}
+)
+async def ws_settings_grouping(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Which versions the profile sees as one title."""
+    await manager.async_set_grouping(msg["level"], msg["_actor"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/open_items"})
+async def ws_open_items(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Questions that wait for a person, e.g. probable duplicates."""
+    return await manager.async_open_items(_pid(msg))
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/open_items/resolve",
+        vol.Required("item_id"): int,
+        vol.Required("action"): vol.In(["merge", "apart", "later", "ignore"]),
+    }
+)
+async def ws_open_items_resolve(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Answer a question: one recording, two recordings, later, or never ask again."""
+    await manager.async_resolve_open_item(msg["item_id"], msg["action"], msg["_actor"])
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/queue/swap",
+        vol.Required("player_id"): str,
+        vol.Required("item_id"): str,
+        vol.Required("song_id"): int,
+    }
+)
+async def ws_queue_swap(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Play another version of a waiting song, at the same place."""
+    return {
+        "item_id": await manager.async_queue_swap(
+            _queue(manager, msg["player_id"]), msg["item_id"], msg["song_id"], _pid(msg)
+        )
+    }
+
+
 _FILTERS = {
     vol.Optional("user_id"): str,
     vol.Optional("origin"): str,
@@ -1000,6 +1080,13 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_profiles_player_default,
         ws_accounts,
         ws_accounts_assign,
+        ws_title,
+        ws_title_change,
+        ws_title_choose,
+        ws_settings_grouping,
+        ws_open_items,
+        ws_open_items_resolve,
+        ws_queue_swap,
         ws_changes,
         ws_change_parts,
         ws_changes_undo,

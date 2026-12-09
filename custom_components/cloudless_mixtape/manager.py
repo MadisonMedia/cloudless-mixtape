@@ -167,6 +167,7 @@ class MixtapeManager:
         self.player_owners: dict[str, int] = {}  # queue -> profile that started what plays
         self.player_defaults: dict[str, int] = {}  # queue -> profile it plays for otherwise
         self.profile_settings: dict[int, dict[str, Any]] = {}
+        self.open_items_count = 0  # questions waiting for a person
         self.profile_presets: dict[int, list[dict[str, Any]]] = {}
         self.profile_tags: dict[int, list[dict[str, Any]]] = {}
         self.revisions: dict[str, int] = {}  # counts the changes to the items of a queue
@@ -435,6 +436,7 @@ class MixtapeManager:
                 # Titles for songs that have none, then one song for one recording
                 await self.hass.async_add_executor_job(self.library.assign_titles)
                 merged = await self.hass.async_add_executor_job(self.library.merge_same_recordings)
+                await self._async_refresh_open_items()
                 _LOGGER.debug(
                     "Library compared: %s new, %s linked again, %s gone, %s merged", created, linked, gone, merged
                 )
@@ -1386,6 +1388,102 @@ class MixtapeManager:
         if all(entry["profile_id"] == self.main_profile for entry in accounts):
             return None
         return [entry["id"] for entry in accounts if entry["profile_id"] == self.main_profile] or None
+
+    # ------------------------------------------------------------------ titles
+
+    async def async_title(self, song_id: int, profile: int | None = None) -> dict[str, Any]:
+        """A title with its versions as a profile sees it."""
+        try:
+            return await self.hass.async_add_executor_job(self.library.title_info, song_id, profile)
+        except KeyError as err:
+            raise MixtapeError("unknown_song") from err
+
+    async def async_title_change(self, action: str, song_id: int, actor: Actor, **args: Any) -> bool:
+        """Rate a title, prefer, block, split or join a version, or reset it. Returns whether something changed."""
+        library = self.library
+        call = {
+            "rate": lambda: library.set_title_rating(song_id, args.get("rating"), actor),
+            "prefer": lambda: library.prefer_version(song_id, bool(args.get("always")), actor),
+            "prefer_reset": lambda: library.forget_preference(song_id, actor),
+            "block": lambda: library.set_blocked(song_id, bool(args.get("blocked")), actor),
+            "split": lambda: library.split_title(song_id, actor),
+            "join": lambda: library.join_title(song_id, int(args["other_id"]), actor),
+            "reset": lambda: library.reset_title(song_id, actor),
+        }[action]
+        try:
+            changed = await self.hass.async_add_executor_job(call)
+        except KeyError as err:
+            raise MixtapeError("unknown_song") from err
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        if changed:
+            await self._async_refresh_songs()
+            async_dispatcher_send(self.hass, self.signal)
+        return changed
+
+    async def async_choose_version(self, song_id: int, profile: int | None = None) -> dict[str, Any]:
+        """The version that plays when a title is queued: preferred, else by chance after the stars."""
+        try:
+            chosen = await self.hass.async_add_executor_job(self.library.choose_version, song_id, profile)
+            info = await self.hass.async_add_executor_job(self.library.title_info, chosen, profile)
+        except KeyError as err:
+            raise MixtapeError("unknown_song") from err
+        version = next(v for v in info["versions"] if v["song_id"] == chosen)
+        return {"song_id": chosen, "uri": version["uri"]}
+
+    async def async_set_grouping(self, level: str, actor: Actor) -> None:
+        try:
+            changed = await self.hass.async_add_executor_job(self.library.set_grouping, level, actor)
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        pid = actor.profile_id or self.main_profile
+        if pid in self.profile_settings:
+            self.profile_settings[pid]["grouping"] = level
+        if changed:
+            await self._async_refresh_songs()
+            async_dispatcher_send(self.hass, self.signal)
+
+    async def async_open_items(self, profile: int | None = None) -> list[dict[str, Any]]:
+        return await self.hass.async_add_executor_job(self.library.open_items, profile)
+
+    async def async_resolve_open_item(self, item_id: int, action: str, actor: Actor) -> None:
+        try:
+            pushes = await self.hass.async_add_executor_job(self.library.resolve_open_item, item_id, action, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_item") from err
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        await self._async_push(pushes)
+        await self._async_refresh_open_items()
+        await self._async_refresh_stats()
+        async_dispatcher_send(self.hass, self.signal)
+
+    async def _async_refresh_open_items(self) -> None:
+        self.open_items_count = await self.hass.async_add_executor_job(self.library.open_count)
+
+    async def async_queue_swap(self, queue_id: str, item_id: str, song_id: int, profile: int | None = None) -> str:
+        """Put another version in the place of a waiting queue item. Returns the new item's id."""
+        backend = self._queue_backend(queue_id)
+        try:
+            queue = await backend.queue(queue_id)
+            items = await backend.queue_items(queue_id)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        current = queue.current_index if queue is not None and queue.current_index is not None else -1
+        upcoming = items[current + 1 :]
+        position = next((i for i, entry in enumerate(upcoming) if entry.item_id == item_id), None)
+        if position is None:
+            raise MixtapeError("unknown_item")
+        info = await self.async_title(song_id, profile)
+        version = next((v for v in info["versions"] if v["song_id"] == song_id), None)
+        if version is None or not version["uri"]:
+            raise MixtapeError("not_playable")
+        added = await self.async_queue_add(queue_id, [version["uri"]], position=position, profile=profile)
+        if not added:
+            raise MixtapeError("backend_failed", "The new version did not arrive")
+        await self.async_queue_remove(queue_id, item_id)
+        await self.engine.replace_item(queue_id, item_id, added[0])
+        return added[0]
 
     # ------------------------------------------------------------------ accounts
 
@@ -2400,6 +2498,7 @@ class MixtapeManager:
                 "rating_mode": self.library.rating_mode_for(entry["id"]),
                 "favorite_threshold": self.library.threshold_for(entry["id"]),
                 "half_stars": self.library.half_stars_for(entry["id"]),
+                "grouping": self.library.grouping_for(entry["id"]),
             }
             for entry in profiles
         }
@@ -2625,6 +2724,7 @@ class MixtapeManager:
                 for tag in self.tags_of(profile)
             ],
             "token_expires": self.token_expires,
+            "open_items": self.open_items_count,
             "saved_groups": self.saved_groups,
             "active_groups": self.groups.snapshot(),
             "players": [

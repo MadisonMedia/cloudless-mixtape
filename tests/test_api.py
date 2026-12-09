@@ -137,7 +137,12 @@ async def test_stars_mode_through_the_websocket(
     response = await ws(
         hass, hass_ws_client, "settings/set", rating_mode="stars", favorite_threshold=80, half_stars=True
     )
-    assert response["result"] == {"rating_mode": "stars", "favorite_threshold": 80, "half_stars": True}
+    assert response["result"] == {
+        "rating_mode": "stars",
+        "favorite_threshold": 80,
+        "half_stars": True,
+        "grouping": "all",
+    }
     # The favorite Low from Music Assistant got four stars when it came in
     assert fake_ma.tracks["1"]["favorite"] is True
     lookup = (await ws(hass, hass_ws_client, "lookup", uris=["library://track/1", "library://track/2", "x://track/1"]))[

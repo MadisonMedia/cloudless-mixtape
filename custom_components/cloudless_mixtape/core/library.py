@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 import json
+import random
 import sqlite3
 import time
 from typing import Any
@@ -42,6 +43,7 @@ from .normalize import (
     album_key,
     artist_key,
     artists_compatible,
+    groups_at,
     normalize_isrc,
     search_words,
     title_group,
@@ -78,6 +80,7 @@ CHANGE_PLAYLIST = "playlist"
 CHANGE_UNDO = "undo"  # a taking back, with what it did as its parts
 CHANGE_TAG = "tag"
 CHANGE_PURGE = "purge"  # songs forgotten for good; cannot be taken back
+CHANGE_TITLE = "title"  # how a profile sees a title and its versions: rating, preferred version, blocked, rules
 
 TAG_NAME_MAX = 40
 TAG_COLORS = ("red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "brown", "grey")
@@ -98,6 +101,8 @@ _UNSTABLE_PROVIDERS = {"library", "builtin", "database"}
 _SYNC = Actor(origin=ORIGIN_SYNC)
 
 _SAME_LENGTH = 2  # seconds two releases of one recording may differ
+_MAYBE_SAME_LENGTH = 10  # up to this, a person is asked
+OPEN_SAME_RECORDING = "same_recording"
 RULE_DIFFERENT_RECORDING = "different_recording"
 RULE_SAME_RECORDING = "same_recording"
 RULE_OWN_TITLE = "own_title"
@@ -701,6 +706,20 @@ class Library:
                 self._store(conn, pid, song, target["rating"], bool(target["favorite"]), now, act, group)
             return "applied"
 
+        if kind == CHANGE_TITLE:
+            key = ("title", pid, subject)
+            if key not in state:
+                state[key] = self._title_values(conn, pid, subject)
+            fields = set((old or {}) | new)
+            current = {field: state[key].get(field) for field in fields}
+            if current != {field: new.get(field) for field in fields} and not force:
+                return conflict(current)
+            target = {field: (old or {}).get(field) for field in fields}
+            state[key] = {**state[key], **target}
+            if not preview:
+                self._put_title_values(conn, pid, subject, target)
+            return "applied"
+
         if kind == CHANGE_TAG and subject.startswith("song:"):
             song = conn.execute("SELECT * FROM songs WHERE id = ?", (int(subject[5:]),)).fetchone()
             if song is None:
@@ -1136,6 +1155,351 @@ class Library:
         )
         return title_id
 
+    # ------------------------------------------------- titles as a profile sees them
+
+    def view_title(self, conn: sqlite3.Connection, pid: int, song_id: int) -> int | None:
+        """The title a song belongs to in a profile's view: its own rules first. A negative number: a title of its own."""
+        rule = conn.execute(
+            """SELECT r.kind, o.title_id FROM match_rules r LEFT JOIN songs o ON o.id = r.other_id
+               WHERE r.profile_id = ? AND r.song_id = ? AND r.kind IN (?, ?) ORDER BY r.id DESC LIMIT 1""",
+            (pid, song_id, RULE_OWN_TITLE, RULE_JOIN_TITLE),
+        ).fetchone()
+        if rule is not None:
+            return -song_id if rule["kind"] == RULE_OWN_TITLE else rule["title_id"]
+        row = conn.execute("SELECT title_id FROM songs WHERE id = ?", (song_id,)).fetchone()
+        return row["title_id"] if row else None
+
+    def _view_members(self, conn: sqlite3.Connection, pid: int, title_id: int | None, song_id: int) -> list[int]:
+        """The songs of a title in a profile's view, its own rules applied."""
+        if title_id is None or title_id < 0:
+            return [song_id]
+        moved = self._titles_for(conn, pid)
+        rows = conn.execute("SELECT id FROM songs WHERE title_id = ?", (title_id,)).fetchall()
+        members = [row["id"] for row in rows if moved.get(row["id"], title_id) == title_id]
+        members += [other for other, target in moved.items() if target == title_id and other not in members]
+        return members
+
+    def title_info(self, song_id: int, profile: int | None = None) -> dict[str, Any]:
+        """A title with all its versions as a profile sees it, for the info view and the version choice."""
+        pid = self._pid(profile)
+        level = self.grouping_for(pid)
+        with self.db.lock:
+            conn = self.db.conn
+            self._require(conn, song_id)
+            title_id = self.view_title(conn, pid, song_id)
+            members = self._view_members(conn, pid, title_id, song_id)
+            marks = ",".join("?" * len(members))
+            rows = conn.execute(
+                f"""SELECT s.*, ps.rating, COALESCE(ps.favorite, 0) AS favorite, COALESCE(ps.in_library, 0) AS lib,
+                    COALESCE(ps.blocked, 0) AS blocked, ps.added_at, {_PLAY_URI} AS uri,
+                    (SELECT COUNT(*) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ? AND p.completed = 1)
+                        AS completed,
+                    (SELECT COUNT(*) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ? AND p.completed = 0)
+                        AS skipped,
+                    (SELECT MAX(played_at) FROM plays p WHERE p.song_id = s.id AND p.profile_id = ?) AS last_played
+                    FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
+                    WHERE s.id IN ({marks}) ORDER BY s.version_kind != 'original', s.version_kind, s.duration, s.id""",
+                (self.backend, pid, pid, pid, pid, *members),
+            ).fetchall()
+            title = None
+            if title_id is not None and title_id > 0:
+                title = conn.execute("SELECT * FROM titles WHERE id = ?", (title_id,)).fetchone()
+            mine = (
+                conn.execute(
+                    "SELECT * FROM profile_titles WHERE profile_id = ? AND title_id = ?", (pid, title_id)
+                ).fetchone()
+                if title_id is not None and title_id > 0
+                else None
+            )
+            sources = self._sources(conn, members)
+        first = next((row for row in rows if row["id"] == song_id), rows[0])
+        title_rating = mine["rating"] if mine else None
+        versions = []
+        for row in rows:
+            joins = row["id"] == song_id or groups_at(row["version_kind"], level)
+            versions.append(
+                {
+                    "song_id": row["id"],
+                    "title": row["title"],
+                    "version": row["version"],
+                    "version_kind": row["version_kind"],
+                    "version_label": row["version_label"],
+                    "artists": json.loads(row["artists"]),
+                    "album": row["album"],
+                    "duration": row["duration"],
+                    "image": row["image"],
+                    "uri": row["uri"],
+                    "rating": row["rating"],
+                    "rating_inherited": row["rating"] is None and title_rating is not None,
+                    "effective_rating": row["rating"] if row["rating"] is not None else title_rating,
+                    "favorite": bool(row["favorite"]),
+                    "in_library": bool(row["lib"]),
+                    "blocked": bool(row["blocked"]),
+                    "added_at": row["added_at"],
+                    "released": row["released"],
+                    "completed_plays": row["completed"],
+                    "skipped_plays": row["skipped"],
+                    "last_played": row["last_played"],
+                    "joined": joins,
+                    "sources": sources.get(row["id"], []),
+                }
+            )
+        effective = [v["effective_rating"] for v in versions if v["joined"] and v["effective_rating"] is not None]
+        return {
+            "title_id": title_id,
+            "name": (title["name"] if title else first["title"]) or first["title"],
+            "artists": json.loads(first["artists"]),
+            "own_title": title_id is not None and title_id < 0,
+            "grouping": level,
+            "rating": title_rating,
+            "effective_rating": max(effective) if effective else None,
+            "preferred_song": mine["preferred_song"] if mine else None,
+            "always_preferred": bool(mine["always_preferred"]) if mine else False,
+            "versions": versions,
+        }
+
+    def _sources(self, conn: sqlite3.Connection, songs: list[int]) -> dict[int, list[dict[str, Any]]]:
+        """Where each song lies: the backend's entries with their accounts."""
+        found: dict[int, list[dict[str, Any]]] = {}
+        marks = ",".join("?" * len(songs))
+        for row in conn.execute(
+            f"""SELECT b.song_id, b.item_id, b.uri, b.present,
+                (SELECT group_concat(ia.account) FROM item_accounts ia
+                 WHERE ia.backend = b.backend AND ia.item_id = b.item_id) AS accounts
+                FROM backend_items b WHERE b.backend = ? AND b.song_id IN ({marks}) ORDER BY b.item_id""",
+            (self.backend, *songs),
+        ):
+            found.setdefault(row["song_id"], []).append(
+                {
+                    "uri": row["uri"],
+                    "present": bool(row["present"]),
+                    "accounts": sorted((row["accounts"] or "").split(",")) if row["accounts"] else [],
+                }
+            )
+        for row in conn.execute(
+            f"SELECT song_id, kind, value FROM identifiers WHERE song_id IN ({marks}) ORDER BY kind, value", songs
+        ):
+            found.setdefault(row["song_id"], []).append({"kind": row["kind"], "value": row["value"]})
+        return found
+
+    def _title_values(self, conn: sqlite3.Connection, pid: int, subject: str) -> dict[str, Any]:
+        """What a change of kind title is about, as it is now."""
+        kind, _, ident = subject.partition(":")
+        if kind == "title":
+            row = conn.execute(
+                "SELECT * FROM profile_titles WHERE profile_id = ? AND title_id = ?", (pid, int(ident))
+            ).fetchone()
+            return {
+                "rating": row["rating"] if row else None,
+                "preferred_song": row["preferred_song"] if row else None,
+                "always_preferred": bool(row["always_preferred"]) if row else False,
+            }
+        song_id = int(ident)
+        state = conn.execute(
+            "SELECT blocked FROM profile_songs WHERE profile_id = ? AND song_id = ?", (pid, song_id)
+        ).fetchone()
+        rule = conn.execute(
+            """SELECT kind, other_id FROM match_rules WHERE profile_id = ? AND song_id = ? AND kind IN (?, ?)
+               ORDER BY id DESC LIMIT 1""",
+            (pid, song_id, RULE_OWN_TITLE, RULE_JOIN_TITLE),
+        ).fetchone()
+        return {
+            "blocked": bool(state["blocked"]) if state else False,
+            "rule": None if rule is None else {"kind": rule["kind"], "other_id": rule["other_id"]},
+        }
+
+    def _put_title_values(self, conn: sqlite3.Connection, pid: int, subject: str, values: dict[str, Any]) -> None:
+        kind, _, ident = subject.partition(":")
+        now = int(self._clock())
+        if kind == "title":
+            title_id = int(ident)
+            conn.execute("INSERT OR IGNORE INTO profile_titles (profile_id, title_id) VALUES (?, ?)", (pid, title_id))
+            for field in ("rating", "preferred_song", "always_preferred"):
+                if field in values:
+                    value = values[field]
+                    if field == "always_preferred":
+                        value = int(bool(value))
+                    conn.execute(
+                        f"UPDATE profile_titles SET {field} = ? WHERE profile_id = ? AND title_id = ?",
+                        (value, pid, title_id),
+                    )
+            if "rating" in values:
+                conn.execute(
+                    "UPDATE profile_titles SET rating_at = ? WHERE profile_id = ? AND title_id = ?",
+                    (now, pid, title_id),
+                )
+            return
+        song_id = int(ident)
+        if "blocked" in values:
+            conn.execute("INSERT OR IGNORE INTO profile_songs (profile_id, song_id) VALUES (?, ?)", (pid, song_id))
+            conn.execute(
+                "UPDATE profile_songs SET blocked = ? WHERE profile_id = ? AND song_id = ?",
+                (int(bool(values["blocked"])), pid, song_id),
+            )
+        if "rule" in values:
+            conn.execute(
+                "DELETE FROM match_rules WHERE profile_id = ? AND song_id = ? AND kind IN (?, ?)",
+                (pid, song_id, RULE_OWN_TITLE, RULE_JOIN_TITLE),
+            )
+            rule = values["rule"]
+            if rule:
+                conn.execute(
+                    "INSERT INTO match_rules (profile_id, kind, song_id, other_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (pid, rule["kind"], song_id, rule.get("other_id"), now),
+                )
+
+    def _change_title(
+        self, conn: sqlite3.Connection, actor: Actor, pid: int, subject: str, label: str, values: dict[str, Any]
+    ) -> bool:
+        """Change how a profile sees a title or a version, with an entry in the history. Returns whether it changed."""
+        before = self._title_values(conn, pid, subject)
+        old = {field: before.get(field) for field in values}
+        if old == values:
+            return False
+        self._put_title_values(conn, pid, subject, values)
+        self._log(conn, actor, CHANGE_TITLE, subject, label, old, values, pid=pid)
+        return True
+
+    def set_title_rating(self, song_id: int, rating: int | None, actor: Actor | None = None) -> bool:
+        """Rate a title as a whole: the rating its versions without one of their own inherit."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        if rating is not None:
+            rating = min(RATING_MAX, int(rating))
+            if rating <= 0:
+                rating = None
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            title_id = self.view_title(conn, pid, song_id)
+            if title_id is None or title_id < 0:
+                # A song that is a title of its own is rated as a song
+                self.set_rating(song_id, rating, actor)
+                return True
+            return self._change_title(conn, actor, pid, f"title:{title_id}", _song_label(song), {"rating": rating})
+
+    def prefer_version(self, song_id: int, always: bool = False, actor: Actor | None = None) -> bool:
+        """The version of its title that plays when somebody plays the title; `always` stops asking."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            title_id = self.view_title(conn, pid, song_id)
+            if title_id is None or title_id < 0:
+                return False
+            return self._change_title(
+                conn,
+                actor,
+                pid,
+                f"title:{title_id}",
+                _song_label(song),
+                {"preferred_song": song_id, "always_preferred": bool(always)},
+            )
+
+    def forget_preference(self, song_id: int, actor: Actor | None = None) -> bool:
+        """Ask again which version plays."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            title_id = self.view_title(conn, pid, song_id)
+            if title_id is None or title_id < 0:
+                return False
+            return self._change_title(
+                conn,
+                actor,
+                pid,
+                f"title:{title_id}",
+                _song_label(song),
+                {"preferred_song": None, "always_preferred": False},
+            )
+
+    def set_blocked(self, song_id: int, blocked: bool, actor: Actor | None = None) -> bool:
+        """Never play this version ("do not play"), or play it again."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            return self._change_title(
+                conn, actor, pid, f"song:{song_id}", _song_label(song), {"blocked": bool(blocked)}
+            )
+
+    def split_title(self, song_id: int, actor: Actor | None = None) -> bool:
+        """Take a version out of its title: in this profile it is a title of its own."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            return self._change_title(
+                conn,
+                actor,
+                pid,
+                f"song:{song_id}",
+                _song_label(song),
+                {"rule": {"kind": RULE_OWN_TITLE, "other_id": None}},
+            )
+
+    def join_title(self, song_id: int, other_id: int, actor: Actor | None = None) -> bool:
+        """Make a song a version of another song's title, in this profile."""
+        if song_id == other_id:
+            raise ValueError("A song cannot join its own title")
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            self._require(conn, other_id)
+            return self._change_title(
+                conn,
+                actor,
+                pid,
+                f"song:{song_id}",
+                _song_label(song),
+                {"rule": {"kind": RULE_JOIN_TITLE, "other_id": other_id}},
+            )
+
+    def reset_title(self, song_id: int, actor: Actor | None = None) -> bool:
+        """Forget a profile's own rule for a song: it goes back to the title Mixtape found."""
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            song = self._require(conn, song_id)
+            return self._change_title(conn, actor, pid, f"song:{song_id}", _song_label(song), {"rule": None})
+
+    def choose_version(self, song_id: int, profile: int | None = None, rng: random.Random | None = None) -> int:
+        """The version of a song's title that plays when it is queued: the preferred one if it is set for good,
+        else one by chance in proportion to its stars. Blocked versions and ones that cannot play are left out."""
+        info = self.title_info(song_id, profile)
+        if info["always_preferred"] and info["preferred_song"]:
+            return int(info["preferred_song"])
+        playable = [v for v in info["versions"] if v["joined"] and v["in_library"] and not v["blocked"] and v["uri"]]
+        if not playable:
+            return song_id
+        rng = rng or random.Random()
+        weights = [max(0.5, (v["effective_rating"] or 60) / RATING_STEP) for v in playable]
+        return int(rng.choices(playable, weights=weights, k=1)[0]["song_id"])
+
+    def set_grouping(self, level: str, actor: Actor | None = None) -> bool:
+        """Which versions a profile sees as one title: none, edits or all."""
+        if level not in (GROUP_NONE, GROUP_EDITS, GROUP_ALL):
+            raise ValueError(level)
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        with self.db.transaction() as conn:
+            old = self.grouping_for(pid)
+            if old == level:
+                return False
+            self._put_profile_setting(conn, pid, SETTING_GROUPING, level)
+            self._log(
+                conn,
+                actor,
+                CHANGE_SETTING,
+                f"setting:{SETTING_GROUPING}",
+                "",
+                {SETTING_GROUPING: old},
+                {SETTING_GROUPING: level},
+                pid=pid,
+            )
+            return True
+
     def assign_titles(self, everything: bool = False) -> int:
         """Give every song without one its title, or all songs anew. Returns how many were placed.
 
@@ -1185,6 +1549,7 @@ class Library:
                     row
                 )
             for members in groups.values():
+                self._suggest_same(conn, members, apart, now)
                 cluster: list[sqlite3.Row] = []
                 for row in [*members, None]:
                     if row is not None and cluster and row["duration"] - cluster[0]["duration"] <= _SAME_LENGTH:
@@ -1202,6 +1567,134 @@ class Library:
             else:
                 conn.execute("DELETE FROM changes WHERE id = ?", (group,))
         return merged
+
+    def _suggest_same(
+        self, conn: sqlite3.Connection, members: list[sqlite3.Row], apart: set[frozenset[int]], now: int
+    ) -> None:
+        """Pairs that may be one recording but differ by a few seconds: a question for a person."""
+        for index, row in enumerate(members):
+            for other in members[index + 1 :]:
+                gap = other["duration"] - row["duration"]
+                if gap > _MAYBE_SAME_LENGTH:
+                    break
+                if gap <= _SAME_LENGTH or frozenset((row["id"], other["id"])) in apart:
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO open_items (kind, origin, song_id, other_id, data, created_at)
+                       VALUES (?, 'sync', ?, ?, ?, ?)""",
+                    (
+                        OPEN_SAME_RECORDING,
+                        min(row["id"], other["id"]),
+                        max(row["id"], other["id"]),
+                        json.dumps({"gap": gap}),
+                        now,
+                    ),
+                )
+
+    def open_items(self, profile: int | None = None, states: Iterable[str] = ("open", "later")) -> list[dict[str, Any]]:
+        """Questions for a person: probable duplicates and the like, with both songs."""
+        pid = self._pid(profile)
+        wanted = list(states)
+        marks = ",".join("?" * len(wanted))
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""SELECT * FROM open_items WHERE state IN ({marks}) AND (profile_id IS NULL OR profile_id = ?)
+                    ORDER BY state = 'later', created_at, id""",
+                (*wanted, pid),
+            ).fetchall()
+            songs = {
+                row["id"]: row
+                for row in self.db.conn.execute(
+                    f"""SELECT s.*, {_PLAY_URI} AS uri FROM songs s WHERE s.id IN (
+                        SELECT song_id FROM open_items WHERE state IN ({marks})
+                        UNION SELECT other_id FROM open_items WHERE state IN ({marks}))""",
+                    (self.backend, *wanted, *wanted),
+                )
+            }
+
+        def brief(song_id: int | None) -> dict[str, Any] | None:
+            row = songs.get(song_id) if song_id is not None else None
+            if row is None:
+                return None
+            return {
+                "song_id": row["id"],
+                "title": row["title"],
+                "version": row["version"],
+                "artists": json.loads(row["artists"]),
+                "album": row["album"],
+                "duration": row["duration"],
+                "image": row["image"],
+                "uri": row["uri"],
+            }
+
+        return [
+            {
+                "id": row["id"],
+                "kind": row["kind"],
+                "origin": row["origin"],
+                "state": row["state"],
+                "data": json.loads(row["data"]),
+                "song": brief(row["song_id"]),
+                "other": brief(row["other_id"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+            if brief(row["song_id"]) is not None
+        ]
+
+    def open_count(self, profile: int | None = None) -> int:
+        """How many questions wait for a person (not the ones put off for later)."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            row = self.db.conn.execute(
+                "SELECT COUNT(*) FROM open_items WHERE state = 'open' AND (profile_id IS NULL OR profile_id = ?)",
+                (pid,),
+            ).fetchone()
+        return int(row[0])
+
+    def resolve_open_item(self, item_id: int, action: str, actor: Actor | None = None) -> list[FavoritePush]:
+        """Answer a question: merge (one recording), apart (two recordings), later, or ignore.
+
+        Returns what the backend must be told after a merge.
+        """
+        actor = actor or Actor()
+        pid = self._pid(actor.profile_id)
+        now = int(self._clock())
+        with self.db.transaction() as conn:
+            item = conn.execute("SELECT * FROM open_items WHERE id = ?", (item_id,)).fetchone()
+            if item is None:
+                raise KeyError(item_id)
+            if action in ("later", "ignore"):
+                conn.execute(
+                    "UPDATE open_items SET state = ? WHERE id = ?",
+                    ("later" if action == "later" else "ignored", item_id),
+                )
+                return []
+            if item["kind"] != OPEN_SAME_RECORDING or item["other_id"] is None:
+                raise ValueError(action)
+            first = self._require(conn, item["song_id"])
+            second = self._require(conn, item["other_id"])
+            if action == "apart":
+                conn.execute(
+                    "INSERT INTO match_rules (profile_id, kind, song_id, other_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (pid, RULE_DIFFERENT_RECORDING, first["id"], second["id"], now),
+                )
+                conn.execute("UPDATE open_items SET state = 'done' WHERE id = ?", (item_id,))
+                return []
+            if action != "merge":
+                raise ValueError(action)
+            conn.execute("UPDATE open_items SET state = 'done' WHERE id = ?", (item_id,))
+            known = {
+                row["song_id"]: row["known"]
+                for row in conn.execute(
+                    """SELECT song_id, COUNT(*) AS known FROM profile_songs WHERE song_id IN (?, ?)
+                       AND (rating IS NOT NULL OR favorite = 1) GROUP BY song_id""",
+                    (first["id"], second["id"]),
+                )
+            }
+            keep, gone = (first, second) if known.get(first["id"], 0) >= known.get(second["id"], 0) else (second, first)
+            self._merge_songs(conn, gone, keep, actor, now)
+            return self._pushes(conn, keep["id"])
 
     def _merge_cluster(
         self,
@@ -2273,25 +2766,71 @@ class Library:
                 marks = ",".join("?" * len(chunk))
                 for row in conn.execute(
                     f"""SELECT s.id, ps.rating, COALESCE(ps.favorite, 0) AS favorite,
-                        COALESCE(ps.in_library, 0) AS in_library
+                        COALESCE(ps.in_library, 0) AS in_library, COALESCE(ps.blocked, 0) AS blocked,
+                        s.title_id, s.version_kind, s.version_label
                         FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
                         WHERE s.id IN ({marks})""",
                     (pid, *chunk),
                 ):
                     details[row["id"]] = row
             tags = self._tags_by_song(conn, pid, details)
+            versions = self._version_counts(conn, pid, details)
         found: dict[str, dict[str, Any]] = {}
         for uri, song_id in songs.items():
             row = details.get(song_id)
             if row is not None:
+                title_id, count, title_rating = versions.get(row["id"], (row["title_id"], 1, None))
                 found[uri] = {
                     "song_id": row["id"],
                     "rating": row["rating"],
                     "favorite": bool(row["favorite"]),
                     "in_library": bool(row["in_library"]),
                     "tags": tags.get(row["id"], []),
+                    "title_id": title_id,
+                    "version_kind": row["version_kind"],
+                    "version_label": row["version_label"],
+                    "versions": count,
+                    "title_rating": title_rating,
+                    "blocked": bool(row["blocked"]),
                 }
         return found
+
+    def _version_counts(
+        self, conn: sqlite3.Connection, pid: int, details: dict[int, Any]
+    ) -> dict[int, tuple[int | None, int, int | None]]:
+        """Per song: its title in the profile's view, how many versions of it are in the library, the title's rating."""
+        level = self.grouping_for(pid)
+        moved = self._titles_for(conn, pid)
+        titles = {
+            song_id: moved.get(song_id, row["title_id"])
+            for song_id, row in details.items()
+            if moved.get(song_id, row["title_id"]) is not None
+        }
+        wanted = sorted({title for title in titles.values() if title is not None and title > 0})
+        members: dict[int, int] = {}
+        ratings: dict[int, int | None] = {}
+        for chunk in _chunks(wanted):
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"""SELECT s.id, s.title_id, s.version_kind FROM songs s
+                    JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ? AND ps.in_library = 1
+                    WHERE s.title_id IN ({marks})""",
+                (pid, *chunk),
+            ):
+                title = moved.get(row["id"], row["title_id"])
+                if title == row["title_id"] and groups_at(row["version_kind"], level):
+                    members[title] = members.get(title, 0) + 1
+            for row in conn.execute(
+                f"SELECT title_id, rating FROM profile_titles WHERE profile_id = ? AND title_id IN ({marks})",
+                (pid, *chunk),
+            ):
+                ratings[row["title_id"]] = row["rating"]
+        result: dict[int, tuple[int | None, int, int | None]] = {}
+        for song_id, title in titles.items():
+            joins = groups_at(details[song_id]["version_kind"], level)
+            count = members.get(title, 1) if joins and title > 0 else 1
+            result[song_id] = (title, max(count, 1), ratings.get(title) if title > 0 else None)
+        return result
 
     # -------------------------------------------------------------- rating mode
 

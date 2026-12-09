@@ -160,6 +160,16 @@ class RotationEngine:
             session.profile_id,
         )
 
+    async def replace_item(self, queue_id: str, old: str, new: str) -> None:
+        """A queue item of Rotation was swapped for another version: the new one is Rotation's too."""
+        async with self._lock(queue_id):
+            session = self._sessions.get(queue_id)
+            if session is None or old not in session.auto_items:
+                return
+            session.auto_items = [new if item == old else item for item in session.auto_items]
+            await self._save(session)
+        self._changed(queue_id)
+
     def _changed(self, queue_id: str) -> None:
         if self._on_change is not None:
             self._on_change(queue_id)
