@@ -73,6 +73,50 @@ export interface RatingSettings {
   half_stars: boolean;
   /** Which versions of a song count as one title for the profile. */
   grouping?: Grouping;
+  /** Who leads the profile's library. */
+  library_mode?: LibraryMode;
+}
+
+/** Who leads a profile's library: Music Assistant, or Mixtape itself. */
+export type LibraryMode = "ma" | "mixtape";
+
+/** How an account is compared with a library Mixtape leads: take from it, both ways, or make it look like Mixtape. */
+export type SyncDirection = "read" | "both" | "mirror";
+
+/** What happens when a service drops a song: ask, remove it in Mixtape too, or put it back at the service. */
+export type OnRemoved = "report" | "remove" | "readd";
+
+/** An account of a profile and how it is compared; null is the default, `effective_…` what applies. */
+export interface SyncAccount {
+  id: string;
+  provider: string;
+  name: string;
+  songs: number;
+  direction: SyncDirection | null;
+  effective_direction: SyncDirection;
+  on_removed: OnRemoved | null;
+  effective_on_removed: OnRemoved;
+}
+
+/** Who leads a profile's library, what switching would move, and its accounts. */
+export interface LibraryModeState {
+  mode: LibraryMode;
+  can_switch: boolean;
+  /** Songs in the library now. */
+  songs: number;
+  /** Songs at the profile's accounts. */
+  at_accounts: number;
+  /** In Mixtape's library, not at the accounts. */
+  only_mixtape: number;
+  /** At the accounts, not in Mixtape's library. */
+  only_backend: number;
+  /** Songs of a kept Mixtape library that can be resumed. */
+  saved: number;
+  /** Former songs from an old library or a kept Mixtape library. */
+  old: number;
+  /** Changes Music Assistant did not take, after all tries. */
+  failed_pushes: number;
+  accounts: SyncAccount[];
 }
 
 /** Which versions of a song form one title: none, only edits and remasters, or all of them. */
@@ -476,6 +520,8 @@ export interface FormerSong {
   tags: number[];
   added_at: number | null;
   removed_at: number | null;
+  /** Why it left the library, when not by hand: an old library, a kept Mixtape library, or a service. */
+  removed_reason?: "old_library" | "mixtape_library" | "account" | null;
   plays: number;
   last_played: number | null;
 }

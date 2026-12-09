@@ -11,10 +11,11 @@ import { getPrefs, onPrefs, setPref, type Prefs } from "./prefs";
 import "./follow";
 import "./former";
 import "./library-io";
+import "./library-mode";
 import type { OpenQuestionsDetail } from "./library-io";
 import "./open-items";
 import "./tags";
-import type { AutoExport, Grouping, Hass, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
+import type { AutoExport, Grouping, Hass, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot } from "./types";
 
 /** The parts of the library area that fold open. */
 type LibraryPart = "import" | "export" | "auto" | "open";
@@ -47,6 +48,8 @@ export class MixtapeSettings extends LitElement {
   /** The open questions shown only for one import, e.g. "import:12"; empty for all. */
   @state() private _openOrigin = "";
   @state() private _auto: AutoExport | null = null;
+  /** Former songs from an old library or a kept Mixtape library, as the library mode last told. */
+  @state() private _libraryOld = 0;
   private _autoLoaded = false;
   private _stopPrefs?: () => void;
   private _profilesFor: string | null = null;
@@ -259,7 +262,7 @@ export class MixtapeSettings extends LitElement {
       <div class="group">
         <h3>${t("former")}</h3>
         <p class="sub">${t("former_hint")}</p>
-        <cloudless-mixtape-former .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-former>
+        <cloudless-mixtape-former .hass=${this.hass} .snapshot=${this.snapshot} .old=${this._libraryOld}></cloudless-mixtape-former>
       </div>
       ${admin ? this._renderToken(t) : nothing} ${admin ? this._renderAdmin(t) : nothing}
     `;
@@ -292,6 +295,11 @@ export class MixtapeSettings extends LitElement {
     const auto = this._auto;
     return html`<div class="group library">
       <h3>${t("lib_heading")}</h3>
+      <cloudless-mixtape-library-mode
+        .hass=${this.hass}
+        .snapshot=${this.snapshot}
+        @mx-library-mode=${(event: CustomEvent<LibraryModeState>) => (this._libraryOld = event.detail.old)}
+      ></cloudless-mixtape-library-mode>
       ${this._libraryEntry("import", "upload", t("lib_import"), t("lib_import_hint"))}
       <cloudless-mixtape-fold
         .open=${!!this._shown.import}

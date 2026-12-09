@@ -11,7 +11,7 @@ import { controls } from "./styles";
 import type { Hass, MediaItem, OpenItem, OpenItemData, OpenSong, RatingSettings } from "./types";
 import { fmtTime } from "./util";
 
-type Answer = "merge" | "apart" | "later" | "ignore" | "theirs" | "ours" | "add" | "done";
+type Answer = "merge" | "apart" | "later" | "ignore" | "theirs" | "ours" | "add" | "done" | "remove" | "keep" | "readd";
 
 const DONE: Record<Answer, Key> = {
   merge: "open_merged",
@@ -22,14 +22,20 @@ const DONE: Record<Answer, Key> = {
   ours: "open_kept_ours",
   add: "open_added",
   done: "open_done",
+  remove: "open_removed",
+  keep: "open_kept",
+  readd: "open_readded",
 };
+
+/** Songs a service dropped come from the sync too, but get a group of their own. */
+const ACCOUNT_GROUP = "account";
 
 /** Questions shown per origin before "Show more". */
 const PAGE = 20;
 
-/** A group of questions from one origin: the sync, or one import. */
+/** A group of questions from one origin: the sync, one import, or what the services dropped. */
 interface Group {
-  origin: string;
+  key: string;
   items: OpenItem[];
 }
 
@@ -251,32 +257,34 @@ export class MixtapeOpenItems extends LitElement {
     if (!shown.length) return html`${filter}<p class="sub mx-fade-in">${t("open_items_none")}</p>`;
     const groups: Group[] = [];
     for (const item of shown) {
-      const group = groups.find((entry) => entry.origin === item.origin);
+      const key = item.kind === "account_removed" ? ACCOUNT_GROUP : item.origin;
+      const group = groups.find((entry) => entry.key === key);
       if (group) group.items.push(item);
-      else groups.push({ origin: item.origin, items: [item] });
+      else groups.push({ key, items: [item] });
     }
     // Labels only help when there is more than one origin; a filter names its own
-    const labelled = !this.origin && (groups.length > 1 || groups[0].origin.startsWith("import:"));
+    const labelled = !this.origin && (groups.length > 1 || groups[0].key !== "sync");
     return html`${filter}
     ${groups.map((group) => {
-      const limit = this._limit[group.origin] ?? PAGE;
+      const limit = this._limit[group.key] ?? PAGE;
       const rest = group.items.length - limit;
-      return html`${labelled ? html`<div class="origin"><span>${this._originName(t, group.origin, group.items)}</span></div>` : nothing}
+      return html`${labelled ? html`<div class="origin"><span>${this._originName(t, group.key, group.items)}</span></div>` : nothing}
       ${repeat(
         group.items.slice(0, limit),
         (item) => item.id,
         (item, index) => this._renderItem(t, item, index),
       )}
       ${rest > 0
-        ? html`<button class="pill quiet more" @click=${() => (this._limit = { ...this._limit, [group.origin]: limit + PAGE * 2 })}>
+        ? html`<button class="pill quiet more" @click=${() => (this._limit = { ...this._limit, [group.key]: limit + PAGE * 2 })}>
             ${t("open_more", { n: rest.toLocaleString(this.hass?.language) })}
           </button>`
         : nothing}`;
     })}`;
   }
 
-  /** "Import of 3 December" or "Sync". */
+  /** "Import of 3 December", "From your services" or "Sync". */
   private _originName(t: Translate, origin: string, items: OpenItem[]): string {
+    if (origin === ACCOUNT_GROUP) return t("open_from_accounts");
     if (!origin.startsWith("import:")) return t("open_from_sync");
     const at = Math.min(...items.map((item) => item.created_at).filter(Boolean));
     const date = Number.isFinite(at)
@@ -342,6 +350,17 @@ export class MixtapeOpenItems extends LitElement {
             ${button("add", "open_add_go", "primary", "libAdd", !item.song?.uri)} ${button("done", "open_not_wanted")} ${putOff}
           </div>`;
         break;
+      case "account_removed": {
+        // The service dropped the song; Mixtape still has it in the library
+        const service = typeof item.data.name === "string" && item.data.name ? item.data.name : t("open_account_service");
+        body = html`${head("open_account_removed")} ${this._renderSong(t, item.song)}
+          <p class="sub">${t("open_account_removed_text", { name: service })}</p>
+          <div class="chips">
+            ${button("remove", "open_remove", "", "libRemove", !item.song)} ${button("keep", "open_keep", "primary")}
+            ${button("readd", "open_readd", "", "libAdd", !item.song || !item.data.account)} ${putOff} ${ignore}
+          </div>`;
+        break;
+      }
       default: {
         // Merging or keeping apart needs both songs; a question about a song that is gone can only go
         const gap = Math.round(Math.abs(item.data?.gap ?? 0));

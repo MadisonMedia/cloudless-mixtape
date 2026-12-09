@@ -16,7 +16,9 @@ import { fmtTime } from "./util";
 const PAGE = 50;
 const SEARCH_DELAY = 350;
 const SORTS = ["removed", "added", "rating", "plays", "title"] as const;
-const FILTERS = ["all", "removed", "never"] as const;
+const FILTERS = ["all", "removed", "never", "old_library", "mixtape_library"] as const;
+/** Filters for songs that left with a change of who leads the library: shown only when there are such songs. */
+const CATEGORIES: readonly Filter[] = ["old_library", "mixtape_library"];
 /** "Removed more than …" for emptying the bin, in days; 0 is everything in the list. */
 const PURGE_DAYS = [30, 182, 365, 0] as const;
 
@@ -26,6 +28,8 @@ type Filter = (typeof FILTERS)[number];
 export class MixtapeFormer extends LitElement {
   @property({ attribute: false }) hass?: Hass;
   @property({ attribute: false }) snapshot: Snapshot | null = null;
+  /** How many songs left with a change of who leads the library. */
+  @property({ type: Number }) old = 0;
 
   @state() private _sort: Sort = "removed";
   @state() private _filter: Filter = "all";
@@ -205,9 +209,9 @@ export class MixtapeFormer extends LitElement {
   }
 
   override updated(): void {
-    // Another profile, another list
+    // Another profile, another list; so after a change of who leads the library
     const profile = this.snapshot?.profile;
-    const stamp = profile ? String(profile.id) : "";
+    const stamp = profile ? `${profile.id}|${this.snapshot?.settings?.library_mode ?? ""}` : "";
     if (this.hass && stamp !== this._profileStamp) {
       this._profileStamp = stamp;
       this._reload();
@@ -267,7 +271,7 @@ export class MixtapeFormer extends LitElement {
           @input=${(event: Event) => this._search((event.target as HTMLInputElement).value)}
         />
         <div class="segmented" role="group" aria-label=${t("former_filter")}>
-          ${FILTERS.map(
+          ${FILTERS.filter((filter) => !CATEGORIES.includes(filter) || this.old > 0 || this._filter === filter).map(
             (filter) =>
               html`<button class=${this._filter === filter ? "on" : ""} aria-pressed=${this._filter === filter ? "true" : "false"} @click=${() => this._set({ _filter: filter })}>
                 ${t(`former_filter_${filter}` as Key)}
@@ -343,6 +347,7 @@ export class MixtapeFormer extends LitElement {
     const parts: string[] = [];
     if (song.added_at) parts.push(t("former_added", { date: date(song.added_at) }));
     parts.push(song.removed_at ? t("former_removed", { date: date(song.removed_at) }) : t("former_never"));
+    if (song.removed_reason) parts.push(t(`former_reason_${song.removed_reason}` as Key));
     parts.push(t(song.plays === 1 ? "former_play" : "former_plays", { n: song.plays.toLocaleString(this.hass?.language) }));
     return parts.join(" · ");
   }
