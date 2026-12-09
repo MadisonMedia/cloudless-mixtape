@@ -92,12 +92,23 @@ VERSION_LIVE = "live"
 VERSION_ACOUSTIC = "acoustic"
 VERSION_INSTRUMENTAL = "instrumental"
 VERSION_DEMO = "demo"
+VERSION_LANGUAGE = "language"  # sung in another language
+VERSION_OTHER = "other"  # a version marker Mixtape does not know
 
 # The same performance in another form: grouped from the "edits" level on
 EDIT_KINDS = frozenset({VERSION_REMASTER, VERSION_EDIT})
 # Other recordings of the same song by the same artist: grouped only at the "all" level
 OTHER_KINDS = frozenset(
-    {VERSION_EXTENDED, VERSION_REMIX, VERSION_LIVE, VERSION_ACOUSTIC, VERSION_INSTRUMENTAL, VERSION_DEMO}
+    {
+        VERSION_EXTENDED,
+        VERSION_REMIX,
+        VERSION_LIVE,
+        VERSION_ACOUSTIC,
+        VERSION_INSTRUMENTAL,
+        VERSION_DEMO,
+        VERSION_LANGUAGE,
+        VERSION_OTHER,
+    }
 )
 
 # Checked in this order; the first that matches names the kind
@@ -105,6 +116,12 @@ _VERSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (kind, re.compile(pattern, re.IGNORECASE))
     for kind, pattern in (
         (VERSION_INSTRUMENTAL, r"\binstrumental\b|\bkaraoke\b"),
+        (
+            VERSION_LANGUAGE,
+            r"\b(?:english|spanish|german|deutsche|french|italian|portuguese|japanese|korean|polish|dutch)"
+            r" (?:version|edit)\b|\bversion (?:française|francaise|española|espanola|italiana)\b"
+            r"|\ben (?:español|espanol|français|francais)\b|\bauf deutsch\b",
+        ),
         (VERSION_ACOUSTIC, r"\bacoustic\b|\bakusti(?:k|sch)\b|\bunplugged\b|\bpiano version\b"),
         (VERSION_LIVE, r"\blive\b|\bsessions?\b|\bin concert\b|\bkonzert\b"),
         (VERSION_DEMO, r"\bdemo\b|demo\b|\bvoice memo\b|\brough mix\b|\bwork ?tape\b"),
@@ -153,7 +170,7 @@ def parse_version(title: str, version: str = "") -> tuple[str, str, str]:
     kind = version_kind(label) if label else None
     if label and kind is None and not _NEUTRAL.match(label):
         # A version field the patterns do not know still marks another version of the song
-        kind = VERSION_REMIX if re.search(r"\bmix\b", label, re.IGNORECASE) else None
+        kind = VERSION_OTHER
 
     base = title
 
@@ -189,3 +206,41 @@ def groups_at(kind: str, level: str) -> bool:
     if level == "edits":
         return kind == VERSION_ORIGINAL or kind in EDIT_KINDS
     return True
+
+
+# Titles so common that two songs of one artist share them without being one song
+_GENERIC_TITLES = frozenset(
+    {
+        "intro",
+        "outro",
+        "interlude",
+        "skit",
+        "prelude",
+        "reprise",
+        "untitled",
+        "hidden track",
+        "bonus track",
+        "instrumental",
+        "acapella",
+        "a cappella",
+        "medley",
+        "overture",
+    }
+)
+
+
+def title_group(
+    title: str, version: str, artists: str | list[str] | tuple[str, ...], album: str = ""
+) -> tuple[str, str, str, str]:
+    """Where a recording belongs: (artist key, title key, version kind, version label).
+
+    Versions of one song share the first artist and the title without version markers. A remix
+    names the remixer as a further artist, so only the first one counts. Titles like "Intro"
+    only join within one album.
+    """
+    base, kind, label = parse_version(title, version)
+    names = [artists] if isinstance(artists, str) else list(artists)
+    first = artist_key(names[:1]) if names else ""
+    if base in _GENERIC_TITLES or not base:
+        base = f"{base}|{album_key(album)}"
+    return first, base, kind, label

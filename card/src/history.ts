@@ -468,6 +468,7 @@ export class MixtapeHistory extends LitElement {
   private _what(t: Translate, entry: Change): string {
     if (entry.kind === "undo") return t("undo_entry", { n: entry.label || "0" });
     if (entry.kind === "setting") return t("kind_setting");
+    if (entry.kind === "link" && entry.subject === "songs") return t("same_recordings", { n: entry.new?.merged ?? 0 });
     if (entry.kind === "purge") return t("purge_entry", { n: entry.new?.songs ?? entry.new?.deleted ?? entry.parts ?? 0 });
     if (entry.kind === "library" && entry.subject.startsWith("profile:")) {
       return entry.new?.copied_from !== undefined ? t("library_copied", { name: entry.label }) : t("kind_library");
@@ -496,6 +497,7 @@ export class MixtapeHistory extends LitElement {
       case "playlist":
         return t("playlist_added", { n: (now.uris ?? []).length });
       case "link":
+        if (entry.subject === "songs") return t("same_recordings_detail");
         return t("linked_with", { title: old.label ?? "" });
       case "profile":
         if (entry.subject.startsWith("user:")) return t("user_assigned");

@@ -432,7 +432,12 @@ class MixtapeManager:
                     linked += sum(result.linked for result in results)
                     await self._async_push([push for result in results for push in result.pushes])
                 gone = await self.hass.async_add_executor_job(self.library.finish_sync, run)
-                _LOGGER.debug("Library compared: %s new, %s linked again, %s gone", created, linked, gone)
+                # Titles for songs that have none, then one song for one recording
+                await self.hass.async_add_executor_job(self.library.assign_titles)
+                merged = await self.hass.async_add_executor_job(self.library.merge_same_recordings)
+                _LOGGER.debug(
+                    "Library compared: %s new, %s linked again, %s gone, %s merged", created, linked, gone, merged
+                )
                 self.last_error = None
                 return True
             except (BackendError, MAConnectionError, MAAuthError, MAError) as err:

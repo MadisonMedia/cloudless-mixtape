@@ -77,5 +77,11 @@ class PlayTracker:
         song_id = self._library.song_for_uri(listen.uri)
         if song_id is not None:
             self._library.add_play(
-                song_id, listen.started, player, listen.seconds, listen.completed, profile=listen.profile
+                song_id,
+                listen.started,
+                player,
+                listen.seconds,
+                listen.completed,
+                profile=listen.profile,
+                uri=listen.uri,
             )

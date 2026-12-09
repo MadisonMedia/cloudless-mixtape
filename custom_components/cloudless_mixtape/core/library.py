@@ -37,7 +37,16 @@ from .models import (
     LibraryStats,
     UpsertResult,
 )
-from .normalize import album_key, artist_key, artists_compatible, normalize_isrc, search_words, title_key
+from .normalize import (
+    VERSION_ORIGINAL,
+    album_key,
+    artist_key,
+    artists_compatible,
+    normalize_isrc,
+    search_words,
+    title_group,
+    title_key,
+)
 
 SETTING_RATING_MODE = "rating_mode"
 SETTING_FAVORITE_THRESHOLD = "favorite_threshold"
@@ -84,6 +93,12 @@ _UNSTABLE_PROVIDERS = {"library", "builtin", "database"}
 
 _SYNC = Actor(origin=ORIGIN_SYNC)
 
+_SAME_LENGTH = 2  # seconds two releases of one recording may differ
+RULE_DIFFERENT_RECORDING = "different_recording"
+RULE_SAME_RECORDING = "same_recording"
+RULE_OWN_TITLE = "own_title"
+RULE_JOIN_TITLE = "join_title"
+
 # Whether the backend entry `b` is in a library of {profile}: through one of its accounts, or, when
 # it names no account, as the main profile's (bound as :main)
 _OWNED_BY = """(
@@ -102,6 +117,7 @@ class Library:
         self.backend = backend
         self._clock = clock
         self._main: int | None = None
+        self._merge_parent: int | None = None  # the change entry merges of one run belong to
 
     # ------------------------------------------------------------------ settings
 
@@ -1003,6 +1019,7 @@ class Library:
             "INSERT OR IGNORE INTO identifiers (kind, value, song_id) VALUES (?, ?, ?)",
             [(kind, value, song_id) for kind, value in identifiers],
         )
+        self._place_in_title(conn, song_id, track.title, track.version, track.artists, track.album, now)
         song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
 
         # Whose libraries the entry is in: the owners of its accounts, the main profile if it names none
@@ -1081,6 +1098,125 @@ class Library:
         # Other entries of the same song follow
         result.pushes.extend(self._pushes(conn, song_id, exclude=item_id))
         return result
+
+    # -------------------------------------------------------------------- titles
+
+    def _place_in_title(
+        self,
+        conn: sqlite3.Connection,
+        song_id: int,
+        title: str,
+        version: str,
+        artists: list[str],
+        album: str,
+        now: int,
+    ) -> int:
+        """Find or make the title a song is a version of, and note which version it is. Returns the title."""
+        akey, base, kind, label = title_group(title, version, artists, album)
+        row = conn.execute("SELECT id, name FROM titles WHERE artist_key = ? AND base_key = ?", (akey, base)).fetchone()
+        if row is None:
+            title_id = int(
+                conn.execute(
+                    "INSERT INTO titles (artist_key, base_key, name, created_at) VALUES (?, ?, ?, ?)",
+                    (akey, base, title, now),
+                ).lastrowid
+            )
+        else:
+            title_id = int(row["id"])
+            if kind == VERSION_ORIGINAL and row["name"] != title:
+                # The original names the title
+                conn.execute("UPDATE titles SET name = ? WHERE id = ?", (title, title_id))
+        conn.execute(
+            "UPDATE songs SET title_id = ?, version_kind = ?, version_label = ?, version_base = ? WHERE id = ?",
+            (title_id, kind, label, base, song_id),
+        )
+        return title_id
+
+    def assign_titles(self, everything: bool = False) -> int:
+        """Give every song without one its title, or all songs anew. Returns how many were placed.
+
+        Titles left without songs go.
+        """
+        now = int(self._clock())
+        with self.db.transaction() as conn:
+            where = "" if everything else "WHERE title_id IS NULL OR version_base = ''"
+            rows = conn.execute(f"SELECT id, title, version, artists, album FROM songs {where}").fetchall()
+            for row in rows:
+                self._place_in_title(
+                    conn, row["id"], row["title"], row["version"], json.loads(row["artists"]), row["album"], now
+                )
+            conn.execute("DELETE FROM titles WHERE NOT EXISTS (SELECT 1 FROM songs WHERE songs.title_id = titles.id)")
+            return len(rows)
+
+    def merge_same_recordings(self, actor: Actor | None = None) -> int:
+        """Join songs that are one recording on different releases, e.g. the single and the album.
+
+        Two songs of the backend's library count as one recording when they are the same version of
+        the same title and their lengths differ by two seconds at most, unless somebody said they are
+        not. Returns how many songs went.
+        """
+        actor = actor or Actor(origin=ORIGIN_SYSTEM)
+        now = int(self._clock())
+        merged = 0
+        with self.db.transaction() as conn:
+            group = self._log(conn, actor, CHANGE_LINK, "songs", "", None, None, pid=self.main_profile)
+            self._merge_parent = group
+            apart = {
+                frozenset((row["song_id"], row["other_id"]))
+                for row in conn.execute(
+                    "SELECT song_id, other_id FROM match_rules WHERE kind = ? AND other_id IS NOT NULL",
+                    (RULE_DIFFERENT_RECORDING,),
+                )
+            }
+            rows = conn.execute(
+                """SELECT s.*, (SELECT COUNT(*) FROM plays p WHERE p.song_id = s.id) AS play_count,
+                   (SELECT COUNT(*) FROM profile_songs ps WHERE ps.song_id = s.id
+                    AND (ps.rating IS NOT NULL OR ps.favorite = 1)) AS known
+                   FROM songs s WHERE s.in_library = 1 AND s.title_id IS NOT NULL AND s.duration > 0
+                   ORDER BY s.title_id, s.version_kind, lower(s.version_label), s.duration, s.id"""
+            ).fetchall()
+            groups: dict[tuple[int, str, str], list[sqlite3.Row]] = {}
+            for row in rows:
+                groups.setdefault((row["title_id"], row["version_kind"], row["version_label"].casefold()), []).append(
+                    row
+                )
+            for members in groups.values():
+                cluster: list[sqlite3.Row] = []
+                for row in [*members, None]:
+                    if row is not None and cluster and row["duration"] - cluster[0]["duration"] <= _SAME_LENGTH:
+                        cluster.append(row)
+                        continue
+                    if len(cluster) > 1:
+                        merged += self._merge_cluster(conn, cluster, apart, actor, now)
+                    cluster = [row] if row is not None else []
+            self._merge_parent = None
+            if merged:
+                conn.execute(
+                    "UPDATE changes SET label = ?, new = ? WHERE id = ?",
+                    (str(merged), json.dumps({"merged": merged}), group),
+                )
+            else:
+                conn.execute("DELETE FROM changes WHERE id = ?", (group,))
+        return merged
+
+    def _merge_cluster(
+        self,
+        conn: sqlite3.Connection,
+        cluster: list[sqlite3.Row],
+        apart: set[frozenset[int]],
+        actor: Actor,
+        now: int,
+    ) -> int:
+        """Merge one group of songs into the one that knows most. Returns how many went."""
+        keep = max(cluster, key=lambda row: (row["known"], row["play_count"], -row["id"]))
+        merged = 0
+        for row in cluster:
+            if row["id"] == keep["id"] or frozenset((row["id"], keep["id"])) in apart:
+                continue
+            target = conn.execute("SELECT * FROM songs WHERE id = ?", (keep["id"],)).fetchone()
+            self._merge_songs(conn, row, target, actor, now)
+            merged += 1
+        return merged
 
     def _take_accounts(self, conn: sqlite3.Connection, accounts: list[str], now: int) -> set[int]:
         """Note the accounts an entry names. Returns the profiles whose libraries the entry is in."""
@@ -1312,31 +1448,44 @@ class Library:
                 raise ValueError("Only a song outside the library can be linked")
             if not target["in_library"]:
                 raise ValueError("Songs can only be linked to one in the library")
-            for row in conn.execute("SELECT * FROM profile_songs WHERE song_id = ?", (song_id,)).fetchall():
-                self._merge_profile_song(conn, row["profile_id"], dict(row), target_id, now)
-            released, released_source = target["released"], target["released_source"]
-            if not released and source["released"]:
-                released, released_source = source["released"], source["released_source"]
-            conn.execute(
-                "UPDATE songs SET released = ?, released_source = ?, updated_at = ? WHERE id = ?",
-                (released, released_source, now, target_id),
-            )
-            for table in ("identifiers", "plays", "backend_items"):
-                conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
-            conn.execute("UPDATE OR IGNORE song_tags SET song_id = ? WHERE song_id = ?", (target_id, song_id))
-            # The history of the song that goes is the history of the one that stays
-            conn.execute("UPDATE changes SET subject = ? WHERE subject = ?", (f"song:{target_id}", f"song:{song_id}"))
-            self._log(
-                conn,
-                actor,
-                CHANGE_LINK,
-                f"song:{target_id}",
-                _song_label(target),
-                {"song_id": song_id, "label": _song_label(source)},
-                {"song_id": target_id},
-            )
-            conn.execute("DELETE FROM songs WHERE id = ?", (song_id,))
+            self._merge_songs(conn, source, target, actor, now)
             return self._pushes(conn, target_id)
+
+    def _merge_songs(
+        self, conn: sqlite3.Connection, source: sqlite3.Row, target: sqlite3.Row, actor: Actor, now: int
+    ) -> None:
+        """Make one song of two: everything the source has moves to the target, then the source goes."""
+        song_id, target_id = source["id"], target["id"]
+        for row in conn.execute("SELECT * FROM profile_songs WHERE song_id = ?", (song_id,)).fetchall():
+            self._merge_profile_song(conn, row["profile_id"], dict(row), target_id, now)
+        released, released_source = target["released"], target["released_source"]
+        if not released and source["released"]:
+            released, released_source = source["released"], source["released_source"]
+        conn.execute(
+            "UPDATE songs SET released = ?, released_source = ?, updated_at = ? WHERE id = ?",
+            (released, released_source, now, target_id),
+        )
+        for table in ("identifiers", "plays", "backend_items"):
+            conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
+        for table in ("song_tags", "album_songs", "song_artists"):
+            conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
+        conn.execute("UPDATE match_rules SET song_id = ? WHERE song_id = ?", (target_id, song_id))
+        conn.execute("UPDATE match_rules SET other_id = ? WHERE other_id = ?", (target_id, song_id))
+        conn.execute("DELETE FROM match_rules WHERE song_id = other_id")
+        conn.execute("UPDATE profile_titles SET preferred_song = ? WHERE preferred_song = ?", (target_id, song_id))
+        # The history of the song that goes is the history of the one that stays
+        conn.execute("UPDATE changes SET subject = ? WHERE subject = ?", (f"song:{target_id}", f"song:{song_id}"))
+        self._log(
+            conn,
+            actor,
+            CHANGE_LINK,
+            f"song:{target_id}",
+            _song_label(target),
+            {"song_id": song_id, "label": _song_label(source)},
+            {"song_id": target_id},
+            self._merge_parent,
+        )
+        conn.execute("DELETE FROM songs WHERE id = ?", (song_id,))
 
     def _merge_profile_song(
         self, conn: sqlite3.Connection, pid: int, source: dict[str, Any], target_id: int, now: int
@@ -2954,12 +3103,14 @@ class Library:
         completed: bool,
         origin: str = "live",
         profile: int | None = None,
+        uri: str | None = None,
     ) -> None:
+        """Note a listen; `uri` is the entry it played through, so a recording split later keeps its plays apart."""
         with self.db.transaction() as conn:
             conn.execute(
-                """INSERT INTO plays (song_id, played_at, player, seconds, completed, origin, profile_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (song_id, int(played_at), player, int(seconds), int(completed), origin, self._pid(profile)),
+                """INSERT INTO plays (song_id, played_at, player, seconds, completed, origin, profile_id, uri)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (song_id, int(played_at), player, int(seconds), int(completed), origin, self._pid(profile), uri),
             )
 
 

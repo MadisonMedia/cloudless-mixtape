@@ -85,6 +85,9 @@ def test_isrc() -> None:
         ("Song (2011)", "", "original"),
         ("Song", "Re-Edit", "remix"),
         ("Cover Girl", "Twisted Dee's Edit", "remix"),
+        ("Schweine", "English Version", "language"),
+        ("Livin' la Vida Loca", "Spanish Version", "language"),
+        ("Song", "DVD Version amended", "other"),
     ],
 )
 def test_version_kind_of_a_recording(title: str, version: str, kind: str) -> None:
