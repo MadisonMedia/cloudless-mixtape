@@ -266,3 +266,34 @@ class LibrarySources:
             "nowhere": len(nowhere),
             "missing": {p: len(songs) for p, songs in missing.items()},
         }
+
+    def not_playable(self: Library, profile: int | None, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Of songs found outside the services, those the profile cannot play: unknown, or known but unavailable.
+
+        Known songs carry their song id, so the card can show what the library knows about them.
+        """
+        from .normalize import artist_key, normalize_isrc, title_key
+
+        pid = self._pid(profile)
+        kept = []
+        with self.db.lock:
+            conn = self.db.conn
+            for result in results:
+                song_id = None
+                for isrc in result.get("isrcs") or []:
+                    row = conn.execute(
+                        "SELECT song_id FROM identifiers WHERE kind = 'isrc' AND value = ?", (normalize_isrc(isrc),)
+                    ).fetchone()
+                    if row is not None:
+                        song_id = int(row["song_id"])
+                        break
+                if song_id is None:
+                    row = conn.execute(
+                        "SELECT id FROM songs WHERE title_key = ? AND artist_key = ? ORDER BY in_library DESC LIMIT 1",
+                        (title_key(result["title"]), artist_key(result["artists"])),
+                    ).fetchone()
+                    song_id = int(row["id"]) if row is not None else None
+                if song_id is not None and self._source_map(conn, pid, [song_id])[song_id][0] is not None:
+                    continue
+                kept.append({**result, "song_id": song_id})
+        return kept

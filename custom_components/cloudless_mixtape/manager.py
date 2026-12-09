@@ -15,6 +15,7 @@ import re
 import shutil
 import time
 from typing import Any
+from urllib.parse import quote
 import uuid
 import zipfile
 
@@ -104,11 +105,13 @@ from .ma.backend import (
     split_uri,
 )
 from .ma.client import MAAuthError, MAClient, MAConnectionError, MAError
+from .musicbrainz import MusicBrainz, MusicBrainzError
 
 _LOGGER = logging.getLogger(__name__)
 
 UNAVAILABLE_SHOWN = 6 * 3600  # how long the queue shows a song Rotation passed over
 CATALOG_RESULTS = 10  # results looked at per catalog search
+SEARCH_ELSEWHERE_MIN = 3  # characters before MusicBrainz is asked
 
 RECONNECT_MIN = 5
 RECONNECT_MAX = 300
@@ -211,6 +214,7 @@ class MixtapeManager:
         self.last_error: str | None = None
         self._sync_lock = asyncio.Lock()
         self._push_lock = asyncio.Lock()
+        self._musicbrainz: MusicBrainz | None = None
         self._sync_handle: asyncio.TimerHandle | None = None
         self._unsub_interval: Any = None
         self._unsub_playlists: Any = None
@@ -1573,6 +1577,22 @@ class MixtapeManager:
             with contextlib.suppress(MixtapeError):
                 songs.append(await self._async_own_song(uri))
         return songs
+
+    async def async_search_elsewhere(self, query: str, limit: int, profile: int | None = None) -> list[dict[str, Any]]:
+        """The third step of the search: songs from MusicBrainz that none of the profile's services can play."""
+        if len(query.strip()) < SEARCH_ELSEWHERE_MIN:
+            return []
+        if self._musicbrainz is None:
+            self._musicbrainz = MusicBrainz(async_get_clientsession(self.hass), self.frontend_version)
+        try:
+            found = await self._musicbrainz.search(query.strip(), limit)
+        except MusicBrainzError as err:
+            raise MixtapeError("search_failed", str(err)) from err
+        results = await self.hass.async_add_executor_job(self.library.not_playable, profile, found)
+        for result in results:
+            words = " ".join([*result["artists"][:1], result["title"]])
+            result["youtube"] = f"https://music.youtube.com/search?q={quote(words)}"
+        return results
 
     async def async_search(self, query: str, limit: int, profile: int | None = None) -> dict[str, Any]:
         """Search the library and the providers."""

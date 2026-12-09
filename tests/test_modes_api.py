@@ -167,3 +167,44 @@ async def test_playlists_once_mixtape_leads(
     assert (await send(hass, ws, "playlists/change", playlist_id=int(own["item_id"]), remove_positions=[0]))["success"]
     await manager._async_playlist_round()
     assert fake_ma.playlists["1"] == ["library://track/2"]
+
+
+MB_ANSWER = {
+    "recordings": [
+        {
+            "id": "mb-1",
+            "title": "Heroes",
+            "length": 371000,
+            "artist-credit": [{"name": "David Bowie"}],
+            "releases": [{"title": "Heroes", "date": "1977-09-23"}],
+            "first-release-date": "1977-09-23",
+        },
+        {"id": "mb-2", "title": "Heroes", "artist-credit": [{"name": "David Bowie"}]},
+        {
+            "id": "mb-3",
+            "title": "Warszawa",
+            "length": 380000,
+            "artist-credit": [{"name": "David Bowie"}],
+            "isrcs": ["GBAYK7700099"],
+            "first-release-date": "1977",
+        },
+    ]
+}
+
+
+async def test_search_elsewhere_shows_what_cannot_play(
+    hass: HomeAssistant, manager, hass_ws_client, aioclient_mock
+) -> None:
+    from custom_components.cloudless_mixtape.musicbrainz import SEARCH_URL, MusicBrainz
+
+    aioclient_mock.get(SEARCH_URL, json=MB_ANSWER)
+    session = aioclient_mock.create_session(hass.loop)
+    manager._musicbrainz = MusicBrainz(session, "1.0")
+    ws = await hass_ws_client(hass)
+    result = (await send(hass, ws, "library/search_elsewhere", query="bowie"))["result"]
+    # Heroes plays from the library; Warszawa nobody has
+    assert [(r["title"], r["year"], r["duration"], r["song_id"]) for r in result] == [("Warszawa", 1977, 380, None)]
+    assert result[0]["youtube"].startswith("https://music.youtube.com/search?q=David%20Bowie%20Warszawa")
+    assert aioclient_mock.mock_calls[0][3]["User-Agent"].startswith("CloudlessMixtape/")
+    assert (await send(hass, ws, "library/search_elsewhere", query="bo"))["result"] == []
+    await session.close()

@@ -624,6 +624,20 @@ async def ws_library_search(hass: HomeAssistant, connection: Any, msg: dict[str,
 
 @_command(
     {
+        vol.Required("type"): f"{DOMAIN}/library/search_elsewhere",
+        vol.Required("query"): vol.All(str, vol.Length(max=200)),
+        vol.Optional("limit", default=15): vol.All(int, vol.Range(min=1, max=50)),
+    }
+)
+async def ws_library_search_elsewhere(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Songs none of the profile's services can play, from MusicBrainz, to know they exist."""
+    return await manager.async_search_elsewhere(msg["query"], msg["limit"], _pid(msg))
+
+
+@_command(
+    {
         vol.Required("type"): f"{DOMAIN}/library/open",
         vol.Required("media_type"): vol.In(["album", "artist", "playlist", "tag"]),
         vol.Required("item_id"): str,
@@ -1325,6 +1339,7 @@ async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, An
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
     for command in (
+        ws_library_search_elsewhere,
         ws_playlists_change,
         ws_playlists_delete,
         ws_sources,
