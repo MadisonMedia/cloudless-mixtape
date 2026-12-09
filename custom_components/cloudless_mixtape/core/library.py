@@ -32,6 +32,7 @@ from .models import (
     SOURCE_IMPORT,
     SOURCE_SEEN,
     Actor,
+    BackendAlbum,
     BackendTrack,
     Candidate,
     FavoritePush,
@@ -1043,6 +1044,7 @@ class Library:
             [(kind, value, song_id) for kind, value in identifiers],
         )
         self._place_in_title(conn, song_id, track.title, track.version, track.artists, track.album, now)
+        self._take_artists(conn, song_id, track)
         song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
 
         # Whose libraries the entry is in: the owners of its accounts, the main profile if it names none
@@ -1112,6 +1114,10 @@ class Library:
                 run if push_here or (stale and theirs != seen) else None,
                 run,
             ),
+        )
+        conn.execute(
+            "UPDATE backend_items SET album_item = ? WHERE backend = ? AND item_id = ?",
+            (track.album_item, self.backend, item_id),
         )
         conn.execute("DELETE FROM item_accounts WHERE backend = ? AND item_id = ?", (self.backend, item_id))
         conn.executemany(
@@ -1714,6 +1720,68 @@ class Library:
             self._merge_songs(conn, row, target, actor, now)
             merged += 1
         return merged
+
+    def _take_artists(self, conn: sqlite3.Connection, song_id: int, track: BackendTrack) -> None:
+        """The artists of a song as entries of their own, with their MusicBrainz id where the backend knows it."""
+        items = track.artist_items or [(name, None, None) for name in track.artists]
+        if not items:
+            return
+        conn.execute("DELETE FROM song_artists WHERE song_id = ?", (song_id,))
+        for position, (name, item_id, mbid) in enumerate(items):
+            key = artist_key([name])
+            if not key:
+                continue
+            conn.execute(
+                """INSERT INTO artists (name, artist_key, mbid, item_id) VALUES (?, ?, ?, ?)
+                   ON CONFLICT (artist_key) DO UPDATE SET name = excluded.name,
+                   mbid = COALESCE(excluded.mbid, artists.mbid), item_id = COALESCE(excluded.item_id, artists.item_id)""",
+                (name, key, mbid, item_id),
+            )
+            artist = conn.execute("SELECT id FROM artists WHERE artist_key = ?", (key,)).fetchone()
+            conn.execute(
+                "INSERT OR IGNORE INTO song_artists (song_id, artist_id, position) VALUES (?, ?, ?)",
+                (song_id, artist["id"], position),
+            )
+
+    def upsert_albums(self, albums: Iterable[BackendAlbum]) -> int:
+        """Take over the backend's albums with barcode, MusicBrainz id, year, label and cover. Returns how many."""
+        count = 0
+        with self.db.transaction() as conn:
+            for album in albums:
+                akey, artists = album_key(album.title), artist_key(album.artists)
+                conn.execute(
+                    """INSERT INTO albums (title, artist, album_key, artist_key, barcode, mbid, released, label, image,
+                       item_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT (album_key, artist_key) DO UPDATE SET title = excluded.title,
+                       artist = excluded.artist, barcode = COALESCE(excluded.barcode, albums.barcode),
+                       mbid = COALESCE(excluded.mbid, albums.mbid), released = COALESCE(albums.released, excluded.released),
+                       label = COALESCE(excluded.label, albums.label), image = COALESCE(excluded.image, albums.image),
+                       item_id = excluded.item_id""",
+                    (
+                        album.title,
+                        ", ".join(album.artists),
+                        akey,
+                        artists,
+                        album.barcode,
+                        album.mbid,
+                        str(album.year) if album.year else None,
+                        album.label,
+                        album.image,
+                        album.item_id,
+                    ),
+                )
+                count += 1
+        return count
+
+    def link_album_songs(self) -> None:
+        """Which songs are on which album, from the album entries the backend names for its tracks."""
+        with self.db.transaction() as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO album_songs (album_id, song_id)
+                   SELECT DISTINCT a.id, b.song_id FROM backend_items b JOIN albums a ON a.item_id = b.album_item
+                   WHERE b.backend = ? AND b.present = 1 AND b.album_item IS NOT NULL""",
+                (self.backend,),
+            )
 
     def _take_accounts(self, conn: sqlite3.Connection, accounts: list[str], now: int) -> set[int]:
         """Note the accounts an entry names. Returns the profiles whose libraries the entry is in."""

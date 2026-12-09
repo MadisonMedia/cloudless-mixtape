@@ -373,6 +373,7 @@ CREATE TABLE artists (
     artist_key TEXT NOT NULL,
     mbid TEXT,
     image TEXT,
+    item_id TEXT,                            -- the backend's library entry
     UNIQUE (artist_key)
 );
 CREATE TABLE song_artists (
@@ -388,6 +389,9 @@ ALTER TABLE albums ADD COLUMN mbid TEXT;
 ALTER TABLE albums ADD COLUMN released TEXT;
 ALTER TABLE albums ADD COLUMN label TEXT;
 ALTER TABLE albums ADD COLUMN image TEXT;
+ALTER TABLE albums ADD COLUMN item_id TEXT;  -- the backend's library entry
+CREATE INDEX albums_item ON albums (item_id);
+ALTER TABLE backend_items ADD COLUMN album_item TEXT;  -- the album entry the track is on
 CREATE TABLE album_songs (
     album_id INTEGER NOT NULL REFERENCES albums (id) ON DELETE CASCADE,
     song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,

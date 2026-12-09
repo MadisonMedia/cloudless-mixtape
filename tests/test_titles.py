@@ -119,3 +119,49 @@ def test_a_rule_keeps_two_recordings_apart(library: Library) -> None:
             (library.main_profile, RULE_DIFFERENT_RECORDING, results[0].song_id, results[1].song_id),
         )
     assert library.merge_same_recordings() == 0
+
+
+def test_artists_and_albums_are_kept(library: Library) -> None:
+    from custom_components.cloudless_mixtape.core.models import BackendAlbum
+    from custom_components.cloudless_mixtape.ma.backend import parse_album
+
+    results = sync(
+        library,
+        [
+            track(
+                "1",
+                "Stimme",
+                album="I",
+                artists=["Felix Jaehn", "Eloy de Jong"],
+                artist_items=[("Felix Jaehn", "7", "mbid-felix"), ("Eloy de Jong", "8", None)],
+                album_item="42",
+            )
+        ],
+    )
+    rows = library.db.conn.execute(
+        """SELECT a.name, a.mbid FROM song_artists sa JOIN artists a ON a.id = sa.artist_id
+           WHERE sa.song_id = ? ORDER BY sa.position""",
+        (results[0].song_id,),
+    ).fetchall()
+    assert [(row["name"], row["mbid"]) for row in rows] == [("Felix Jaehn", "mbid-felix"), ("Eloy de Jong", None)]
+
+    album = parse_album(
+        {
+            "item_id": "42",
+            "provider": "library",
+            "media_type": "album",
+            "name": "I",
+            "year": 2018,
+            "artists": [{"name": "Felix Jaehn"}],
+            "external_ids": [["barcode", "00602445472826"]],
+            "metadata": {"label": "Virgin"},
+        }
+    )
+    assert album == BackendAlbum("42", "I", ["Felix Jaehn"], 2018, "00602445472826", None, "Virgin", None)
+    assert library.upsert_albums([album]) == 1
+    library.link_album_songs()
+    linked = library.db.conn.execute(
+        "SELECT a.barcode, a.label, a.released FROM album_songs s JOIN albums a ON a.id = s.album_id WHERE s.song_id = ?",
+        (results[0].song_id,),
+    ).fetchone()
+    assert tuple(linked) == ("00602445472826", "Virgin", "2018")

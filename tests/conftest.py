@@ -97,6 +97,7 @@ class FakeMusicAssistant:
         self.queues: dict[str, dict[str, Any]] = {}
         self.queue_items: dict[str, list[dict[str, Any]]] = {}
         self.answers: dict[str, Any] = {}  # canned results for other commands
+        self.albums: dict[str, dict[str, Any]] = {}  # library albums by item id
         self.tokens: list[dict[str, Any]] = []  # what auth/tokens answers
         self.users: list[dict[str, Any]] = [{"user_id": "admin1", "username": "matt", "role": "admin"}]
         self.sleep: dict[str, float] = {}
@@ -245,6 +246,9 @@ class FakeClient:
         self.server.commands.append((command, args))
         if command == "music/tracks/library_items":
             items = list(self.server.tracks.values())
+            return items[args["offset"] : args["offset"] + args["limit"]]
+        if command == "music/albums/library_items" and command not in self.server.answers:
+            items = list(self.server.albums.values())
             return items[args["offset"] : args["offset"] + args["limit"]]
         if command == "music/favorites/add_item":
             self.server.tracks[args["item"].rsplit("/", 1)[1]]["favorite"] = True

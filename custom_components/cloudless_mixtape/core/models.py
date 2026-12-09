@@ -57,6 +57,23 @@ class BackendTrack:
     image: str | None = None  # a cover a browser can load
     # The accounts at music services whose libraries hold this track (backend names, e.g. apple_music--ZokzVbbi)
     accounts: list[str] = field(default_factory=list)
+    album_item: str | None = None  # the backend's library entry of the album
+    # (name, backend library entry, MusicBrainz id) of each artist, in order
+    artist_items: list[tuple[str, str | None, str | None]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class BackendAlbum:
+    """An album of the backend's library."""
+
+    item_id: str
+    title: str
+    artists: list[str] = field(default_factory=list)
+    year: int | None = None
+    barcode: str | None = None
+    mbid: str | None = None  # MusicBrainz release group, else release
+    label: str | None = None
+    image: str | None = None
 
 
 @dataclass(slots=True)

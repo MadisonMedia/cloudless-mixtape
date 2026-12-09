@@ -10,7 +10,7 @@ import re
 from typing import Any
 
 from ..core.backend import BackendError
-from ..core.models import MEDIA_TYPES, BackendTrack, MediaEntry, QueueEntry, QueueInfo
+from ..core.models import MEDIA_TYPES, BackendAlbum, BackendTrack, MediaEntry, QueueEntry, QueueInfo
 from .client import MAAuthError, MAClient, MAConnectionError, MAError
 
 PAGE_SIZE = 500
@@ -32,6 +32,7 @@ IMAGE_ID = re.compile(r"[0-9a-f]{64}")
 
 _ISRC = "isrc"
 _MB_RECORDING = "musicbrainz_recordingid"
+_MB_ARTIST = "musicbrainz_artistid"
 
 BUILTIN_PROVIDER = "builtin"  # Music Assistant's own provider, the one that can create playlists
 _LOCAL_PROVIDERS = {"library", BUILTIN_PROVIDER}
@@ -67,6 +68,19 @@ class MusicAssistantBackend:
             tracks = [track for track in map(parse_track, page) if track is not None]
             if tracks:
                 yield tracks
+            if len(page) < PAGE_SIZE:
+                return
+            offset += PAGE_SIZE
+
+    async def library_albums(self) -> AsyncIterator[list[BackendAlbum]]:
+        """All library albums, page by page, with barcode and label."""
+        offset = 0
+        while True:
+            page = await self._command("music/albums/library_items", limit=PAGE_SIZE, offset=offset, summary=False)
+            page = page or []
+            albums = [album for album in map(parse_album, page) if album is not None]
+            if albums:
+                yield albums
             if len(page) < PAGE_SIZE:
                 return
             offset += PAGE_SIZE
@@ -582,7 +596,49 @@ def parse_track(data: Any, library_only: bool = True) -> BackendTrack | None:
         or _first_image(data)
         or (_image(album.get("image")) or _first_image(album) if isinstance(album, dict) else None),
         accounts=accounts if in_library else [],
+        album_item=str(album["item_id"])
+        if isinstance(album, dict) and album.get("item_id") and album.get("provider") == "library"
+        else None,
+        artist_items=[
+            (
+                str(artist["name"]),
+                str(artist["item_id"]) if artist.get("item_id") and artist.get("provider") == "library" else None,
+                _external(artist, _MB_ARTIST),
+            )
+            for artist in data.get("artists") or []
+            if isinstance(artist, dict) and artist.get("name")
+        ],
     )
+
+
+def parse_album(data: Any) -> BackendAlbum | None:
+    """Read an album of Music Assistant's library. None if it is not one."""
+    if not isinstance(data, dict) or data.get("media_type", "album") != "album" or data.get("provider") != "library":
+        return None
+    item_id, name = str(data.get("item_id") or ""), data.get("name") or ""
+    if not item_id or not name:
+        return None
+    metadata = data.get("metadata") or {}
+    year = data.get("year")
+    label = metadata.get("label") if isinstance(metadata, dict) else None
+    return BackendAlbum(
+        item_id=item_id,
+        title=name,
+        artists=[a["name"] for a in data.get("artists") or [] if isinstance(a, dict) and a.get("name")],
+        year=int(year) if isinstance(year, int) and year > 0 else None,
+        barcode=_external(data, "barcode"),
+        mbid=_external(data, "musicbrainz_releasegroupid") or _external(data, "musicbrainz_albumid"),
+        label=str(label) if label else None,
+        image=_image(data.get("image")) or _first_image(data),
+    )
+
+
+def _external(item: Any, kind: str) -> str | None:
+    """The first external id of a kind, e.g. a barcode or a MusicBrainz id."""
+    for entry in (item.get("external_ids") if isinstance(item, dict) else None) or []:
+        if isinstance(entry, (list, tuple)) and len(entry) == 2 and entry[0] == kind and entry[1]:
+            return str(entry[1])
+    return None
 
 
 def _genres(value: Any) -> list[str]:

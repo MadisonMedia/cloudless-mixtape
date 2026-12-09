@@ -437,6 +437,7 @@ class MixtapeManager:
                 await self.hass.async_add_executor_job(self.library.assign_titles)
                 merged = await self.hass.async_add_executor_job(self.library.merge_same_recordings)
                 await self._async_refresh_open_items()
+                await self._async_sync_albums(backend)
                 _LOGGER.debug(
                     "Library compared: %s new, %s linked again, %s gone, %s merged", created, linked, gone, merged
                 )
@@ -454,6 +455,15 @@ class MixtapeManager:
             finally:
                 self.syncing = False
                 await self._async_refresh_stats()
+
+    async def _async_sync_albums(self, backend: MusicAssistantBackend) -> None:
+        """Albums with barcode and label, and which songs are on them. Nice to have: a failure stops nothing."""
+        try:
+            async for albums in backend.library_albums():
+                await self.hass.async_add_executor_job(self.library.upsert_albums, albums)
+            await self.hass.async_add_executor_job(self.library.link_album_songs)
+        except (BackendError, MAConnectionError, MAAuthError, MAError) as err:
+            _LOGGER.debug("Could not compare the albums: %s", err)
 
     async def _async_push(self, pushes: list[FavoritePush]) -> None:
         """Tell Music Assistant about favorites that changed on our side."""
