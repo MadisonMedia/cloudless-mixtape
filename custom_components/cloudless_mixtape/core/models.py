@@ -55,6 +55,8 @@ class BackendTrack:
     added_at: int | None = None  # unix seconds
     released: str | None = None  # "YYYY-MM-DD", "YYYY-MM" or "YYYY"
     image: str | None = None  # a cover a browser can load
+    # The accounts at music services whose libraries hold this track (backend names, e.g. apple_music--ZokzVbbi)
+    accounts: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

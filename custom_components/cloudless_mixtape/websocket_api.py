@@ -828,6 +828,26 @@ async def ws_profiles_player_default(
     return None
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/accounts"})
+async def ws_accounts(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The accounts at music services and whose libraries they are."""
+    return await manager.async_accounts()
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/accounts/assign",
+        vol.Required("account"): str,
+        vol.Required("target"): vol.Any(None, int),
+    },
+    admin=True,
+)
+async def ws_accounts_assign(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Give an account to a profile; none gives it back to the main profile."""
+    await manager.async_assign_account(msg["account"], msg["target"], msg["_actor"])
+    return None
+
+
 _FILTERS = {
     vol.Optional("user_id"): str,
     vol.Optional("origin"): str,
@@ -978,6 +998,8 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_profiles_delete,
         ws_profiles_copy_library,
         ws_profiles_player_default,
+        ws_accounts,
+        ws_accounts_assign,
         ws_changes,
         ws_change_parts,
         ws_changes_undo,

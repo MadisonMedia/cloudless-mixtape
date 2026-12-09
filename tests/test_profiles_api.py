@@ -385,3 +385,49 @@ async def test_the_history_and_taking_back(
     assert (await send(hass, other, "changes/days"))["result"] == {"days": 365}
     assert (await send(hass, other, "changes/days", days=30))["success"] is False
     assert (await send(hass, admin, "changes/days", days=30))["result"] == {"days": 30}
+
+
+async def test_accounts_belong_to_profiles(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    fake_ma: FakeMusicAssistant,
+    hass_ws_client,
+    hass_admin_user,
+    hass_read_only_user,
+    hass_read_only_access_token,
+) -> None:
+    def held_by(track: dict, account: str) -> dict:
+        domain = account.split("--")[0]
+        track["provider_mappings"] = [
+            {"item_id": track["item_id"], "provider_domain": domain, "provider_instance": account, "in_library": True}
+        ]
+        return track
+
+    fake_ma.add(held_by(ma_track(1, "Heroes", ["David Bowie"]), "apple_music--matt"))
+    fake_ma.add(held_by(ma_track(2, "Hers", ["Someone"]), "spotify--anna"))
+    fake_ma.answers["providers"] = [
+        {"instance_id": "apple_music--matt", "name": "Apple Music", "type": "music"},
+        {"instance_id": "spotify--anna", "name": "Spotify Anna", "type": "music"},
+        {"instance_id": "lrclib", "name": "LRCLIB", "type": "metadata"},
+    ]
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+    manager = entry.runtime_data
+    admin = await hass_ws_client(hass)
+    other = await hass_ws_client(hass, hass_read_only_access_token)
+
+    accounts = (await send(hass, admin, "accounts"))["result"]
+    assert [(a["id"], a["name"], a["profile_id"], a["songs"]) for a in accounts] == [
+        ("apple_music--matt", "Apple Music", manager.main_profile, 1),
+        ("spotify--anna", "Spotify Anna", manager.main_profile, 1),
+    ]
+    # The other person gets a profile on first use; only an admin hands out accounts
+    await send(hass, other, "profile")
+    anna = await manager.async_profile_for_user(hass_read_only_user)
+    assert (await send(hass, other, "accounts/assign", account="spotify--anna", target=anna))["success"] is False
+    assert (await send(hass, admin, "accounts/assign", account="spotify--anna", target=anna))["success"] is True
+    assert manager.library.accounts_of(anna) == ["spotify--anna"]
+    assert (await send(hass, admin, "accounts/assign", account="nope", target=None))["error"][
+        "code"
+    ] == "unknown_account"
+    assert await hass.config_entries.async_unload(entry.entry_id)

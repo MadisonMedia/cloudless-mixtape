@@ -1205,9 +1205,15 @@ class MixtapeManager:
                 lambda: self.library.own_items(media_type, profile, search, favorite, limit, offset)
             )
             return {"items": items, "offset": offset, "more": len(items) >= limit}
+        accounts = await self.hass.async_add_executor_job(self._main_accounts_if_shared)
         try:
             entries = await self._browse_backend().browse(
-                media_type, search=(search or "").strip() or None, favorite=favorite or None, limit=limit, offset=offset
+                media_type,
+                search=(search or "").strip() or None,
+                favorite=favorite or None,
+                limit=limit,
+                offset=offset,
+                accounts=accounts,
             )
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
@@ -1368,6 +1374,40 @@ class MixtapeManager:
 
     def _is_main_profile(self, profile: int | None) -> bool:
         return profile in (None, self.main_profile)
+
+    def _main_accounts_if_shared(self) -> list[str] | None:
+        """The main profile's accounts, when the backend also holds accounts of others; else None for all."""
+        accounts = self.library.accounts()
+        if all(entry["profile_id"] == self.main_profile for entry in accounts):
+            return None
+        return [entry["id"] for entry in accounts if entry["profile_id"] == self.main_profile] or None
+
+    # ------------------------------------------------------------------ accounts
+
+    async def async_accounts(self) -> list[dict[str, Any]]:
+        """The accounts at music services, with the name Music Assistant gives them and their owner."""
+        if self.backend is not None:
+            try:
+                names = await self.backend.account_names()
+            except (BackendError, MAConnectionError, MAError) as err:
+                _LOGGER.debug("Could not read the account names: %s", err)
+            else:
+                await self.hass.async_add_executor_job(self.library.name_accounts, names)
+        accounts = await self.hass.async_add_executor_job(self.library.accounts)
+        profiles = {entry["id"]: entry["name"] for entry in self.profiles}
+        return [{**entry, "profile_name": profiles.get(entry["profile_id"], "")} for entry in accounts]
+
+    async def async_assign_account(self, account: str, profile: int | None, actor: Actor) -> None:
+        """Give an account to a profile; None gives it to the main profile. The libraries follow."""
+        if profile is not None and self.find_profile(profile) is None:
+            raise MixtapeError("unknown_profile")
+        try:
+            changed = await self.hass.async_add_executor_job(self.library.assign_account, account, profile, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_account") from err
+        if changed:
+            await self._async_refresh_stats()
+            async_dispatcher_send(self.hass, self.signal)
 
     async def async_add_to_library(self, uri: str, actor: Actor | None = None) -> str | None:
         """Take an item into a library. Returns its library URI, if the backend tells it.

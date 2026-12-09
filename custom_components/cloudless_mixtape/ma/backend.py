@@ -109,15 +109,34 @@ class MusicAssistantBackend:
         await self._command("player_queues/transfer", source_queue_id=source_id, target_queue_id=target_id)
 
     async def browse(
-        self, media_type: str, *, search: str | None, favorite: bool | None, limit: int, offset: int
+        self,
+        media_type: str,
+        *,
+        search: str | None,
+        favorite: bool | None,
+        limit: int,
+        offset: int,
+        accounts: list[str] | None = None,
     ) -> list[MediaEntry]:
+        """A page of the library; with `accounts`, only what those accounts hold."""
         args: dict[str, Any] = {"limit": limit, "offset": offset, "order_by": "sort_name"}
         if search:
             args["search"] = search
         if favorite:
             args["favorite"] = True
+        if accounts:
+            args["provider"] = accounts
         found = await self._command(f"music/{media_type}s/library_items", **args)
         return [entry for entry in map(parse_media, found or []) if entry is not None]
+
+    async def account_names(self) -> dict[str, str]:
+        """How Music Assistant calls its accounts at music services, by their id."""
+        found = await self._command("providers") or []
+        return {
+            str(entry["instance_id"]): str(entry.get("name") or "")
+            for entry in found
+            if isinstance(entry, dict) and entry.get("instance_id") and entry.get("type") == "music"
+        }
 
     async def search(self, query: str, limit: int) -> dict[str, list[MediaEntry]]:
         found = await self._command("music/search", search_query=query, media_types=list(MEDIA_TYPES), limit=limit)
@@ -529,6 +548,14 @@ def parse_track(data: Any, library_only: bool = True) -> BackendTrack | None:
     ]
     if not in_library and data.get("provider"):
         provider_ids.insert(0, (str(data["provider"]).split("--")[0], own_id))
+    # Each provider mapping says whether the track is in that account's library
+    accounts = sorted(
+        {
+            str(mapping["provider_instance"])
+            for mapping in data.get("provider_mappings") or []
+            if isinstance(mapping, dict) and mapping.get("in_library") and mapping.get("provider_instance")
+        }
+    )
 
     released = _date(metadata.get("release_date"))
     if released is None and isinstance(album, dict) and album.get("year"):
@@ -554,6 +581,7 @@ def parse_track(data: Any, library_only: bool = True) -> BackendTrack | None:
         image=_image(data.get("image"))
         or _first_image(data)
         or (_image(album.get("image")) or _first_image(album) if isinstance(album, dict) else None),
+        accounts=accounts if in_library else [],
     )
 
 

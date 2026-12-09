@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -296,6 +296,125 @@ CREATE TABLE artist_releases (
 CREATE INDEX artist_releases_seen ON artist_releases (first_seen);
 """
 
+# The library, stage 1: accounts, titles with versions, albums and artists, open questions.
+# - An account is one login at a music service as the backend knows it, e.g. an Apple Music
+#   account in Music Assistant. It belongs to a profile; its library is that profile's.
+# - A song is one recording (a version). Versions of the same song by the same artist share a
+#   title; which versions join a title is up to each profile (grouping level and rules).
+# Titles, version kinds and accounts are filled in by Mixtape after the migration.
+_SCHEMA_V9 = """
+CREATE TABLE accounts (
+    id TEXT PRIMARY KEY,                     -- the backend's name, e.g. apple_music--ZokzVbbi
+    provider TEXT NOT NULL DEFAULT '',       -- apple_music, spotify, filesystem_local, ...
+    name TEXT NOT NULL DEFAULT '',
+    profile_id INTEGER REFERENCES profiles (id) ON DELETE SET NULL,  -- whose it is, NULL: the main profile
+    shared INTEGER NOT NULL DEFAULT 0,       -- others may play from it
+    seen_at INTEGER NOT NULL
+);
+
+-- In which accounts' libraries a backend entry is
+CREATE TABLE item_accounts (
+    backend TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    account TEXT NOT NULL,
+    PRIMARY KEY (backend, item_id, account),
+    FOREIGN KEY (backend, item_id) REFERENCES backend_items (backend, item_id) ON DELETE CASCADE
+);
+CREATE INDEX item_accounts_account ON item_accounts (account);
+
+-- A library entry that came from an account leaves with it; one a person added in Mixtape stays
+ALTER TABLE profile_songs ADD COLUMN via_account INTEGER NOT NULL DEFAULT 0;
+UPDATE profile_songs SET via_account = 1
+    WHERE in_library = 1 AND profile_id = (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'main_profile');
+ALTER TABLE profile_songs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;  -- "do not play"
+
+CREATE TABLE titles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    artist_key TEXT NOT NULL,
+    base_key TEXT NOT NULL,                  -- the title without version markers
+    name TEXT NOT NULL DEFAULT '',           -- shown when the versions disagree
+    work TEXT,                               -- MusicBrainz work, later
+    created_at INTEGER NOT NULL,
+    UNIQUE (artist_key, base_key)
+);
+ALTER TABLE songs ADD COLUMN title_id INTEGER REFERENCES titles (id) ON DELETE SET NULL;
+ALTER TABLE songs ADD COLUMN version_kind TEXT NOT NULL DEFAULT 'original';
+ALTER TABLE songs ADD COLUMN version_label TEXT NOT NULL DEFAULT '';
+ALTER TABLE songs ADD COLUMN version_base TEXT NOT NULL DEFAULT '';
+CREATE INDEX songs_title ON songs (title_id);
+
+-- What a profile knows about a title as a whole: the rating its versions inherit, the version it prefers
+CREATE TABLE profile_titles (
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    title_id INTEGER NOT NULL REFERENCES titles (id) ON DELETE CASCADE,
+    rating INTEGER,
+    rating_at INTEGER,
+    preferred_song INTEGER REFERENCES songs (id) ON DELETE SET NULL,
+    always_preferred INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, title_id)
+);
+
+-- A profile's own decisions, stronger than anything Mixtape finds by itself:
+-- own_title: the song is a title of its own; join_title: the song belongs to other_id's title;
+-- same_recording / different_recording: two songs are, or are not, one recording.
+CREATE TABLE match_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    other_id INTEGER REFERENCES songs (id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX match_rules_profile ON match_rules (profile_id, song_id);
+
+CREATE TABLE artists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    artist_key TEXT NOT NULL,
+    mbid TEXT,
+    image TEXT,
+    UNIQUE (artist_key)
+);
+CREATE TABLE song_artists (
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    artist_id INTEGER NOT NULL REFERENCES artists (id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (song_id, artist_id)
+);
+CREATE INDEX song_artists_artist ON song_artists (artist_id);
+
+ALTER TABLE albums ADD COLUMN barcode TEXT;
+ALTER TABLE albums ADD COLUMN mbid TEXT;
+ALTER TABLE albums ADD COLUMN released TEXT;
+ALTER TABLE albums ADD COLUMN label TEXT;
+ALTER TABLE albums ADD COLUMN image TEXT;
+CREATE TABLE album_songs (
+    album_id INTEGER NOT NULL REFERENCES albums (id) ON DELETE CASCADE,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    PRIMARY KEY (album_id, song_id)
+);
+CREATE INDEX album_songs_song ON album_songs (song_id);
+
+-- Which entry a play went through, so a recording split later keeps its plays apart
+ALTER TABLE plays ADD COLUMN uri TEXT;
+
+-- Questions for a person: probable duplicates and versions, unsure matches, later import conflicts
+CREATE TABLE open_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    profile_id INTEGER REFERENCES profiles (id) ON DELETE CASCADE,  -- NULL: everybody's
+    kind TEXT NOT NULL,                      -- same_recording, version, ...
+    origin TEXT NOT NULL DEFAULT 'sync',     -- sync, import:<id>, ...
+    song_id INTEGER REFERENCES songs (id) ON DELETE CASCADE,
+    other_id INTEGER REFERENCES songs (id) ON DELETE CASCADE,
+    data TEXT NOT NULL DEFAULT '{}',         -- JSON
+    state TEXT NOT NULL DEFAULT 'open',      -- open, later, ignored, done
+    created_at INTEGER NOT NULL,
+    UNIQUE (kind, song_id, other_id)
+);
+CREATE INDEX open_items_state ON open_items (state, kind);
+"""
+
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -305,6 +424,7 @@ _MIGRATIONS: dict[int, str] = {
     6: _SCHEMA_V6,
     7: _SCHEMA_V7,
     8: _SCHEMA_V8,
+    9: _SCHEMA_V9,
 }
 
 

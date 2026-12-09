@@ -84,6 +84,15 @@ _UNSTABLE_PROVIDERS = {"library", "builtin", "database"}
 
 _SYNC = Actor(origin=ORIGIN_SYNC)
 
+# Whether the backend entry `b` is in a library of {profile}: through one of its accounts, or, when
+# it names no account, as the main profile's (bound as :main)
+_OWNED_BY = """(
+    (NOT EXISTS (SELECT 1 FROM item_accounts ia WHERE ia.backend = b.backend AND ia.item_id = b.item_id)
+     AND {profile} = :main)
+    OR EXISTS (SELECT 1 FROM item_accounts ia JOIN accounts a ON a.id = ia.account
+               WHERE ia.backend = b.backend AND ia.item_id = b.item_id AND COALESCE(a.profile_id, :main) = {profile})
+)"""
+
 
 class Library:
     """The songs Mixtape knows, in and outside the backend's library, and the profiles that use them."""
@@ -334,6 +343,93 @@ class Library:
         """Write a change that happened outside the library, e.g. at the backend. Returns its entry."""
         with self.db.transaction() as conn:
             return self._log(conn, actor, kind, subject, label, old, new, parent)
+
+    # ------------------------------------------------------------------ accounts
+
+    def accounts(self) -> list[dict[str, Any]]:
+        """The accounts at music services the backend has shown, with their owner and size."""
+        main = self.main_profile
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """SELECT a.*, (SELECT COUNT(DISTINCT b.song_id) FROM item_accounts ia
+                       JOIN backend_items b ON b.backend = ia.backend AND b.item_id = ia.item_id
+                       WHERE ia.account = a.id AND b.present = 1) AS songs
+                   FROM accounts a ORDER BY a.provider, a.name, a.id"""
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "provider": row["provider"],
+                "name": row["name"],
+                "profile_id": row["profile_id"] if row["profile_id"] is not None else main,
+                "shared": bool(row["shared"]),
+                "songs": row["songs"],
+                "seen_at": row["seen_at"],
+            }
+            for row in rows
+        ]
+
+    def name_accounts(self, names: dict[str, str]) -> None:
+        """Remember how the backend calls its accounts."""
+        with self.db.transaction() as conn:
+            conn.executemany(
+                "UPDATE accounts SET name = ? WHERE id = ? AND name != ?",
+                [(name, account, name) for account, name in names.items()],
+            )
+
+    def accounts_of(self, profile: int | None) -> list[str]:
+        """The accounts whose libraries are a profile's."""
+        pid = self._pid(profile)
+        main = self.main_profile
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT id FROM accounts WHERE COALESCE(profile_id, ?) = ? ORDER BY id", (main, pid)
+            ).fetchall()
+        return [row["id"] for row in rows]
+
+    def assign_account(self, account: str, profile: int | None, actor: Actor | None = None) -> bool:
+        """Give an account to a profile; None gives it back to the main profile. Returns whether that changed anything.
+
+        The libraries follow at once: the account's songs move to the new owner, ratings stay where they are.
+        """
+        actor = actor or Actor()
+        target = None if profile is None or profile == self.main_profile else self._pid(profile)
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account,)).fetchone()
+            if row is None:
+                raise KeyError(account)
+            if target is not None and conn.execute("SELECT 1 FROM profiles WHERE id = ?", (target,)).fetchone() is None:
+                raise KeyError(target)
+            if row["profile_id"] == target:
+                return False
+            conn.execute("UPDATE accounts SET profile_id = ? WHERE id = ?", (target, account))
+            self._rebuild_memberships(conn)
+            main = self.main_profile
+            self._log(
+                conn,
+                actor,
+                "account",
+                f"account:{account}",
+                row["name"] or account,
+                {"profile": row["profile_id"] if row["profile_id"] is not None else main},
+                {"profile": target if target is not None else main},
+                pid=self._pid(actor.profile_id),
+            )
+            return True
+
+    def _rebuild_memberships(self, conn: sqlite3.Connection) -> None:
+        """Bring every library that comes from accounts in line with who owns which account."""
+        now = int(self._clock())
+        conn.execute(
+            f"""INSERT INTO profile_songs (profile_id, song_id, in_library, via_account, added_at, added_source)
+                SELECT DISTINCT p.id, b.song_id, 1, 1, :now, :seen FROM backend_items b JOIN profiles p
+                WHERE b.present = 1 AND {_OWNED_BY.format(profile="p.id")}
+                ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, via_account = 1, removed_at = NULL,
+                added_at = COALESCE(profile_songs.added_at, excluded.added_at),
+                added_source = COALESCE(profile_songs.added_source, excluded.added_source)""",
+            {"now": now, "seen": SOURCE_SEEN, "main": self.main_profile},
+        )
+        self._refresh_in_library(conn)
 
     def _log(
         self,
@@ -909,43 +1005,55 @@ class Library:
         )
         song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
 
-        # The backend's library is the main profile's
-        state = self._state(conn, main, song_id)
-        added_at, added_source = state["added_at"], state["added_source"]
-        if added_at is None:
-            # The backend's own date is the best there is for a song seen for the first time
-            added_at = min(track.added_at, now) if track.added_at else now
-            added_source = SOURCE_BACKEND if track.added_at else SOURCE_SEEN
-        conn.execute(
-            """INSERT INTO profile_songs (profile_id, song_id, in_library, added_at, added_source)
-               VALUES (?, ?, 1, ?, ?)
-               ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, removed_at = NULL,
-               added_at = excluded.added_at, added_source = excluded.added_source""",
-            (main, song_id, added_at, added_source),
-        )
+        # Whose libraries the entry is in: the owners of its accounts, the main profile if it names none
+        owners = self._take_accounts(conn, track.accounts, now)
+        for pid in owners:
+            state = self._state(conn, pid, song_id)
+            added_at, added_source = state["added_at"], state["added_source"]
+            if added_at is None:
+                # The backend's own date is the best there is for a song seen for the first time
+                added_at = min(track.added_at, now) if track.added_at else now
+                added_source = SOURCE_BACKEND if track.added_at else SOURCE_SEEN
+            conn.execute(
+                """INSERT INTO profile_songs (profile_id, song_id, in_library, via_account, added_at, added_source)
+                   VALUES (?, ?, 1, 1, ?, ?)
+                   ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1, via_account = 1, removed_at = NULL,
+                   added_at = excluded.added_at, added_source = excluded.added_source""",
+                (pid, song_id, added_at, added_source),
+            )
 
-        # Favorites: who changed since the last look?
-        ours = bool(state["favorite"])
+        # Favorites: who changed since the last look? The backend keeps one favorite per entry. It is
+        # the main profile's when the main profile owns the entry, else that of its only owner.
+        fav_pid = main if main in owners else (next(iter(owners)) if len(owners) == 1 else None)
         theirs = bool(track.favorite)
         seen = None if item is None or item["favorite_seen"] is None else bool(item["favorite_seen"])
         push_here = False
         # A report from before we told the backend our favorite must not undo it
         stale = item is not None and item["push_run"] is not None and item["push_run"] >= run and seen is not None
-        if stale and theirs != seen:
-            seen_now = seen
-        elif seen is None:
-            # First look at this entry, e.g. after the backend was rebuilt: a favorite on either side counts
-            if theirs and not ours:
-                self._apply_favorite(conn, main, song, True, now, _SYNC, threshold)
-            push_here = ours and not theirs
-            seen_now = ours or theirs
-        elif theirs != seen:
-            if theirs != ours:
-                self._apply_favorite(conn, main, song, theirs, now, _SYNC, threshold)
+        if fav_pid is None:
             seen_now = theirs
         else:
-            push_here = ours != theirs
-            seen_now = ours
+            ours = bool(self._state(conn, fav_pid, song_id)["favorite"])
+            fav_threshold = threshold if fav_pid == main else self.threshold_for(fav_pid)
+            if stale and theirs != seen:
+                seen_now = seen
+            elif seen is None:
+                # First look at this entry, e.g. after the backend was rebuilt: a favorite on either side counts
+                if theirs and not ours:
+                    self._apply_favorite(conn, fav_pid, song, True, now, _SYNC, fav_threshold)
+                push_here = ours and not theirs
+                seen_now = ours or theirs
+            elif theirs != seen:
+                if theirs != ours:
+                    self._apply_favorite(conn, fav_pid, song, theirs, now, _SYNC, fav_threshold)
+                seen_now = theirs
+            else:
+                push_here = ours != theirs
+                seen_now = ours
+            # Only the main profile's hearts go back to the backend for now
+            if fav_pid != main:
+                push_here = False
+                seen_now = theirs
         if push_here:
             result.pushes.append(FavoritePush(item_id, ours))
 
@@ -965,9 +1073,30 @@ class Library:
                 run,
             ),
         )
+        conn.execute("DELETE FROM item_accounts WHERE backend = ? AND item_id = ?", (self.backend, item_id))
+        conn.executemany(
+            "INSERT INTO item_accounts (backend, item_id, account) VALUES (?, ?, ?)",
+            [(self.backend, item_id, account) for account in sorted(set(track.accounts))],
+        )
         # Other entries of the same song follow
         result.pushes.extend(self._pushes(conn, song_id, exclude=item_id))
         return result
+
+    def _take_accounts(self, conn: sqlite3.Connection, accounts: list[str], now: int) -> set[int]:
+        """Note the accounts an entry names. Returns the profiles whose libraries the entry is in."""
+        main = self.main_profile
+        if not accounts:
+            return {main}
+        owners: set[int] = set()
+        for account in sorted(set(accounts)):
+            conn.execute(
+                """INSERT INTO accounts (id, provider, seen_at) VALUES (?, ?, ?)
+                   ON CONFLICT (id) DO UPDATE SET seen_at = excluded.seen_at""",
+                (account, account.split("--")[0], now),
+            )
+            row = conn.execute("SELECT profile_id FROM accounts WHERE id = ?", (account,)).fetchone()
+            owners.add(row["profile_id"] if row["profile_id"] is not None else main)
+        return owners
 
     def _still_same(
         self, conn: sqlite3.Connection, song: sqlite3.Row, tkey: str, akey: str, identifiers: list[tuple[str, str]]
@@ -1011,14 +1140,20 @@ class Library:
         return candidates[0] if len(candidates) == 1 else None
 
     def _refresh_in_library(self, conn: sqlite3.Connection) -> None:
-        """Whether the backend has each song, and the main profile's library with it."""
+        """Whether the backend has each song, and every library that comes from an account with it.
+
+        A song leaves a profile's library when no present entry of an account of that profile holds it
+        any more. Songs a person put into a library in Mixtape stay.
+        """
         present = "EXISTS (SELECT 1 FROM backend_items b WHERE b.song_id = songs.id AND b.present = 1)"
         conn.execute(f"UPDATE songs SET in_library = {present} WHERE in_library != {present}")
         main = self.main_profile
         conn.execute(
-            """UPDATE profile_songs SET in_library = 0, removed_at = ?
-               WHERE profile_id = ? AND in_library = 1 AND song_id IN (SELECT id FROM songs WHERE in_library = 0)""",
-            (int(self._clock()), main),
+            f"""UPDATE profile_songs SET in_library = 0, via_account = 0, removed_at = :now
+                WHERE in_library = 1 AND via_account = 1 AND NOT EXISTS (
+                    SELECT 1 FROM backend_items b WHERE b.song_id = profile_songs.song_id AND b.present = 1
+                    AND {_OWNED_BY.format(profile="profile_songs.profile_id")})""",
+            {"now": int(self._clock()), "main": main},
         )
 
     # ------------------------------------------------------------------- ratings
@@ -1147,9 +1282,10 @@ class Library:
         """Backend entries of a song whose favorite differs from the main profile's. They count as told."""
         favorite = int(self._state(conn, self.main_profile, song_id)["favorite"])
         rows = conn.execute(
-            """SELECT item_id FROM backend_items
-               WHERE backend = ? AND song_id = ? AND present = 1 AND favorite_seen IS NOT NULL AND favorite_seen != ?""",
-            (self.backend, song_id, favorite),
+            f"""SELECT item_id FROM backend_items b
+                WHERE backend = :backend AND song_id = :song AND present = 1 AND favorite_seen IS NOT NULL
+                AND favorite_seen != :favorite AND {_OWNED_BY.format(profile=":main")}""",
+            {"backend": self.backend, "song": song_id, "favorite": favorite, "main": self.main_profile},
         ).fetchall()
         pushes = [FavoritePush(row["item_id"], bool(favorite)) for row in rows if row["item_id"] != exclude]
         run = int(self.get_setting(SETTING_SYNC_RUN, 0))
