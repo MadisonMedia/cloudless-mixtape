@@ -338,6 +338,20 @@ def build(
             }
             for row in conn.execute(f"SELECT * FROM match_rules WHERE profile_id IN ({marks}) ORDER BY id", pids)
         ]
+    corrections = []
+    for chunk in _chunks(song_list):
+        chunk_marks = ",".join("?" * len(chunk))
+        corrections += [
+            {
+                "item": f"s{row['song_id']}",
+                "field": row["field"],
+                "value": json.loads(row["value"]),
+                "at": iso(row["at"]),
+            }
+            for row in conn.execute(f"SELECT * FROM corrections WHERE song_id IN ({chunk_marks})", chunk)
+        ]
+    if corrections:
+        document["corrections"] = corrections
     if contents["settings"]:
         settings: dict[str, dict[str, Any]] = {}
         for row in conn.execute(

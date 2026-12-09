@@ -95,6 +95,20 @@ VERSION_DEMO = "demo"
 VERSION_LANGUAGE = "language"  # sung in another language
 VERSION_OTHER = "other"  # a version marker Mixtape does not know
 
+VERSION_KINDS = (
+    VERSION_ORIGINAL,
+    VERSION_REMASTER,
+    VERSION_EDIT,
+    VERSION_EXTENDED,
+    VERSION_REMIX,
+    VERSION_LIVE,
+    VERSION_ACOUSTIC,
+    VERSION_INSTRUMENTAL,
+    VERSION_DEMO,
+    VERSION_LANGUAGE,
+    VERSION_OTHER,
+)
+
 # The same performance in another form: grouped from the "edits" level on
 EDIT_KINDS = frozenset({VERSION_REMASTER, VERSION_EDIT})
 # Other recordings of the same song by the same artist: grouped only at the "all" level

@@ -15,7 +15,7 @@ import voluptuous as vol
 from .apps import AppError
 from .const import DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
-from .core.library import FORMER_ALL, FORMER_NEVER, FORMER_REMOVED, FORMER_SORT_REMOVED, FORMER_SORTS
+from .core.library import CORRECTABLE, FORMER_ALL, FORMER_NEVER, FORMER_REMOVED, FORMER_SORT_REMOVED, FORMER_SORTS
 from .core.models import ORIGIN_CARD, Actor
 from .core.readers import FORMATS as IMPORT_FORMATS
 from .manager import (
@@ -893,6 +893,19 @@ async def ws_title_change(hass: HomeAssistant, connection: Any, msg: dict[str, A
     return {"changed": await manager.async_title_change(msg["action"], msg["song_id"], msg["_actor"], **args)}
 
 
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/correct",
+        vol.Required("song_ids"): vol.All([int], vol.Length(min=1, max=2000)),
+        vol.Required("field"): vol.In(list(CORRECTABLE)),
+        vol.Required("value"): vol.Any(None, str, [str]),
+    }
+)
+async def ws_correct(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Correct title, artists, album, genres, year or version kind of songs for everybody; null resets to the source."""
+    return {"changed": await manager.async_correct(msg["song_ids"], msg["field"], msg["value"], msg["_actor"])}
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/title/choose", vol.Required("song_id"): int})
 async def ws_title_choose(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """The version that plays when this title is queued."""
@@ -1173,6 +1186,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_title,
         ws_title_change,
         ws_title_choose,
+        ws_correct,
         ws_settings_grouping,
         ws_open_items,
         ws_open_items_resolve,

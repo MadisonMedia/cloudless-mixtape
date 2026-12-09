@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 import json
 import random
+import re
 import sqlite3
 import time
 from typing import Any
@@ -41,6 +42,7 @@ from .models import (
     UpsertResult,
 )
 from .normalize import (
+    VERSION_KINDS,
     VERSION_ORIGINAL,
     album_key,
     artist_key,
@@ -82,6 +84,8 @@ CHANGE_PLAYLIST = "playlist"
 CHANGE_UNDO = "undo"  # a taking back, with what it did as its parts
 CHANGE_TAG = "tag"
 CHANGE_PURGE = "purge"  # songs forgotten for good; cannot be taken back
+CHANGE_CORRECTION = "correction"  # a person's own value for a field of a song
+CORRECTABLE = ("title", "artists", "album", "genres", "released", "version_kind")
 CHANGE_TITLE = "title"  # how a profile sees a title and its versions: rating, preferred version, blocked, rules
 
 TAG_NAME_MAX = 40
@@ -708,6 +712,22 @@ class Library:
                 self._store(conn, pid, song, target["rating"], bool(target["favorite"]), now, act, group)
             return "applied"
 
+        if kind == CHANGE_CORRECTION and subject.startswith("song:"):
+            song_id = int(subject[5:])
+            field = next(iter(new or old or {}), None)
+            if field is None:
+                return "impossible"
+            key = ("correction", song_id, field)
+            if key not in state:
+                state[key] = self._corrections(conn, [song_id]).get(song_id, {}).get(field)
+            if state[key] != new.get(field) and not force:
+                return conflict({field: state[key]})
+            target = (old or {}).get(field)
+            state[key] = target
+            if not preview:
+                self._put_correction(conn, song_id, field, target, actor.user_id)
+            return "applied"
+
         if kind == CHANGE_TITLE:
             key = ("title", pid, subject)
             if key not in state:
@@ -1142,7 +1162,11 @@ class Library:
         now: int,
     ) -> int:
         """Find or make the title a song is a version of, and note which version it is. Returns the title."""
+        fixed = self._corrections(conn, [song_id]).get(song_id, {})
+        title = fixed.get("title", title)
+        artists = fixed.get("artists", artists)
         akey, base, kind, label = title_group(title, version, artists, album)
+        kind = fixed.get("version_kind", kind)
         row = conn.execute("SELECT id, name FROM titles WHERE artist_key = ? AND base_key = ?", (akey, base)).fetchone()
         if row is None:
             title_id = int(
@@ -1219,20 +1243,31 @@ class Library:
                 else None
             )
             sources = self._sources(conn, members)
+            fixed = self._corrections(conn, members)
         first = next((row for row in rows if row["id"] == song_id), rows[0])
         title_rating = mine["rating"] if mine else None
         versions = []
         for row in rows:
             joins = row["id"] == song_id or groups_at(row["version_kind"], level)
+            own = fixed.get(row["id"], {})
             versions.append(
                 {
                     "song_id": row["id"],
-                    "title": row["title"],
+                    "title": own.get("title", row["title"]),
                     "version": row["version"],
                     "version_kind": row["version_kind"],
                     "version_label": row["version_label"],
-                    "artists": json.loads(row["artists"]),
-                    "album": row["album"],
+                    "artists": own.get("artists", json.loads(row["artists"])),
+                    "album": own.get("album", row["album"]),
+                    "genres": own.get("genres", json.loads(row["genres"])),
+                    "corrections": own,
+                    "source_values": {
+                        "title": row["title"],
+                        "artists": json.loads(row["artists"]),
+                        "album": row["album"],
+                        "genres": json.loads(row["genres"]),
+                        "released": row["released"],
+                    },
                     "duration": row["duration"],
                     "image": row["image"],
                     "uri": row["uri"],
@@ -1243,7 +1278,7 @@ class Library:
                     "in_library": bool(row["lib"]),
                     "blocked": bool(row["blocked"]),
                     "added_at": row["added_at"],
-                    "released": row["released"],
+                    "released": own.get("released", row["released"]),
                     "completed_plays": row["completed"],
                     "skipped_plays": row["skipped"],
                     "last_played": row["last_played"],
@@ -1513,6 +1548,86 @@ class Library:
                 pid=pid,
             )
             return True
+
+    # ---------------------------------------------------------------- corrections
+
+    def _corrections(self, conn: sqlite3.Connection, songs: Iterable[int]) -> dict[int, dict[str, Any]]:
+        """The corrections of some songs: {song: {field: value}}."""
+        found: dict[int, dict[str, Any]] = {}
+        for chunk in _chunks(list(songs)):
+            marks = ",".join("?" * len(chunk))
+            for row in conn.execute(f"SELECT * FROM corrections WHERE song_id IN ({marks})", chunk):
+                found.setdefault(row["song_id"], {})[row["field"]] = json.loads(row["value"])
+        return found
+
+    def corrections_of(self, song_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+        with self.db.lock:
+            return self._corrections(self.db.conn, song_ids)
+
+    def corrections(self, song_id: int) -> dict[str, Any]:
+        with self.db.lock:
+            return self._corrections(self.db.conn, [song_id]).get(song_id, {})
+
+    def _put_correction(
+        self, conn: sqlite3.Connection, song_id: int, field: str, value: Any, user_id: str | None
+    ) -> None:
+        if value is None:
+            conn.execute("DELETE FROM corrections WHERE song_id = ? AND field = ?", (song_id, field))
+        else:
+            conn.execute(
+                """INSERT INTO corrections (song_id, field, value, user_id, at) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT (song_id, field) DO UPDATE SET value = excluded.value, user_id = excluded.user_id,
+                   at = excluded.at""",
+                (song_id, field, json.dumps(value, ensure_ascii=False), user_id, int(self._clock())),
+            )
+        if field in ("title", "artists", "version_kind"):
+            song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+            self._place_in_title(
+                conn,
+                song_id,
+                song["title"],
+                song["version"],
+                json.loads(song["artists"]),
+                song["album"],
+                int(self._clock()),
+            )
+
+    def correct(self, song_ids: Iterable[int], field: str, value: Any, actor: Actor | None = None) -> int:
+        """Set a person's own value for a field of songs, or with None go back to what the sources say.
+
+        Several songs at once, e.g. the genre of a whole album. Returns how many changed.
+        """
+        if field not in CORRECTABLE:
+            raise ValueError(field)
+        value = _clean_correction(field, value)
+        actor = actor or Actor()
+        changed = 0
+        with self.db.transaction() as conn:
+            ids = list(dict.fromkeys(song_ids))
+            current = self._corrections(conn, ids)
+            group = None
+            if len(ids) > 1:
+                group = self._log(conn, actor, CHANGE_CORRECTION, f"songs:{len(ids)}", field, None, {field: value})
+            for song_id in ids:
+                song = self._require(conn, song_id)
+                old = current.get(song_id, {}).get(field)
+                if old == value:
+                    continue
+                self._put_correction(conn, song_id, field, value, actor.user_id)
+                self._log(
+                    conn,
+                    actor,
+                    CHANGE_CORRECTION,
+                    f"song:{song_id}",
+                    _song_label(song),
+                    {field: old},
+                    {field: value},
+                    group,
+                )
+                changed += 1
+            if group is not None and not changed:
+                conn.execute("DELETE FROM changes WHERE id = ?", (group,))
+        return changed
 
     def assign_titles(self, everything: bool = False) -> int:
         """Give every song without one its title, or all songs anew. Returns how many were placed.
@@ -2858,6 +2973,7 @@ class Library:
                     details[row["id"]] = row
             tags = self._tags_by_song(conn, pid, details)
             versions = self._version_counts(conn, pid, details)
+            fixed = self._corrections(conn, details)
         found: dict[str, dict[str, Any]] = {}
         for uri, song_id in songs.items():
             row = details.get(song_id)
@@ -2875,6 +2991,7 @@ class Library:
                     "versions": count,
                     "title_rating": title_rating,
                     "blocked": bool(row["blocked"]),
+                    "corrections": fixed.get(row["id"], {}),
                 }
         return found
 
@@ -3023,6 +3140,14 @@ class Library:
             rows = self.db.conn.execute(query, args).fetchall()
             tags = self._tags_by_song(self.db.conn, pid)
             titles = self._titles_for(self.db.conn, pid)
+            genres = {
+                row["song_id"]: json.loads(row["value"])
+                for row in self.db.conn.execute("SELECT song_id, value FROM corrections WHERE field = 'genres'")
+            }
+            released = {
+                row["song_id"]: json.loads(row["value"])
+                for row in self.db.conn.execute("SELECT song_id, value FROM corrections WHERE field = 'released'")
+            }
         threshold = self.threshold_for(pid)
         return [
             Candidate(
@@ -3034,8 +3159,8 @@ class Library:
                 bool(row["favorite"])
                 or (row["rating"] is None and row["title_rating"] is not None and row["title_rating"] >= threshold),
                 row["added_at"],
-                row["released"],
-                json.loads(row["genres"]),
+                released.get(row["id"], row["released"]),
+                genres.get(row["id"]) or json.loads(row["genres"]),
                 row["completed"],
                 row["last_played"] or None,
                 row["skipped"],
@@ -3989,6 +4114,22 @@ def _brief(entry: dict[str, Any], reason: str) -> dict[str, Any]:
 def _undid(found: list[dict[str, Any]], undo_id: int) -> bool:
     """Whether an entry that took something back is matched together with what it took back."""
     return any(entry["undone_by"] == undo_id for entry in found)
+
+
+def _clean_correction(field: str, value: Any) -> Any:
+    """A correction in the shape its field has; empty means none."""
+    if value is None:
+        return None
+    if field in ("artists", "genres"):
+        items = [str(item).strip() for item in (value if isinstance(value, list) else str(value).split(";"))]
+        items = [item for item in items if item]
+        return items or None
+    text = " ".join(str(value).split())
+    if field == "released" and text and not re.fullmatch(r"\d{4}(-\d{2}(-\d{2})?)?", text):
+        raise ValueError(text)
+    if field == "version_kind" and text not in VERSION_KINDS:
+        raise ValueError(text)
+    return text or None
 
 
 def _song_label(song: sqlite3.Row) -> str:

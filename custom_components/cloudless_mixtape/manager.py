@@ -185,6 +185,7 @@ class MixtapeManager:
         self.player_defaults: dict[str, int] = {}  # queue -> profile it plays for otherwise
         self.profile_settings: dict[int, dict[str, Any]] = {}
         self.open_items_count = 0  # questions waiting for a person
+        self.song_corrections: dict[int, dict[str, Any]] = {}  # corrections of the songs that play
         self.profile_presets: dict[int, list[dict[str, Any]]] = {}
         self.profile_tags: dict[int, list[dict[str, Any]]] = {}
         self.revisions: dict[str, int] = {}  # counts the changes to the items of a queue
@@ -992,6 +993,7 @@ class MixtapeManager:
         profiles = [entry["id"] for entry in self.profiles] or [self.main_profile]
         self.song_states = await self.hass.async_add_executor_job(self.library.song_states, song_ids, profiles)
         self.song_tags = await self.hass.async_add_executor_job(self.library.song_tags, song_ids, profiles)
+        self.song_corrections = await self.hass.async_add_executor_job(self.library.corrections_of, song_ids)
         async_dispatcher_send(self.hass, self.signal)
 
     def song_view(self, queue_id: str, profile: int) -> dict[str, Any] | None:
@@ -1000,12 +1002,13 @@ class MixtapeManager:
         if not song:
             return None
         state = self.song_states.get((profile, song["song_id"])) if song["song_id"] is not None else None
+        fixed = self.song_corrections.get(song["song_id"], {}) if song["song_id"] is not None else {}
         return {
             "song_id": song["song_id"],
             "uri": song["uri"],
-            "title": song["title"],
-            "artists": song["artists"],
-            "album": song["album"],
+            "title": fixed.get("title", song["title"]),
+            "artists": fixed.get("artists", song["artists"]),
+            "album": fixed.get("album", song["album"]),
             "rating": state["rating"] if state else None,
             "favorite": state["favorite"] if state else bool(song["backend_favorite"] and profile == self.main_profile),
             "in_library": state["in_library"] if state else False,
@@ -1109,6 +1112,12 @@ class MixtapeManager:
                     **known.get(
                         entry.uri, {"song_id": None, "rating": None, "favorite": False, "in_library": False, "tags": []}
                     ),
+                    # A person's corrections win over what the backend says
+                    **{
+                        field: value
+                        for field, value in (known.get(entry.uri, {}).get("corrections") or {}).items()
+                        if field in ("title", "artists", "album")
+                    },
                 }
                 for entry in shown
             ],
@@ -1310,6 +1319,9 @@ class MixtapeManager:
             }
             if entry.media_type == "track":
                 song = known.get(entry.uri)
+                for field, value in ((song or {}).get("corrections") or {}).items():
+                    if field in ("title", "artists", "album"):
+                        row[field] = value
                 row["song_id"] = song["song_id"] if song else None
                 row["rating"] = song["rating"] if song else None
                 row["tags"] = song["tags"] if song else []
@@ -1548,6 +1560,18 @@ class MixtapeManager:
         if changed:
             await self._async_refresh_songs()
             async_dispatcher_send(self.hass, self.signal)
+        return changed
+
+    async def async_correct(self, song_ids: list[int], field: str, value: Any, actor: Actor) -> int:
+        """A person's own value for a field of songs; None goes back to the sources. Holds for everybody."""
+        try:
+            changed = await self.hass.async_add_executor_job(self.library.correct, song_ids, field, value, actor)
+        except KeyError as err:
+            raise MixtapeError("unknown_song") from err
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        if changed:
+            await self._async_refresh_songs()
         return changed
 
     async def async_choose_version(self, song_id: int, profile: int | None = None) -> dict[str, Any]:

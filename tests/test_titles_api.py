@@ -130,3 +130,30 @@ async def test_swap_a_version_in_the_queue(
     assert response["success"], response
     queue = (await send(hass, client, "queue", player_id=PLAYER))["result"]
     assert [item["uri"] for item in queue["items"]] == ["library://track/2", "library://track/5"]
+
+
+async def test_corrections(hass: HomeAssistant, library, hass_ws_client, hass_admin_user) -> None:
+    manager = library
+    client = await hass_ws_client(hass)
+    regret = await song_of(manager, 5)
+    response = await send(hass, client, "correct", song_ids=[regret], field="title", value="Regret (fixed)")
+    assert response["result"]["changed"] == 1
+    rows = await manager.async_lookup(["library://track/5"])
+    assert rows["library://track/5"]["corrections"] == {"title": "Regret (fixed)"}
+    await send(hass, client, "correct", song_ids=[regret], field="genres", value=["Synthpop", "New Wave"])
+    info = (await send(hass, client, "title", song_id=regret))["result"]
+    version = info["versions"][0]
+    assert version["title"] == "Regret (fixed)" and version["genres"] == ["Synthpop", "New Wave"]
+    assert version["source_values"]["title"] == "Regret"
+    # A sync does not undo it
+    await manager.async_sync()
+    assert manager.library.corrections(regret)["title"] == "Regret (fixed)"
+    # Bad values are refused, null resets
+    assert not (await send(hass, client, "correct", song_ids=[regret], field="released", value="soon"))["success"]
+    await send(hass, client, "correct", song_ids=[regret], field="title", value=None)
+    assert "title" not in manager.library.corrections(regret)
+    # Undo through the history
+    changes = (await send(hass, client, "changes", kind="correction"))["result"]
+    genres = next(change for change in changes if "genres" in (change["new"] or {}))
+    assert (await send(hass, client, "changes/undo", ids=[genres["id"]]))["success"]
+    assert manager.library.corrections(regret) == {}

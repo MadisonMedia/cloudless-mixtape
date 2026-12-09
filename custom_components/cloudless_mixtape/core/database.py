@@ -440,6 +440,17 @@ ALTER TABLE profile_songs ADD COLUMN imported_plays INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE profile_songs ADD COLUMN imported_skips INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE profile_songs ADD COLUMN imported_last_played INTEGER;
 CREATE INDEX plays_origin ON plays (origin);
+
+-- A person's corrections to what the sources say (title, artists, album, genres, year, version kind).
+-- They are facts, so they hold for the whole household, and no comparison overwrites them.
+CREATE TABLE corrections (
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    field TEXT NOT NULL,
+    value TEXT NOT NULL,                     -- JSON
+    user_id TEXT,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (song_id, field)
+);
 """
 
 _MIGRATIONS: dict[int, str] = {
