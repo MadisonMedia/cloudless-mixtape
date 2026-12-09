@@ -501,7 +501,7 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
             """INSERT INTO changes (at, user_id, profile_id, origin, kind, subject, label, old, new, parent_id)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                int(self._clock()),
+                int(actor.at) if actor.at is not None else int(self._clock()),
                 actor.user_id,
                 pid if pid is not None else self._pid(actor.profile_id),
                 actor.origin,
@@ -555,6 +555,28 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                 "SELECT c.*, 0 AS parts FROM changes c WHERE parent_id = ? ORDER BY id", (change_id,)
             ).fetchall()
         return [_change_dict(row) for row in rows]
+
+    def last_change_id(self) -> int:
+        """The newest entry in the change log, 0 for none."""
+        with self.db.lock:
+            row = self.db.conn.execute("SELECT MAX(id) FROM changes").fetchone()
+        return int(row[0] or 0)
+
+    def overtaken(self, since: int, at: int) -> list[int]:
+        """Entries after `since` (top level) whose subject changed later than `at` before them.
+
+        A change handed over late must not undo what happened meanwhile: the later change wins.
+        """
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """SELECT DISTINCT COALESCE(n.parent_id, n.id) FROM changes n
+                   WHERE n.id > ? AND EXISTS (
+                       SELECT 1 FROM changes o
+                       WHERE o.id <= ? AND o.kind = n.kind AND o.subject = n.subject
+                         AND o.profile_id IS n.profile_id AND o.at > ? AND o.origin != 'undo')""",
+                (since, since, at),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
 
     def select_changes(
         self,

@@ -23,6 +23,7 @@ ORIGIN_AUTOMATION = "automation"  # an action without a person: automations and 
 ORIGIN_SYNC = "sync"  # the music backend or its provider told us
 ORIGIN_SYSTEM = "system"  # Mixtape itself
 ORIGIN_UNDO = "undo"
+ORIGIN_APP_OFFLINE = "app_offline"  # made in the app without a connection, handed over later
 ORIGIN_LEGACY = "legacy"  # from before there was a change log
 
 
@@ -33,6 +34,7 @@ class Actor:
     profile_id: int | None = None  # None: the main profile, whose account the backend's library is
     user_id: str | None = None  # the Home Assistant user, if a person acted
     origin: str = ORIGIN_CARD
+    at: int | None = None  # when it happened, unix seconds, if not now (a change handed over later)
 
 
 @dataclass(slots=True)

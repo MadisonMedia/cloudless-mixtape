@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 import pytest
@@ -10,7 +12,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.cloudless_mixtape.apps import RENEW_BEFORE, sendspin_endpoints
 from custom_components.cloudless_mixtape.const import DOMAIN
 
-from .conftest import FakeMusicAssistant, settle
+from .conftest import FakeMusicAssistant, ma_track, settle
 
 PHONE = "phone-1234-abcd"
 
@@ -147,3 +149,51 @@ async def test_an_app_finds_the_speaker_it_plays_on(
     # Before Music Assistant knows the client, there is no speaker yet
     reply = await call(client, "app/player", sendspin_id="not-there-yet-123")
     assert reply["success"] and reply["result"] is None
+
+
+@pytest.fixture
+async def heroes(hass: HomeAssistant, entry: MockConfigEntry, fake_ma: FakeMusicAssistant):
+    """A library with one song."""
+    fake_ma.add(ma_track(1, "Heroes", ["David Bowie"], provider_id="a1"))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+    manager = entry.runtime_data
+    yield manager, await manager.async_song_for_uri("library://track/1")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_changes_made_offline_land_with_their_own_time(hass: HomeAssistant, heroes, hass_ws_client) -> None:
+    manager, song_id = heroes
+    made = int(time.time()) - 3600
+    client = await hass_ws_client(hass)
+    reply = await call(
+        client,
+        "app/replay",
+        changes=[
+            {"at": made, "message": {"type": f"{DOMAIN}/rate", "song_id": song_id, "rating": 80}},
+            {"at": made + 1, "message": {"type": f"{DOMAIN}/queue/add", "player_id": "x", "uris": []}},
+        ],
+    )
+    assert reply["result"] == {
+        "applied": 1,
+        "overtaken": 0,
+        "failed": [{"type": f"{DOMAIN}/queue/add", "error": "not_replayable"}],
+    }
+    assert manager.library.get_song(song_id)["rating"] == 80
+    entry = manager.library.select_changes(origin="app_offline")[0]
+    assert entry["at"] == made
+
+
+async def test_a_later_change_at_home_wins_over_one_made_offline(hass: HomeAssistant, heroes, hass_ws_client) -> None:
+    manager, song_id = heroes
+    client = await hass_ws_client(hass)
+    made = int(time.time()) - 3600
+    # Meanwhile at home: rated 2 stars
+    assert (await call(client, "rate", song_id=song_id, rating=40))["success"]
+    reply = await call(
+        client,
+        "app/replay",
+        changes=[{"at": made, "message": {"type": f"{DOMAIN}/rate", "song_id": song_id, "rating": 80}}],
+    )
+    assert reply["result"] == {"applied": 0, "overtaken": 1, "failed": []}
+    assert manager.library.get_song(song_id)["rating"] == 40

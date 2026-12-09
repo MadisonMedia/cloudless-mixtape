@@ -43,6 +43,12 @@ export interface MixtapeApp {
   sign_out(): Promise<void>;
   /** A speaker tapped in the phone's media controls: the card controls it. A new `seq` each tap. */
   control?: { entity_id: string; seq: number } | null;
+  /** No connection to Home Assistant: what the card shows comes from the phone. */
+  offline?: boolean;
+  /** Changes made without a connection that Mixtape does not have yet. */
+  pending?: number;
+  /** Grows when data the phone kept turned out outdated: the open view loads anew. */
+  fresh?: number;
 }
 
 export interface Hass {

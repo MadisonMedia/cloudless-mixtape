@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from functools import wraps
+import time
 from typing import Any
 
 from homeassistant.components import websocket_api
@@ -25,7 +26,7 @@ from .core.library import (
     FORMER_SORT_REMOVED,
     FORMER_SORTS,
 )
-from .core.models import ORIGIN_CARD, Actor
+from .core.models import ORIGIN_APP_OFFLINE, ORIGIN_CARD, Actor
 from .core.modes import (
     DIRECTIONS,
     EMPTY,
@@ -52,6 +53,10 @@ from .manager import (
 
 Handler = Callable[[HomeAssistant, websocket_api.ActiveConnection, dict[str, Any], MixtapeManager], Awaitable[Any]]
 
+# Every command by its type, with its schema, so changes made in the app without a connection
+# can be run later just as they would have been (`app/replay`).
+_HANDLERS: dict[str, tuple[vol.Schema, Handler]] = {}
+
 _TARGET = {vol.Optional("song_id"): int, vol.Optional("uri"): str, vol.Optional("player_id"): str}
 
 
@@ -63,6 +68,10 @@ def _command(schema: dict[Any, Any], *, admin: bool = False) -> Callable[[Handle
     """
 
     def decorator(func: Handler) -> Any:
+        command_type = next((value for key, value in schema.items() if str(key) == "type"), None)
+        if isinstance(command_type, str):
+            _HANDLERS[command_type] = (vol.Schema({**schema, vol.Optional("profile"): int}), func)
+
         @websocket_api.websocket_command({**schema, vol.Optional("profile"): int})
         @websocket_api.async_response
         @wraps(func)
@@ -1330,6 +1339,81 @@ async def ws_app_player(hass: HomeAssistant, connection: Any, msg: dict[str, Any
     return {"player_id": player_id, "entity_id": entity_id, "group_members": members}
 
 
+# What the app may change without a connection and hand over later. Creating something new
+# (tags, presets, playlists, follows) needs an answer at once and is not among them.
+_REPLAYABLE = {
+    f"{DOMAIN}/{name}"
+    for name in (
+        "favorite",
+        "former/delete",
+        "former/restore",
+        "follow/remove",
+        "library/add",
+        "library/add_to_playlist",
+        "library/remove",
+        "library/remove_from_playlist",
+        "lyrics/offset",
+        "playlists/change",
+        "playlists/delete",
+        "presets/delete",
+        "presets/save",
+        "rate",
+        "settings/set",
+        "tags/delete",
+        "tags/save",
+        "tags/set",
+    )
+}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/app/replay",
+        vol.Required("changes"): vol.All(
+            [{vol.Required("at"): int, vol.Required("message"): dict}], vol.Length(max=5000)
+        ),
+    }
+)
+async def ws_app_replay(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Changes made in the app without a connection, oldest first, each at the time it was made.
+
+    They land in the change log as made in the app, with their own time. Where the same thing
+    changed later meanwhile (at home, in another app), that later change wins: the handed-over one
+    is taken back at once and counted as overtaken.
+    """
+    actor = msg["_actor"]
+    now = int(time.time())
+    applied, overtaken, failed = 0, 0, []
+    for change in msg["changes"]:
+        message = {key: value for key, value in change["message"].items() if key not in ("id", "profile")}
+        command_type = message.get("type")
+        handler = _HANDLERS.get(command_type) if command_type in _REPLAYABLE else None
+        if handler is None:
+            failed.append({"type": command_type, "error": "not_replayable"})
+            continue
+        schema, func = handler
+        try:
+            data = schema(message)
+        except vol.Invalid as err:
+            failed.append({"type": command_type, "error": str(err)})
+            continue
+        at = min(change["at"], now)
+        late_actor = Actor(actor.profile_id, actor.user_id, ORIGIN_APP_OFFLINE, at)
+        since = await hass.async_add_executor_job(manager.library.last_change_id)
+        try:
+            await func(hass, connection, {**data, "_actor": late_actor}, manager)
+        except MixtapeError as err:
+            failed.append({"type": command_type, "error": err.key})
+            continue
+        late = await hass.async_add_executor_job(manager.library.overtaken, since, at)
+        if late:
+            await manager.async_undo(late_actor, ids=late, force=True)
+            overtaken += 1
+        else:
+            applied += 1
+    return {"applied": applied, "overtaken": overtaken, "failed": failed}
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/app/devices"})
 async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """The devices with an app: one's own, for an admin everybody's."""
@@ -1446,6 +1530,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_app_register,
         ws_app_unregister,
         ws_app_player,
+        ws_app_replay,
         ws_app_devices,
     ):
         websocket_api.async_register_command(hass, command)

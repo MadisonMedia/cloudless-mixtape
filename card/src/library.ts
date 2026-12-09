@@ -823,6 +823,7 @@ export class MixtapeLibrary extends LitElement {
       this._modeStamp = mode;
     }
     if (this.hass && !this._stack.length) this._load();
+    this._takeFresh();
     if (this._focusRename) {
       this._focusRename = false;
       const input = this.renderRoot.querySelector<HTMLInputElement>(".rename input");
@@ -838,6 +839,51 @@ export class MixtapeLibrary extends LitElement {
   }
 
   // ---------------------------------------------------------------- loading
+
+  /** Inside the Mixtape app: kept data turned out outdated, so the open view loads anew, quietly. */
+  private _freshSeen: number | null = null;
+
+  private _takeFresh(): void {
+    const fresh = this.hass?.mixtape_app?.fresh ?? 0;
+    if (this._freshSeen === null) this._freshSeen = fresh;
+    if (fresh === this._freshSeen) return;
+    this._freshSeen = fresh;
+    void this._refreshView();
+  }
+
+  private async _refreshView(): Promise<void> {
+    if (!this.hass) return;
+    if (this._stack.length) return this._reloadDetail();
+    const key = this._listKey;
+    try {
+      if (this._searching) {
+        const found = await this.hass.callWS<SearchResult>({ type: "cloudless_mixtape/library/search", query: this._query.trim(), limit: 8 });
+        if (key === this._listKey) this._found = found;
+      } else if (this._category === "recent") {
+        const items = await recentItems(this.hass, true);
+        if (key === this._listKey) this._items = items;
+      } else if (this._items) {
+        // The pages already shown, again in one go, without jumping back to the top
+        const pages = Math.max(1, Math.ceil(this._items.length / PAGE));
+        const answers = await Promise.all(
+          Array.from({ length: pages }, (_, index) =>
+            this.hass!.callWS<MediaPage>({
+              type: "cloudless_mixtape/library/list",
+              media_type: this._category,
+              favorite: this._category !== "tag" && this._favorites,
+              limit: PAGE,
+              offset: index * PAGE,
+            }),
+          ),
+        );
+        if (key !== this._listKey) return;
+        this._items = answers.flatMap((page) => page.items);
+        this._more = answers[answers.length - 1]?.more ?? false;
+      }
+    } catch {
+      // The kept view stays
+    }
+  }
 
   private get _searching(): boolean {
     return this._query.trim().length >= 2;

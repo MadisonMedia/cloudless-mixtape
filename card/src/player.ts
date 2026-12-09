@@ -353,6 +353,16 @@ export class MixtapePlayer extends LitElement {
     this._applyAppControl();
   }
 
+  /** Inside the Mixtape app without a connection: a quiet note, and how many changes wait. */
+  private _renderOffline(t: Translate) {
+    const app = this._hass?.mixtape_app;
+    if (!app?.offline) return nothing;
+    const waiting = app.pending ?? 0;
+    return html`<div class="offline-note" role="status">
+      ${icon("linkOff")}<span>${waiting ? t("app_offline_pending", { n: waiting }) : t("app_offline")}</span>
+    </div>`;
+  }
+
   /** Inside the Mixtape app: a speaker tapped in the phone's media controls becomes the one shown. */
   private _applyAppControl(): void {
     const control = this._hass?.mixtape_app?.control;
@@ -792,6 +802,7 @@ export class MixtapePlayer extends LitElement {
       @mx-version-chosen=${(event: CustomEvent<VersionChosenDetail>) => void this._onVersionChosen(event.detail)}
     >
       <div class="backdrop" style=${picture ? `background-image:url('${picture}')` : ""}></div>
+      ${this._renderOffline(t)}
       <div class="stage-box">
         <div class="stage">${this._renderStage(t, entity, player, hasTrack, playing, picture)}</div>
         ${this._foldable ? this._renderFoldBar(t, entity, player, hasTrack, playing, picture) : nothing}

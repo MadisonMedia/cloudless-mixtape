@@ -35,6 +35,27 @@ export const playerStyles = css`
     /* The colour of a new cover flows in instead of switching */
     transition: --mx-accent calc(var(--mx-t) * 0.9s) ease;
   }
+  .offline-note {
+    position: absolute;
+    top: calc(var(--mixtape-inset-top, 0px) + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 6;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: rgba(16, 16, 20, 0.78);
+    color: var(--mx-sub);
+    font-size: 12.5px;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  .offline-note .ic {
+    width: 16px;
+    height: 16px;
+  }
   .backdrop {
     position: absolute;
     inset: -12%;
