@@ -17,7 +17,15 @@ from .const import DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
 from .core.library import FORMER_ALL, FORMER_NEVER, FORMER_REMOVED, FORMER_SORT_REMOVED, FORMER_SORTS
 from .core.models import ORIGIN_CARD, Actor
-from .manager import RADIO_MODES, RADIO_NEXT, SOURCE_CATALOG, SOURCE_LIBRARY, MixtapeError, MixtapeManager
+from .manager import (
+    EXPORT_FORMATS,
+    RADIO_MODES,
+    RADIO_NEXT,
+    SOURCE_CATALOG,
+    SOURCE_LIBRARY,
+    MixtapeError,
+    MixtapeManager,
+)
 
 Handler = Callable[[HomeAssistant, websocket_api.ActiveConnection, dict[str, Any], MixtapeManager], Awaitable[Any]]
 
@@ -538,9 +546,20 @@ async def ws_link(hass: HomeAssistant, connection: Any, msg: dict[str, Any], man
     return await manager.async_link(msg["song_id"], msg["uri"], msg["_actor"])
 
 
-@_command({vol.Required("type"): f"{DOMAIN}/export", vol.Optional("format", default="json"): vol.In(["json", "csv"])})
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/export",
+        vol.Optional("format", default="oml"): vol.In(["json", *EXPORT_FORMATS]),
+        vol.Optional("contents"): dict,
+        vol.Optional("everyone", default=False): bool,
+        vol.Optional("packed", default=False): bool,
+    }
+)
 async def ws_export(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    return await manager.async_export(msg["format"], _pid(msg))
+    """Write the library into a file; `everyone` (admins only) takes all profiles. Answers with its download path."""
+    if msg["everyone"] and not connection.user.is_admin:
+        raise MixtapeError(websocket_api.ERR_UNAUTHORIZED, "Only admins export every profile")
+    return await manager.async_export(msg["format"], _pid(msg), msg.get("contents"), msg["everyone"], msg["packed"])
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/statistics"})

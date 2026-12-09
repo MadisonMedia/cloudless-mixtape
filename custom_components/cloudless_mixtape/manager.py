@@ -5,15 +5,17 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine
 import contextlib
-import csv
 from datetime import UTC, datetime, timedelta
+import gzip
 import json
 import logging
 from pathlib import Path
 import random
+import re
 import time
 from typing import Any
 import uuid
+import zipfile
 
 from aiohttp import ClientError, ClientTimeout
 from homeassistant.components import persistent_notification
@@ -42,6 +44,7 @@ from .const import (
     SIGNAL_PLAYERS,
     SIGNAL_UPDATE,
 )
+from .core import oml
 from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
 from .core.database import Database, DatabaseTooNew
 from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
@@ -109,6 +112,14 @@ SYNC_DEBOUNCE = 20  # seconds after Music Assistant finished its own sync
 PROCESS_DELAY = 4.0
 QUEUE_LIMIT = 200  # upcoming items a player surface gets at most
 EXPORT_DIR = "export"
+EXPORT_OML = "oml"
+EXPORT_CSV = "csv"
+EXPORT_CSV_PLAYS = "csv_plays"
+EXPORT_JSPF = "jspf"
+EXPORT_M3U8 = "m3u8"
+EXPORT_XSPF = "xspf"
+EXPORT_PLAYLISTS = (EXPORT_JSPF, EXPORT_M3U8, EXPORT_XSPF)
+EXPORT_FORMATS = (EXPORT_OML, EXPORT_CSV, EXPORT_CSV_PLAYS, *EXPORT_PLAYLISTS)
 LYRICS_KEPT = 30
 LYRICS_TIMEOUT = 8  # seconds
 LRCLIB_URL = "https://lrclib.net/api/get"
@@ -2408,46 +2419,89 @@ class MixtapeManager:
 
     # ------------------------------------------------------------------- export
 
-    async def async_export(self, file_format: str, profile: int | None = None) -> dict[str, Any]:
-        """Write all songs of a profile with their ratings into a file beside the database."""
-        return await self.hass.async_add_executor_job(self._export, file_format, profile)
+    @property
+    def export_dir(self) -> Path:
+        return Path(self.db.path).parent / EXPORT_DIR
 
-    def _export(self, file_format: str, profile: int | None = None) -> dict[str, Any]:
+    async def async_export(
+        self,
+        file_format: str,
+        profile: int | None = None,
+        contents: dict[str, Any] | None = None,
+        everyone: bool = False,
+        packed: bool = False,
+    ) -> dict[str, Any]:
+        """Write a profile's library, or every profile's, into a file beside the database.
+
+        Formats: oml (also "json"), csv (songs), csv_plays, jspf, m3u8, xspf (tags as playlists, in a zip).
+        """
+        if file_format == "json":
+            file_format = EXPORT_OML
+        if file_format not in EXPORT_FORMATS:
+            raise MixtapeError("invalid", file_format)
+        return await self.hass.async_add_executor_job(self._export, file_format, profile, contents, everyone, packed)
+
+    def _export(
+        self,
+        file_format: str,
+        profile: int | None,
+        contents: dict[str, Any] | None,
+        everyone: bool,
+        packed: bool,
+    ) -> dict[str, Any]:
         profile = profile or self.main_profile
-        songs = self.library.export_songs(profile)
-        folder = Path(self.db.path).parent / EXPORT_DIR
+        chosen = oml.normalize_contents(contents)
+        if file_format == EXPORT_CSV_PLAYS:
+            chosen = {**chosen, "plays": oml.PLAYS_ALL, "library": False}
+        elif file_format in (EXPORT_CSV, *EXPORT_PLAYLISTS):
+            chosen = {**chosen, "library": True, "tags": True}
+        profiles = [p for p in self.library.profiles() if everyone or p["id"] == profile]
+        with self.db.lock:
+            document = oml.build(
+                self.db.conn,
+                profiles,
+                chosen,
+                generator=f"Cloudless Mixtape {self.frontend_version}".strip(),
+                backend=self.library.backend,
+            )
+        folder = self.export_dir
         folder.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        suffix = "" if profile == self.main_profile else f"_profile{profile}"
-        path = folder / f"mixtape_{stamp}{suffix}.{file_format}"
-        if file_format == "csv":
-            columns = [key for key in songs[0] if key != "identifiers"] if songs else ["id"]
-            columns += ["isrc", "musicbrainz"]
-            with path.open("w", newline="", encoding="utf-8-sig") as file:
-                writer = csv.writer(file, delimiter=";")
-                writer.writerow(columns)
-                for song in songs:
-                    row = {
-                        **song,
-                        "isrc": song["identifiers"].get("isrc", []),
-                        "musicbrainz": song["identifiers"].get("mbid", []),
-                    }
-                    writer.writerow(
-                        [
-                            ", ".join(map(str, row[key])) if isinstance(row[key], list) else _cell(key, row[key])
-                            for key in columns
-                        ]
-                    )
+        base = f"mixtape_{stamp}_{'all' if everyone else f'p{profile}'}"
+        omitted: list[str] = []
+        if file_format == EXPORT_OML:
+            data = json.dumps(document, ensure_ascii=False, indent=1).encode("utf-8")
+            name = f"{base}{oml.EXTENSION}" + (".gz" if packed else "")
+            (folder / name).write_bytes(gzip.compress(data) if packed else data)
+        elif file_format in (EXPORT_CSV, EXPORT_CSV_PLAYS):
+            text = oml.songs_csv(document) if file_format == EXPORT_CSV else oml.plays_csv(document)
+            name = f"{base}.csv"
+            (folder / name).write_text(text, encoding="utf-8-sig")
+            if file_format == EXPORT_CSV:
+                omitted = ["single_plays", "tag_details", "playlists", "presets", "profiles", "settings", "history"]
         else:
-            document = {
-                "format": "cloudless_mixtape",
-                "version": 1,
-                "exported_at": int(time.time()),
-                "profile": self.profile_name(profile),
-                "songs": songs,
-            }
-            path.write_text(json.dumps(document, ensure_ascii=False, indent=1), encoding="utf-8")
-        return {"path": str(path), "songs": len(songs)}
+            name = f"{base}.zip"
+            with zipfile.ZipFile(folder / name, "w", zipfile.ZIP_DEFLATED) as archive:
+                for tag_name, items in oml.tag_playlists(document):
+                    safe = re.sub(r"[^\w\- ]+", "_", tag_name).strip() or "tag"
+                    if file_format == EXPORT_JSPF:
+                        archive.writestr(
+                            f"{safe}.jspf", json.dumps(oml.jspf(tag_name, items), ensure_ascii=False, indent=1)
+                        )
+                    elif file_format == EXPORT_M3U8:
+                        archive.writestr(f"{safe}.m3u8", oml.m3u8(tag_name, items))
+                    else:
+                        archive.writestr(f"{safe}.xspf", oml.xspf(tag_name, items))
+        path = folder / name
+        return {
+            "name": name,
+            "path": str(path),
+            "url": f"/api/cloudless_mixtape/export/{name}",
+            "size": path.stat().st_size,
+            "songs": len(document.get("items", [])),
+            "plays": len(document.get("plays", [])),
+            "omitted": omitted,
+        }
 
     async def _async_queue_action(self, action: Coroutine[Any, Any, None]) -> None:
         try:
@@ -2791,17 +2845,6 @@ def stars_to_rating(stars: float) -> int | None:
 def playlist_name(preset: str) -> str:
     """The playlist of a preset. Music Assistant refuses names with path separators."""
     return PLAYLIST_PREFIX + preset.replace("/", "-").replace("\\", "-").replace("..", ".")
-
-
-def _cell(key: str, value: Any) -> Any:
-    """A value for a spreadsheet: times as dates, yes and no as 1 and 0."""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return int(value)
-    if key.endswith("_at") or key == "last_played":
-        return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S")
-    return value
 
 
 def _release_entry(release: dict[str, Any]) -> dict[str, Any]:

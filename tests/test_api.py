@@ -357,20 +357,48 @@ async def test_transfer_takes_rotation_along(
     assert back[: len(after)] == after
 
 
-async def test_export_writes_json_and_csv(hass: HomeAssistant, playing, db_path) -> None:
+async def test_export_writes_oml_csv_and_playlists(
+    hass: HomeAssistant, playing, db_path, hass_client, hass_ws_client
+) -> None:
     await hass.services.async_call(DOMAIN, "rate", {"entity_id": PLAYER, "stars": 4}, blocking=True)
     result = await hass.services.async_call(DOMAIN, "export", {}, blocking=True, return_response=True)
     assert result["songs"] == 2
+    assert result["name"].endswith(".oml.json")
     document = json.loads(await hass.async_add_executor_job(Path(result["path"]).read_text, "utf-8"))
-    heroes = next(song for song in document["songs"] if song["title"] == "Heroes")
-    assert heroes["rating"] == 80
-    assert heroes["artists"] == ["David Bowie"]
+    assert document["format"] == "oml/1.0"
+    assert document["contents"]["plays"] == "sum"
+    heroes = next(item for item in document["items"] if item["title"] == "Heroes")
+    assert heroes["artist_names"] == ["David Bowie"]
+    (profile,) = document["profiles"]
+    entry = next(entry for entry in document["library"][profile["id"]] if entry["item"] == heroes["id"])
+    assert (entry["rating"], entry["loved"], entry["in_library"]) == (80, True, True)
     assert Path(result["path"]).parent == db_path.parent / "export"
+
+    # It can be downloaded by a signed-in person
+    from custom_components.cloudless_mixtape.files import ExportView
+
+    hass.http.register_view(ExportView(hass))
+    client = await hass_client()
+    response = await client.get(result["url"])
+    assert response.status == 200
+    assert (await response.json())["format"] == "oml/1.0"
+    assert (await client.get("/api/cloudless_mixtape/export/../../secrets.yaml")).status == 404
 
     result = await hass.services.async_call(DOMAIN, "export", {"format": "csv"}, blocking=True, return_response=True)
     lines = (await hass.async_add_executor_job(Path(result["path"]).read_text, "utf-8-sig")).splitlines()
-    assert lines[0].startswith("id;title;artists;")
-    assert any("Heroes;David Bowie" in line for line in lines[1:])
+    assert lines[0].startswith("title,artist,album,isrc,platform,trackId,duration,addedDate,addedBy,url,version,rating")
+    assert any(line.startswith("Heroes,David Bowie") for line in lines[1:])
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": f"{DOMAIN}/export", "format": "csv_plays"})
+    response = await ws.receive_json()
+    assert response["success"], response
+    await ws.send_json_auto_id({"type": f"{DOMAIN}/export", "format": "jspf"})
+    response = await ws.receive_json()
+    assert response["result"]["name"].endswith(".zip")
+    await ws.send_json_auto_id({"type": f"{DOMAIN}/export", "format": "oml", "packed": True, "everyone": True})
+    response = await ws.receive_json()
+    assert response["result"]["name"].endswith("_all.oml.json.gz")
 
 
 async def test_subscription_survives_a_reload(hass: HomeAssistant, playing, entry, hass_ws_client) -> None:

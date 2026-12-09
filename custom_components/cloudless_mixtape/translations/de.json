@@ -180,8 +180,12 @@
     },
     "export_format": {
       "options": {
-        "json": "JSON",
-        "csv": "CSV (Tabelle)"
+        "oml": "OML (vollständig, JSON)",
+        "csv": "CSV: Songs (Tabelle)",
+        "csv_plays": "CSV: Hörverlauf",
+        "jspf": "Tags als Playlists (JSPF)",
+        "m3u8": "Tags als Playlists (M3U8)",
+        "xspf": "Tags als Playlists (XSPF)"
       }
     }
   },

@@ -13,7 +13,7 @@ import voluptuous as vol
 
 from .const import DOMAIN
 from .core.models import ORIGIN_ACTION, ORIGIN_AUTOMATION, Actor
-from .manager import MixtapeError, MixtapeManager, stars_to_rating
+from .manager import EXPORT_FORMATS, MixtapeError, MixtapeManager, stars_to_rating
 
 ATTR_SONG_ID = "song_id"
 ATTR_STARS = "stars"
@@ -244,6 +244,6 @@ def async_register_services(hass: HomeAssistant) -> None:
         DOMAIN,
         SERVICE_EXPORT,
         export,
-        vol.Schema({vol.Optional(ATTR_FORMAT, default="json"): vol.In(["json", "csv"]), **_PROFILE}),
+        vol.Schema({vol.Optional(ATTR_FORMAT, default="oml"): vol.In(["json", *EXPORT_FORMATS]), **_PROFILE}),
         supports_response=SupportsResponse.OPTIONAL,
     )

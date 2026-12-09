@@ -117,13 +117,17 @@ sync:
 export:
   fields:
     format:
-      default: json
+      default: oml
       selector:
         select:
           translation_key: export_format
           options:
-            - json
+            - oml
             - csv
+            - csv_plays
+            - jspf
+            - m3u8
+            - xspf
     profile:
       advanced: true
       example: "Matt"
