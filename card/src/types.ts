@@ -41,6 +41,8 @@ export interface MixtapeApp {
   ha_url: string;
   /** Sign out: Mixtape and Home Assistant forget the phone's access. */
   sign_out(): Promise<void>;
+  /** A speaker tapped in the phone's media controls: the card controls it. A new `seq` each tap. */
+  control?: { entity_id: string; seq: number } | null;
 }
 
 export interface Hass {

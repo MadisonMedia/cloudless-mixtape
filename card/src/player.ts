@@ -203,6 +203,7 @@ export class MixtapePlayer extends LitElement {
   /** Inside the Mixtape app: the phone's own media player, once Mixtape found it. */
   @state() private _appEntity: string | null = null;
   private _appKey = "";
+  private _appControlSeq = 0;
 
   /** Another player this card controls for now, chosen in the devices tab. */
   @state() private _remote: string | null = null;
@@ -349,6 +350,17 @@ export class MixtapePlayer extends LitElement {
     this._hintUpdate();
     this._announceInterruption();
     this._findAppPlayer();
+    this._applyAppControl();
+  }
+
+  /** Inside the Mixtape app: a speaker tapped in the phone's media controls becomes the one shown. */
+  private _applyAppControl(): void {
+    const control = this._hass?.mixtape_app?.control;
+    if (!control || control.seq === this._appControlSeq) return;
+    const player = this._snapshot?.players.find((entry) => entry.entity_id === control.entity_id);
+    if (!player) return; // once the snapshot knows it
+    this._appControlSeq = control.seq;
+    this._control(player);
   }
 
   /**
