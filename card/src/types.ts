@@ -493,6 +493,14 @@ export interface MediaItem extends VersionFields {
   shared?: boolean;
   own?: boolean;
   owner_name?: string;
+  /** One of the profile's own playlists: whether Mixtape mirrors it back to Music Assistant, and that it can be changed. */
+  mirror?: boolean;
+  editable?: boolean;
+  /** A playlist a service keeps by itself: only shown, not taken over. */
+  automatic?: boolean;
+  /** A song of an own playlist: its place (from 0), and whether any service can play it. */
+  position?: number;
+  available?: boolean;
 }
 
 export interface MediaPage {
@@ -502,6 +510,22 @@ export interface MediaPage {
 }
 
 export type SearchResult = Record<SearchType, MediaItem[]>;
+
+/** A song from MusicBrainz that none of the profile's services can play, found by a search. */
+export interface ElsewhereSong {
+  mbid: string;
+  title: string;
+  version: string;
+  artists: string[];
+  album: string;
+  year: number | null;
+  duration: number;
+  isrcs: string[];
+  score: number;
+  song_id: number | null;
+  /** A search for it at YouTube Music. */
+  youtube: string;
+}
 
 export interface CardConfig {
   type?: string;
@@ -712,6 +736,11 @@ export interface OpenItemData {
   version?: string;
   duration?: number;
   values?: { rating?: number; loved?: boolean; plays?: number; skips?: number; added_at?: number; tags?: string[] };
+  /** A search result at a service that may be the song (catalog_match): where, why it was looked for, and its link. */
+  provider?: string;
+  reason?: "mirror" | "unavailable" | string;
+  item_id?: string;
+  uri?: string;
 }
 
 /**

@@ -17,6 +17,7 @@ import { hasVersions, versionMarks, versionStyles, type TitlePatch } from "./tit
 import type {
   DiscoverResult,
   DiscoverRow,
+  ElsewhereSong,
   Hass,
   MediaItem,
   MediaPage,
@@ -30,6 +31,7 @@ import type {
   TagTarget,
 } from "./types";
 import { recentItems } from "./recent";
+import { startDrag } from "./reorder";
 import { fmtTime, lsGet, lsSet } from "./util";
 
 type Category = MediaType | "recent";
@@ -93,6 +95,8 @@ export class MixtapeLibrary extends LitElement {
   @state() private _more = false;
   @state() private _loading = false;
   @state() private _found: SearchResult | null = null;
+  /** Songs of the search none of the services can play, from MusicBrainz; null until known or when not asked. */
+  @state() private _elsewhere: ElsewhereSong[] | null = null;
   @state() private _stack: Detail[] = [];
   @state() private _open: string | null = null;
   @state() private _confirm: MediaItem | null = null;
@@ -114,6 +118,13 @@ export class MixtapeLibrary extends LitElement {
   @state() private _picked: Map<string, MediaItem> = new Map();
   /** Groups of versions shown unfolded, by group key. */
   @state() private _expanded: Set<string> = new Set();
+  /** An own playlist being renamed: the name as typed; null otherwise. */
+  @state() private _renaming: string | null = null;
+  /** The question before an own playlist is deleted shows. */
+  @state() private _deleting = false;
+  /** A change of an own playlist is on its way. */
+  @state() private _plBusy = false;
+  private _focusRename = false;
 
   private _listKey = "";
   /** The profile and who leads its library, as last loaded; another one reads the list again. */
@@ -670,6 +681,103 @@ export class MixtapeLibrary extends LitElement {
         color: var(--mx-text);
         background: rgba(255, 255, 255, 0.08);
       }
+      .grip {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 30px;
+        height: 44px;
+        margin-right: -6px;
+        color: var(--mx-sub);
+        opacity: 0.55;
+        cursor: grab;
+        touch-action: none;
+        transition: opacity 0.15s;
+      }
+      .grip:hover {
+        opacity: 1;
+      }
+      .grip .ic {
+        width: 20px;
+        height: 20px;
+        fill: currentColor;
+      }
+      .row.shifting {
+        transition: transform calc(var(--mx-t) * 0.22s) cubic-bezier(0.2, 0.8, 0.2, 1);
+      }
+      .row.dragging-row {
+        position: relative;
+        z-index: 5;
+        cursor: grabbing;
+        --mx-swipe-bg: color-mix(in srgb, var(--mx-accent) 14%, #26262e);
+        box-shadow:
+          0 14px 30px rgba(0, 0, 0, 0.5),
+          0 0 0 1px color-mix(in srgb, var(--mx-accent) 40%, transparent);
+      }
+      .row.unavailable .art,
+      .row.unavailable .text,
+      .row.unavailable .time {
+        opacity: 0.45;
+      }
+      .na {
+        font-style: italic;
+      }
+      .own-tools {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: -2px 0 10px;
+      }
+      .rename {
+        display: grid;
+        gap: 8px;
+        min-width: 0;
+      }
+      .rename input {
+        width: 100%;
+        height: 40px;
+        padding: 0 12px;
+        border-radius: 10px;
+        font-size: 15px;
+      }
+      .rename .chips {
+        gap: 6px;
+      }
+      .ask {
+        display: grid;
+        gap: 8px;
+        margin-bottom: 10px;
+        padding: 12px 14px;
+        border-radius: 14px;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid var(--mx-line);
+        font-size: 14px;
+      }
+      .ask .chips {
+        gap: 8px;
+      }
+      .elsewhere .main {
+        cursor: default;
+      }
+      a.yt {
+        flex: none;
+        margin-right: 4px;
+        color: var(--mx-sub);
+        text-decoration: none;
+      }
+      a.yt:hover,
+      a.yt:focus-visible {
+        color: var(--mx-text);
+      }
+      a.pill.yt {
+        min-height: 32px;
+        padding: 0 12px;
+        font-size: 12.5px;
+      }
+      .list .source {
+        padding: 8px 8px 0;
+        font-size: 12px;
+      }
     `,
   ];
 
@@ -695,7 +803,8 @@ export class MixtapeLibrary extends LitElement {
 
   override willUpdate(changed: PropertyValues): void {
     // Rows that move when another one leaves or comes back glide to their new place
-    if (changed.has("_items") || changed.has("_found") || changed.has("_stack")) this._flipBefore = measure(this.renderRoot);
+    // A drag measures before its rows let go of their shifted places; that measure stands
+    if (changed.has("_items") || changed.has("_found") || changed.has("_stack")) this._flipBefore = this._flipBefore ?? measure(this.renderRoot);
     if (this._confirm) this._lastConfirm = this._confirm;
     if (this._removing) this._lastRemoving = this._removing.item;
   }
@@ -714,6 +823,12 @@ export class MixtapeLibrary extends LitElement {
       this._modeStamp = mode;
     }
     if (this.hass && !this._stack.length) this._load();
+    if (this._focusRename) {
+      this._focusRename = false;
+      const input = this.renderRoot.querySelector<HTMLInputElement>(".rename input");
+      input?.focus();
+      input?.select();
+    }
     if (this._scrollTo !== null && changed.has("_stack")) {
       // The list scrolls inside the player's panel
       const scroller = this.parentElement;
@@ -735,12 +850,17 @@ export class MixtapeLibrary extends LitElement {
     if (key === this._listKey) return;
     this._listKey = key;
     window.clearTimeout(this._searchTimer);
+    this._elsewhere = null;
     if (this._searching) {
       this._loading = true;
       this._searchTimer = window.setTimeout(async () => {
         try {
           const found = await this.hass!.callWS<SearchResult>({ type: "cloudless_mixtape/library/search", query, limit: 8 });
-          if (key === this._listKey) this._found = found;
+          if (key === this._listKey) {
+            this._found = found;
+            // Then what none of the services has, which takes longer
+            if (query.length >= 3) void this._searchElsewhere(key, query);
+          }
         } catch (err) {
           if (key === this._listKey) this._found = { track: [], album: [], artist: [], playlist: [] };
           this._fail(err);
@@ -761,6 +881,17 @@ export class MixtapeLibrary extends LitElement {
       return;
     }
     void this._page(key, 0);
+  }
+
+  /** Songs MusicBrainz knows that none of the services can play. Says nothing when it fails. */
+  private async _searchElsewhere(key: string, query: string): Promise<void> {
+    try {
+      const found = await this.hass!.callWS<ElsewhereSong[] | { items?: ElsewhereSong[] }>({ type: "cloudless_mixtape/library/search_elsewhere", query });
+      const songs = Array.isArray(found) ? found : (found?.items ?? []);
+      if (key === this._listKey) this._elsewhere = songs;
+    } catch {
+      // The section stays away
+    }
   }
 
   /** The Discover rows; the backend keeps them a few hours, a refresh builds them anew. */
@@ -809,6 +940,8 @@ export class MixtapeLibrary extends LitElement {
     this._stack = [...this._stack, detail];
     this._open = null;
     this._follow = null;
+    this._renaming = null;
+    this._deleting = false;
     if (item.media_type === "artist") void this._loadFollow(item.uri);
     try {
       const found = await this.hass!.callWS<{ tracks?: MediaItem[]; albums?: MediaItem[] }>({
@@ -817,7 +950,7 @@ export class MixtapeLibrary extends LitElement {
         item_id: item.item_id,
         provider: item.provider,
       });
-      detail.tracks = found.tracks ?? [];
+      detail.tracks = isOwnPlaylist(item) ? ownTracks(found.tracks ?? []) : (found.tracks ?? []);
       detail.albums = found.albums ?? [];
     } catch (err) {
       detail.tracks = [];
@@ -928,9 +1061,13 @@ export class MixtapeLibrary extends LitElement {
     const items = this._items;
     if (!items) return this._renderSkeleton();
     if (!items.length) return html`<p class="sub mx-fade-in">${t(this._category === "tag" ? "tags_none_yet" : "empty_list")}</p>`;
+    // Once Mixtape leads, its own playlists come first; the services' automatic ones follow, only shown
+    const automatic = this._category === "playlist" ? items.filter((item) => item.automatic) : [];
+    const own = automatic.length ? items.filter((item) => !item.automatic) : items;
     return html`${this._category === "track" ? this._selectTools(t) : nothing}
       <div class="list">
-      ${this._rows(t, items, false)}
+      ${this._rows(t, own, false)}
+      ${automatic.length ? html`<h3 class="section">${t("pl_automatic")}</h3>${this._rows(t, automatic, false)}` : nothing}
       ${this._more
         ? html`<button class="pill more" ?disabled=${this._loading} @click=${() => this._page(this._listKey, items.length)}>
             <span>${t(this._loading ? "loading" : "load_more")}</span>
@@ -1038,7 +1175,8 @@ export class MixtapeLibrary extends LitElement {
       );
     const mine = part(true);
     const catalog = part(false);
-    if (!mine.length && !catalog.length) return html`<p class="sub">${t(this._loading ? "loading" : "empty_list")}</p>`;
+    const elsewhere = this._elsewhere ?? [];
+    if (!mine.length && !catalog.length && !elsewhere.length) return html`<p class="sub">${t(this._loading ? "loading" : "empty_list")}</p>`;
     const provider = providerName(catalog[0]?.[1][0]?.provider);
     const section = (heading: string, groups: (readonly [SearchType, MediaItem[]])[], showLibrary: boolean) =>
       groups.length
@@ -1049,22 +1187,59 @@ export class MixtapeLibrary extends LitElement {
       <div class="list">
       ${section(t("in_your_library"), mine, false)}
       ${section(provider ? t("in_catalog", { provider }) : t("in_catalog_any"), catalog, true)}
+      ${elsewhere.length ? this._renderElsewhere(t, elsewhere) : nothing}
     </div>`;
+  }
+
+  /** Songs that exist but none of the services can play: only shown, with a way to look for them on YouTube Music. */
+  private _renderElsewhere(t: Translate, songs: ElsewhereSong[]): TemplateResult {
+    const label = t("elsewhere_youtube");
+    return html`<h3 class="section">${t("elsewhere_title")}</h3>
+      ${repeat(
+        songs,
+        (song) => song.mbid,
+        (song, index) => {
+          const name = song.version ? `${song.title} (${song.version})` : song.title;
+          const line = [song.artists.join(", "), song.album, song.year].filter(Boolean).join(" · ");
+          return html`<div class="row mx-row-in unavailable elsewhere" style="--i:${index}">
+            <div class="line">
+              <div class="main">
+                <span class="art">${icon("music")}</span>
+                <span class="text">
+                  <span class="name">${name}</span>
+                  <span class="by">${line}</span>
+                </span>
+                <span class="time">${song.duration ? fmtTime(song.duration) : ""}</span>
+              </div>
+              ${song.youtube
+                ? this._wide
+                  ? html`<a class="pill quiet yt" href=${song.youtube} target="_blank" rel="noopener noreferrer">${icon("search")}<span>${label}</span></a>`
+                  : html`<a class="icon-btn yt" href=${song.youtube} target="_blank" rel="noopener noreferrer" aria-label="${label}: ${name}" title=${label}>${icon("search")}</a>`
+                : nothing}
+            </div>
+          </div>`;
+        },
+      )}
+      <p class="sub source">${t("elsewhere_source")}</p>`;
   }
 
   private _renderDetail(t: Translate, detail: Detail): TemplateResult {
     const { item, tracks, albums } = detail;
     const round = item.media_type === "artist";
     const songs = (tracks ?? []).filter((entry) => entry.media_type === "track");
+    const own = isOwnPlaylist(item);
+    const renaming = own && this._renaming !== null;
     return html`
       <button class="back" @click=${this._back}>${icon("back")}${t("back")}</button>
       <div class="head">
         ${this._art(item, round)}
-        <div class="text">
-          <span class="name">${title(item)}</span>
-          <span class="by">${item.media_type === "tag" ? tagLine(t, item) : subtitle(item)}</span>
-          ${tracks ? html`<span class="by">${t("count_tracks", { n: tracks.length })}</span>` : nothing}
-        </div>
+        ${renaming
+          ? this._renderRename(t, item)
+          : html`<div class="text">
+              <span class="name">${title(item)}</span>
+              <span class="by">${item.media_type === "tag" ? tagLine(t, item) : own ? (item.mirror ? t("pl_mirrored") : "") : subtitle(item)}</span>
+              ${tracks ? html`<span class="by">${t("count_tracks", { n: tracks.length })}</span>` : nothing}
+            </div>`}
       </div>
       <div class="head-actions">
         <button class="pill primary" ?disabled=${!this.player} @click=${() => this._add(item, "play")}>${icon("play")}<span>${t("play_all")}</span></button>
@@ -1087,9 +1262,15 @@ export class MixtapeLibrary extends LitElement {
           : nothing}
         <button class="pill" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>${icon("more")}</button>
       </div>
+      ${own ? this._renderOwnTools(t, item) : nothing}
       ${!tracks
         ? this._renderSkeleton()
-        : html`<div class="list">
+        : own
+          ? html`<div class="list">
+              ${this._ownRows(t, tracks)}
+              ${!tracks.length ? html`<p class="sub">${t("empty_list")}</p>` : nothing}
+            </div>`
+          : html`<div class="list">
             ${albums.length ? html`<h3>${t("cat_album")}</h3>${this._rows(t, albums, false)}` : nothing}
             ${albums.length && tracks.length ? html`<h3>${t("cat_track")}</h3>` : nothing}
             ${this._rows(t, tracks, false)}
@@ -1098,7 +1279,80 @@ export class MixtapeLibrary extends LitElement {
     `;
   }
 
-  private _renderRow(t: Translate, item: MediaItem, showLibrary: boolean, index = 0, key = item.uri, fold: RowFold = {}): TemplateResult {
+  /** What only an own playlist can do: be renamed, mirrored to Music Assistant or not, and deleted. */
+  private _renderOwnTools(t: Translate, item: MediaItem): TemplateResult {
+    const busy = this._plBusy;
+    return html`<div class="own-tools">
+        <button class="pill quiet" ?disabled=${busy || this._renaming !== null} @click=${() => this._startRename(item)}>
+          ${icon("pencil")}<span>${t("rename")}</span>
+        </button>
+        <button
+          class="pill ${item.mirror ? "on" : "quiet"}"
+          role="switch"
+          aria-checked=${item.mirror ? "true" : "false"}
+          title=${t("pl_mirror_hint")}
+          ?disabled=${busy}
+          @click=${() => this._setMirror(item, !item.mirror)}
+        >
+          ${icon("swap")}<span>${t("pl_mirror")}</span>
+        </button>
+        <button class="pill quiet" ?disabled=${busy} aria-expanded=${this._deleting ? "true" : "false"} @click=${() => (this._deleting = !this._deleting)}>
+          ${icon("trash")}<span>${t("delete")}</span>
+        </button>
+      </div>
+      <cloudless-mixtape-fold
+        .open=${this._deleting}
+        .content=${() => html`<div class="ask" role="alertdialog">
+          <span>${t("pl_delete_question", { name: item.title })}</span>
+          <span class="chips">
+            <button class="pill danger" ?disabled=${this._plBusy} @click=${() => this._deletePlaylist(item)}>${icon("trash")}<span>${t("delete")}</span></button>
+            <button class="pill quiet" @click=${() => (this._deleting = false)}>${t("cancel")}</button>
+          </span>
+        </div>`}
+      ></cloudless-mixtape-fold>`;
+  }
+
+  private _renderRename(t: Translate, item: MediaItem): TemplateResult {
+    const name = (this._renaming ?? "").trim();
+    return html`<form class="rename" @submit=${(event: Event) => this._rename(event, item)}>
+      <input
+        type="text"
+        maxlength="200"
+        required
+        placeholder=${t("playlist_name")}
+        aria-label=${t("playlist_name")}
+        .value=${this._renaming ?? ""}
+        @input=${(event: Event) => (this._renaming = (event.target as HTMLInputElement).value)}
+        @keydown=${(event: KeyboardEvent) => {
+          if (event.key !== "Escape") return;
+          event.stopPropagation();
+          this._renaming = null;
+        }}
+      />
+      <span class="chips">
+        <button class="pill primary" ?disabled=${this._plBusy || !name || name === item.title}>${t("save")}</button>
+        <button type="button" class="pill quiet" @click=${() => (this._renaming = null)}>${t("cancel")}</button>
+      </span>
+    </form>`;
+  }
+
+  /** The songs of an own playlist, in their order. A song that is twice in it gets a key of its own each time. */
+  private _ownRows(t: Translate, tracks: MediaItem[]) {
+    const seen = new Map<string, number>();
+    const entries = tracks.map((item) => {
+      const base = `song:${item.song_id ?? item.item_id}`;
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      return { item, key: count ? `${base}#${count}` : base };
+    });
+    return repeat(
+      entries,
+      (entry) => entry.key,
+      (entry, index) => this._renderRow(t, entry.item, false, index, entry.key, {}, true),
+    );
+  }
+
+  private _renderRow(t: Translate, item: MediaItem, showLibrary: boolean, index = 0, key = item.uri, fold: RowFold = {}, own = false): TemplateResult {
     const settings = this.snapshot?.settings;
     const stars = settings?.rating_mode === "stars";
     const track = item.media_type === "track";
@@ -1114,17 +1368,21 @@ export class MixtapeLibrary extends LitElement {
         : item.favorite
           ? html`<span class="mark">${icon("heart")}</span>`
           : nothing;
-    const swipe = this._swipe(t, item);
+    const swipe = this._swipe(t, item, own);
     const rateable = track && !!settings && !!(item.song_id || item.uri);
-    const ghost = this._ghosts.get(item.uri);
+    const ghost = own ? undefined : this._ghosts.get(item.uri);
     const selecting = this._selecting;
-    const picked = selecting && track && this._picked.has(item.uri);
+    // A song no service can play has no link: it cannot be picked, queued or opened in the menu
+    const playable = !track || !!item.uri;
+    const pickable = track && playable;
+    const picked = selecting && pickable && this._picked.has(item.uri);
+    const unavailable = own && item.available === false;
     return html`<cloudless-mixtape-swipe
-      class="row mx-row-in ${open && !ghost && !selecting ? "open" : ""} ${picked ? "picked" : ""} ${selecting && !track ? "unpickable" : ""} ${fold.sub ? "sub-version" : ""} ${track && item.blocked ? "blocked" : ""}"
+      class="row mx-row-in ${open && !ghost && !selecting ? "open" : ""} ${picked ? "picked" : ""} ${selecting && !pickable ? "unpickable" : ""} ${fold.sub ? "sub-version" : ""} ${track && item.blocked ? "blocked" : ""} ${own ? "own-row" : ""} ${unavailable ? "unavailable" : ""}"
       style="--i:${index}"
       data-flip=${key}
       data-uri=${item.uri}
-      ?disabled=${!this.player || !!ghost || selecting}
+      ?disabled=${(!this.player && !own) || !!ghost || selecting}
       .removed=${!!ghost && !ghost.restoring}
       .removedText=${t("removed_mark")}
       .undoText=${t("undo")}
@@ -1135,29 +1393,48 @@ export class MixtapeLibrary extends LitElement {
       @mx-undo=${() => void this._undoRemove(item)}
     >
       <div class="line">
+        ${own && !selecting
+          ? html`<span
+              class="grip"
+              data-noswipe
+              aria-hidden="true"
+              title=${t("drag_row")}
+              @pointerdown=${(event: PointerEvent) => this._grip(event)}
+              @click=${(event: Event) => event.stopPropagation()}
+            >
+              ${icon("drag")}
+            </span>`
+          : nothing}
         <button
           class="main"
-          ?disabled=${!!ghost || (selecting && !track)}
-          role=${selecting && track ? "checkbox" : nothing}
-          aria-checked=${selecting && track ? (picked ? "true" : "false") : nothing}
+          ?disabled=${!!ghost || (selecting && !pickable)}
+          role=${selecting && pickable ? "checkbox" : nothing}
+          aria-checked=${selecting && pickable ? (picked ? "true" : "false") : nothing}
           aria-expanded=${track && !wide && !ghost && !selecting ? (open ? "true" : "false") : nothing}
-          @click=${() => !ghost && (selecting ? track && this._pick(item) : this._tap(item, key))}
+          @click=${() => !ghost && (selecting ? pickable && this._pick(item) : this._tap(item, key))}
           @contextmenu=${(event: Event) => {
             event.preventDefault();
             if (!selecting) this._menu(item);
           }}
         >
-          ${selecting && track ? html`<span class="pick mx-fade-in" aria-hidden="true">${icon("check")}</span>` : nothing}
+          ${selecting && pickable ? html`<span class="pick mx-fade-in" aria-hidden="true">${icon("check")}</span>` : nothing}
           ${item.image ? html`<img class="art ${round ? "round" : ""}" src=${item.image} alt="" loading="lazy" draggable="false" />` : this._art(item, round, true)}
           <span class="text">
             <span class="name">${track ? trackTitle(item) : title(item)}</span>
             ${track
-              ? html`<span class="by ver-line">${versionMarks(t, item)}<span class="who">${subtitle(item)}</span></span>`
+              ? html`<span class="by ver-line">${unavailable ? html`<span class="na">${t("pl_unavailable")} · </span>` : nothing}${versionMarks(t, item)}<span class="who"
+                    >${subtitle(item)}</span
+                  ></span>`
               : html`<span class="by">${item.media_type === "tag"
                   ? [tagLine(t, item), t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })].filter(Boolean).join(" · ")
-                  : subtitle(item)}</span>`}
+                  : isOwnPlaylist(item)
+                    ? t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })
+                    : subtitle(item)}</span>`}
           </span>
           ${showLibrary && item.in_library ? html`<span class="mark lib" title=${t("in_library")} aria-label=${t("in_library")}>${icon("check")}</span>` : nothing}
+          ${item.media_type === "playlist" && item.mirror
+            ? html`<span class="mark lib" title=${t("pl_mirrored")} aria-label=${t("pl_mirrored")}>${icon("swap")}</span>`
+            : nothing}
           ${track ? tagDots(item.tags, this.snapshot?.tags) : nothing} ${mark}
           ${track ? html`<span class="time">${item.duration ? fmtTime(item.duration) : ""}</span>` : nothing}
         </button>
@@ -1174,14 +1451,19 @@ export class MixtapeLibrary extends LitElement {
           : nothing}
         ${wide && !ghost && !selecting
           ? html`<span class="inline">
-              <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
+              <button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
                 ${icon("playNext")}
               </button>
-              <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("add_end")} title=${t("add_end")} @click=${() => this._add(item, "end")}>
+              <button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("add_end")} title=${t("add_end")} @click=${() => this._add(item, "end")}>
                 ${icon("addEnd")}
               </button>
               ${rateable ? this._rateButton(t, item, true) : nothing}
-              <button class="icon-btn" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>
+              ${own
+                ? html`<button class="icon-btn" ?disabled=${this._plBusy} aria-label=${t("pl_remove_song")} title=${t("pl_remove_song")} @click=${() => this._unlist(item)}>
+                    ${icon("minus")}
+                  </button>`
+                : nothing}
+              <button class="icon-btn" ?disabled=${!playable} aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>
                 ${icon("more")}
               </button>
             </span>`
@@ -1194,16 +1476,21 @@ export class MixtapeLibrary extends LitElement {
             .content=${() => html`<div class="actions">
               ${rateable ? this._rateButton(t, item, false) : html`<span></span>`}
               <span class="buttons">
-                <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_now")} title=${t("play_now")} @click=${() => this._add(item, "play")}>
+                <button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("play_now")} title=${t("play_now")} @click=${() => this._add(item, "play")}>
                   ${icon("play")}
                 </button>
-                <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
+                <button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
                   ${icon("playNext")}
                 </button>
-                <button class="icon-btn" ?disabled=${!this.player} aria-label=${t("add_end")} title=${t("add_end")} @click=${() => this._add(item, "end")}>
+                <button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("add_end")} title=${t("add_end")} @click=${() => this._add(item, "end")}>
                   ${icon("addEnd")}
                 </button>
-                <button class="icon-btn" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>
+                ${own
+                  ? html`<button class="icon-btn" ?disabled=${this._plBusy} aria-label=${t("pl_remove_song")} title=${t("pl_remove_song")} @click=${() => this._unlist(item)}>
+                      ${icon("minus")}
+                    </button>`
+                  : nothing}
+                <button class="icon-btn" ?disabled=${!playable} aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>
                   ${icon("more")}
                 </button>
               </span>
@@ -1255,7 +1542,7 @@ export class MixtapeLibrary extends LitElement {
   private _shownTracks(): MediaItem[] {
     const detail = this._stack[this._stack.length - 1];
     const items = detail ? (detail.tracks ?? []) : this._searching ? (this._found?.track ?? []) : (this._items ?? []);
-    return items.filter((item) => item.media_type === "track" && !this._ghosts.has(item.uri));
+    return items.filter((item) => item.media_type === "track" && !!item.uri && !this._ghosts.has(item.uri));
   }
 
   private _renderSelectBar(t: Translate): TemplateResult | typeof nothing {
@@ -1287,7 +1574,7 @@ export class MixtapeLibrary extends LitElement {
     // An open list names its songs; an artist means all of theirs, which the integration finds
     const target: TagTarget =
       item.media_type !== "artist" && songs.length
-        ? { uris: songs.map((entry) => entry.uri) }
+        ? { uris: songs.map((entry) => entry.uri).filter(Boolean) }
         : { uris: [item.uri] };
     this._sheet({ kind: "tags", title: t("tags_for", { title: title(item) }), target });
   }
@@ -1385,20 +1672,23 @@ export class MixtapeLibrary extends LitElement {
    * What swiping a row offers. To the right it goes into the queue: a full swipe to the end or next, as set
    * on this device. To the left it goes out of the library, for songs and albums that are in it.
    */
-  private _swipe(t: Translate, item: MediaItem): { start: SwipeAction[]; end: SwipeAction[] } {
-    const removable = (item.media_type === "track" || item.media_type === "album") && item.in_library;
+  private _swipe(t: Translate, item: MediaItem, own = false): { start: SwipeAction[]; end: SwipeAction[] } {
+    // In an own playlist a song goes out of the playlist instead; one no service can play only goes out
+    const removable = !own && (item.media_type === "track" || item.media_type === "album") && item.in_library;
+    const playable = item.media_type !== "track" || !!item.uri;
     const right = this._prefs.library_swipe_right;
     const asks = this._prefs.confirm_library_remove;
-    const key = `${this.hass?.language}|${right}|${removable}|${asks}`;
+    const key = `${this.hass?.language}|${right}|${removable}|${asks}|${own}|${playable}`;
     let cached = this._swipeCache.get(key);
     if (!cached) {
       const next: SwipeAction = { id: "next", label: t("play_next"), icon: "playNext", tone: right === "next" ? "accent" : "muted" };
       const end: SwipeAction = { id: "end", label: t("add_end"), icon: "addEnd", tone: right === "end" ? "accent" : "muted" };
       const play: SwipeAction = { id: "play", label: t("play_now"), icon: "play", tone: "muted" };
       const more: SwipeAction = { id: "more", label: t("more_actions"), icon: "more", tone: "muted" };
+      const unlist: SwipeAction = { id: "unlist", label: t("pl_remove_song"), icon: "minus", tone: "danger" };
       cached = {
-        start: right === "next" ? [next, end, play] : [end, next, play],
-        end: removable ? [{ id: "remove", label: t("remove"), icon: "libRemove", tone: "danger", leaves: !asks }, more] : [more],
+        start: !playable ? [] : right === "next" ? [next, end, play] : [end, next, play],
+        end: own ? (playable ? [unlist, more] : [unlist]) : removable ? [{ id: "remove", label: t("remove"), icon: "libRemove", tone: "danger", leaves: !asks }, more] : [more],
       };
       this._swipeCache.set(key, cached);
     }
@@ -1407,6 +1697,7 @@ export class MixtapeLibrary extends LitElement {
 
   private _swiped(item: MediaItem, id: string, row: MixtapeSwipe): void {
     if (id === "more") this._menu(item);
+    else if (id === "unlist") void this._unlist(item);
     else if (id === "remove") this._askRemove(item, row);
     else void this._add(item, id as Mode, false, row);
   }
@@ -1447,6 +1738,8 @@ export class MixtapeLibrary extends LitElement {
 
   private _back(): void {
     this._endSelect();
+    this._renaming = null;
+    this._deleting = false;
     this._scrollTo = this._scrolls.pop() ?? 0;
     this._navDir = -1;
     this._stack = this._stack.slice(0, -1);
@@ -1635,10 +1928,133 @@ export class MixtapeLibrary extends LitElement {
     return [...this.renderRoot.querySelectorAll<MixtapeSwipe>("cloudless-mixtape-swipe")].find((row) => row.dataset.uri === uri) ?? null;
   }
 
+  // -------------------------------------------------------- own playlists
+
+  /** Read the open playlist again after a change, and let the list of playlists load anew. */
+  private async _reloadDetail(patch: Partial<MediaItem> = {}): Promise<void> {
+    this._listKey = "";
+    const detail = this._stack[this._stack.length - 1];
+    if (!detail || !this.hass) return;
+    const item = { ...detail.item, ...patch };
+    let tracks = detail.tracks;
+    try {
+      const found = await this.hass.callWS<{ tracks?: MediaItem[] }>({
+        type: "cloudless_mixtape/library/open",
+        media_type: item.media_type,
+        item_id: item.item_id,
+        provider: item.provider,
+      });
+      tracks = ownTracks(found.tracks ?? []);
+    } catch (err) {
+      this._fail(err);
+    }
+    // Only if the page is still open
+    const now = this._stack[this._stack.length - 1];
+    if (!now || now.item.uri !== item.uri) return;
+    this._stack = [...this._stack.slice(0, -1), { ...now, item: { ...item, songs: tracks?.length ?? item.songs }, tracks }];
+  }
+
+  /** Change an own playlist; the page shows how it is afterwards. */
+  private async _changePlaylist(item: MediaItem, changes: Record<string, unknown>, patch: Partial<MediaItem> = {}, done?: string): Promise<boolean> {
+    if (!this.hass || this._plBusy) return false;
+    this._plBusy = true;
+    try {
+      await this.hass.callWS({ type: "cloudless_mixtape/playlists/change", playlist_id: Number(item.item_id), ...changes });
+    } catch (err) {
+      this._plBusy = false;
+      this._fail(err);
+      await this._reloadDetail();
+      return false;
+    }
+    this._plBusy = false;
+    if (done) this._toast(done);
+    await this._reloadDetail(patch);
+    return true;
+  }
+
+  private _startRename(item: MediaItem): void {
+    this._renaming = item.title;
+    this._deleting = false;
+    this._focusRename = true;
+  }
+
+  private async _rename(event: Event, item: MediaItem): Promise<void> {
+    event.preventDefault();
+    const name = (this._renaming ?? "").trim();
+    if (!name || name === item.title) return;
+    const t = translator(this.hass);
+    if (await this._changePlaylist(item, { name }, { title: name }, t("pl_renamed", { name }))) this._renaming = null;
+  }
+
+  private _setMirror(item: MediaItem, mirror: boolean): void {
+    const t = translator(this.hass);
+    void this._changePlaylist(item, { mirror }, { mirror }, t(mirror ? "pl_mirror_on" : "pl_mirror_off", { name: item.title }));
+  }
+
+  /** Take one song out of the open playlist, at its place. */
+  private async _unlist(song: MediaItem): Promise<void> {
+    const detail = this._stack[this._stack.length - 1];
+    if (!detail || !isOwnPlaylist(detail.item) || song.position === undefined) return;
+    this._open = null;
+    const t = translator(this.hass);
+    await this._changePlaylist(detail.item, { remove_positions: [song.position] }, {}, t("pl_removed_song", { title: trackTitle(song) }));
+  }
+
+  private async _deletePlaylist(item: MediaItem): Promise<void> {
+    if (!this.hass || this._plBusy) return;
+    const t = translator(this.hass);
+    this._plBusy = true;
+    try {
+      await this.hass.callWS({ type: "cloudless_mixtape/playlists/delete", playlist_id: Number(item.item_id) });
+    } catch (err) {
+      this._fail(err);
+      return;
+    } finally {
+      this._plBusy = false;
+    }
+    this._listKey = "";
+    this._toast(t("pl_deleted", { name: item.title }));
+    if (this._stack[this._stack.length - 1]?.item.uri === item.uri) this._back();
+  }
+
+  /** The handle of a song in an own playlist: dragging starts at once. */
+  private _grip(event: PointerEvent): void {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const row = (event.currentTarget as HTMLElement).closest<HTMLElement>("cloudless-mixtape-swipe");
+    const detail = this._stack[this._stack.length - 1];
+    if (!row || !detail?.tracks || this._plBusy) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this._open = null;
+    startDrag(
+      {
+        scroller: () => this.parentElement,
+        rows: () => [...this.renderRoot.querySelectorAll<HTMLElement>("cloudless-mixtape-swipe.own-row")],
+        drop: (_moved, from, to) => void this._movePlaylistSong(from, to),
+      },
+      row,
+      event.pointerId,
+      event.clientY,
+    );
+  }
+
+  /** A song moved to a new place: the list shows it at once, and the playlist gets the whole new order. */
+  private async _movePlaylistSong(from: number, to: number): Promise<void> {
+    const detail = this._stack[this._stack.length - 1];
+    if (!detail?.tracks) return;
+    const tracks = [...detail.tracks];
+    tracks.splice(to, 0, ...tracks.splice(from, 1));
+    // Measured while the rows still sit where the drag left them, so they glide from there
+    this._flipBefore = measure(this.renderRoot);
+    this._stack = [...this._stack.slice(0, -1), { ...detail, tracks }];
+    await this._changePlaylist(detail.item, { order: tracks.map((track) => Number(track.song_id ?? track.item_id)) });
+  }
+
   // -------------------------------------------------------- rating and menu
 
   /** More for an item: into the library, into a playlist, onto another device. The player shows it. */
   private _menu(item: MediaItem): void {
+    if (item.media_type === "track" && !item.uri) return;
     this.dispatchEvent(new CustomEvent("mx-sheet", { detail: { kind: "item", item }, bubbles: true, composed: true }));
   }
 
@@ -1724,6 +2140,16 @@ function cardLine(t: Translate, item: MediaItem): string {
   if (item.media_type === "artist") return t("cat_artist_one");
   if (item.media_type === "playlist") return item.owner || t("cat_playlist_one");
   return item.artists.join(", ");
+}
+
+/** One of the profile's own playlists in Mixtape, which it can rename, mirror, reorder and delete. */
+function isOwnPlaylist(item: MediaItem): boolean {
+  return item.media_type === "playlist" && item.provider === "mixtape";
+}
+
+/** Songs of an own playlist: one no service can play comes without a link. */
+function ownTracks(tracks: MediaItem[]): MediaItem[] {
+  return tracks.map((track) => (track.uri ? track : { ...track, uri: "" }));
 }
 
 function providerName(provider: string | undefined): string {

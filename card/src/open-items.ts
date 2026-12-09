@@ -4,7 +4,7 @@ import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
 import { repeat } from "lit/directives/repeat.js";
 
-import { translator, type Key, type Translate } from "./i18n";
+import { serviceName, translator, type Key, type Translate } from "./i18n";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
@@ -29,6 +29,8 @@ const DONE: Record<Answer, Key> = {
 
 /** Songs a service dropped come from the sync too, but get a group of their own. */
 const ACCOUNT_GROUP = "account";
+/** Songs looked for at another service, for mirroring or to play again. */
+const CATALOG_GROUP = "catalog";
 
 /** Questions shown per origin before "Show more". */
 const PAGE = 20;
@@ -257,7 +259,7 @@ export class MixtapeOpenItems extends LitElement {
     if (!shown.length) return html`${filter}<p class="sub mx-fade-in">${t("open_items_none")}</p>`;
     const groups: Group[] = [];
     for (const item of shown) {
-      const key = item.kind === "account_removed" ? ACCOUNT_GROUP : item.origin;
+      const key = item.kind === "account_removed" ? ACCOUNT_GROUP : item.kind === "catalog_match" ? CATALOG_GROUP : item.origin;
       const group = groups.find((entry) => entry.key === key);
       if (group) group.items.push(item);
       else groups.push({ key, items: [item] });
@@ -285,6 +287,7 @@ export class MixtapeOpenItems extends LitElement {
   /** "Import of 3 December", "From your services" or "Sync". */
   private _originName(t: Translate, origin: string, items: OpenItem[]): string {
     if (origin === ACCOUNT_GROUP) return t("open_from_accounts");
+    if (origin === CATALOG_GROUP) return t("open_from_catalog");
     if (!origin.startsWith("import:")) return t("open_from_sync");
     const at = Math.min(...items.map((item) => item.created_at).filter(Boolean));
     const date = Number.isFinite(at)
@@ -361,6 +364,16 @@ export class MixtapeOpenItems extends LitElement {
           </div>`;
         break;
       }
+      case "catalog_match": {
+        // A search at another service found what may be the song; only a person can tell for sure
+        const service = serviceName(t, String(item.data.account || item.data.provider || ""));
+        body = html`${head("open_catalog_match")} ${this._renderSong(t, item.song)} ${this._renderFound(t, item.data, service)}
+          <p class="sub">${item.data.reason === "unavailable" ? t("open_catalog_unavailable") : t("open_catalog_mirror", { service })}</p>
+          <div class="chips">
+            ${button("merge", "open_catalog_yes", "primary", "merge", !item.song)} ${button("apart", "open_catalog_no", "", "linkOff")} ${putOff} ${ignore}
+          </div>`;
+        break;
+      }
       default: {
         // Merging or keeping apart needs both songs; a question about a song that is gone can only go
         const gap = Math.round(Math.abs(item.data?.gap ?? 0));
@@ -392,6 +405,17 @@ export class MixtapeOpenItems extends LitElement {
             ${brings.plays ? html`<span>${t("open_file_plays", { n: brings.plays.toLocaleString(language) })}</span>` : nothing}
           </span>`
         : nothing}
+    </div>`;
+  }
+
+  /** What the search at a service found: "Found at Spotify", its name, artists, album and length. */
+  private _renderFound(t: Translate, data: OpenItemData, service: string): TemplateResult {
+    const name = data.version ? `${data.title ?? ""} (${data.version})` : (data.title ?? "");
+    const line = [(data.artists ?? []).join(", "), data.album ?? "", data.duration ? fmtTime(data.duration) : ""].filter(Boolean).join(" · ");
+    return html`<div class="file">
+      <span class="label">${t("open_catalog_found", { service })}</span>
+      <span class="name">${name}</span>
+      ${line ? html`<span class="by">${line}</span>` : nothing}
     </div>`;
   }
 
@@ -476,7 +500,7 @@ export class MixtapeOpenItems extends LitElement {
       action === "later"
         ? (this._items ?? []).map((entry) => (entry.id === item.id ? { ...entry, state: "later" } : entry))
         : (this._items ?? []).filter((entry) => entry.id !== item.id);
-    this._toast(t(action === "merge" && item.kind === "import_match" ? "open_matched" : DONE[action]));
+    this._toast(t(action === "merge" && (item.kind === "import_match" || item.kind === "catalog_match") ? "open_matched" : DONE[action]));
   }
 
   private _fail(err: any): void {
