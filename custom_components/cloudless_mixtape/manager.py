@@ -28,7 +28,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
 
 from .apps import AppAccess
 from .const import (
@@ -113,6 +113,10 @@ SYNC_DEBOUNCE = 20  # seconds after Music Assistant finished its own sync
 PROCESS_DELAY = 4.0
 QUEUE_LIMIT = 200  # upcoming items a player surface gets at most
 EXPORT_DIR = "export"
+SETTING_AUTO_EXPORT = "auto_export"
+SETTING_AUTO_EXPORT_LAST = "auto_export_last"
+AUTO_EXPORT_HOUR = 3
+AUTO_EXPORT_DEFAULTS: dict[str, Any] = {"enabled": False, "keep": 14, "monthly": True, "folder": "", "everyone": True}
 IMPORT_DIR = "import"
 EXPORT_OML = "oml"
 EXPORT_CSV = "csv"
@@ -204,6 +208,7 @@ class MixtapeManager:
         self._unsub_interval: Any = None
         self._unsub_playlists: Any = None
         self._unsub_daily: Any = None
+        self._unsub_nightly: Any = None
         self.token_expires: int | None = None  # when the Music Assistant token runs out
         self._follow_lock = asyncio.Lock()
         self._discover: dict[int, dict[str, Any]] = {}  # profile -> suggestions and when they were built
@@ -239,10 +244,16 @@ class MixtapeManager:
                 self.hass, self._async_playlist_interval, timedelta(minutes=PLAYLIST_INTERVAL)
             )
         self._unsub_daily = async_track_time_interval(self.hass, self._async_daily, DAILY)
+        self._unsub_nightly = async_track_time_change(
+            self.hass, self._async_nightly, hour=AUTO_EXPORT_HOUR, minute=17, second=0
+        )
 
     async def async_stop(self) -> None:
         self._stopping = True
         self.groups.stop()
+        if self._unsub_nightly is not None:
+            self._unsub_nightly()
+            self._unsub_nightly = None
         if self._unsub_daily is not None:
             self._unsub_daily()
         if self._unsub_interval is not None:
@@ -783,6 +794,101 @@ class MixtapeManager:
             await self.async_write_playlists()
         await self._async_check_token()
         await self.async_check_follows(due_only=True)
+
+    # -------------------------------------------------------------- auto export
+
+    def auto_export_settings(self) -> dict[str, Any]:
+        stored = self.library.get_setting(SETTING_AUTO_EXPORT, {}) or {}
+        return {**AUTO_EXPORT_DEFAULTS, **{k: v for k, v in stored.items() if k in AUTO_EXPORT_DEFAULTS}}
+
+    async def async_auto_export_state(self) -> dict[str, Any]:
+        settings = await self.hass.async_add_executor_job(self.auto_export_settings)
+        last = await self.hass.async_add_executor_job(self.library.get_setting, SETTING_AUTO_EXPORT_LAST, None)
+        folder = self._auto_folder(settings)
+        files = await self.hass.async_add_executor_job(
+            lambda: (
+                sorted((p.name for p in folder.glob("mixtape_*.oml.json.gz")), reverse=True) if folder.is_dir() else []
+            )
+        )
+        return {**settings, "default_folder": str(self.export_dir / "auto"), "last": last, "files": files}
+
+    async def async_set_auto_export(self, changes: dict[str, Any]) -> dict[str, Any]:
+        settings = {**await self.hass.async_add_executor_job(self.auto_export_settings), **changes}
+        folder = str(settings.get("folder") or "").strip()
+        if folder:
+            path = Path(folder)
+            if not path.is_absolute() or not (
+                self.hass.config.is_allowed_path(folder) or path.is_relative_to(self.hass.config.config_dir)
+            ):
+                raise MixtapeError("folder_not_allowed", folder)
+        settings["folder"] = folder
+        settings["keep"] = max(1, min(365, int(settings["keep"])))
+        await self.hass.async_add_executor_job(self.library.set_setting, SETTING_AUTO_EXPORT, settings)
+        return await self.async_auto_export_state()
+
+    def _auto_folder(self, settings: dict[str, Any]) -> Path:
+        return Path(settings["folder"]) if settings.get("folder") else self.export_dir / "auto"
+
+    async def _async_nightly(self, _now: Any) -> None:
+        settings = await self.hass.async_add_executor_job(self.auto_export_settings)
+        if settings["enabled"]:
+            await self.async_auto_export()
+
+    async def async_auto_export(self, force: bool = False) -> dict[str, Any] | None:
+        """Write the regular export if something changed since the last one, and tidy the folder."""
+        try:
+            return await self.hass.async_add_executor_job(self._auto_export, force)
+        except OSError as err:
+            _LOGGER.warning("Could not write the regular export: %s", err)
+            raise MixtapeError("export_failed", str(err)) from err
+
+    def _auto_export(self, force: bool) -> dict[str, Any] | None:
+        settings = self.auto_export_settings()
+        with self.db.lock:
+            row = self.db.conn.execute(
+                """SELECT (SELECT COALESCE(MAX(id), 0) FROM changes) || ':' || (SELECT COALESCE(MAX(id), 0) FROM plays)
+                   || ':' || (SELECT COUNT(*) FROM profile_songs WHERE in_library = 1)"""
+            ).fetchone()
+        mark = str(row[0])
+        last = self.library.get_setting(SETTING_AUTO_EXPORT_LAST, None) or {}
+        if not force and last.get("mark") == mark:
+            return None
+        folder = self._auto_folder(settings)
+        folder.mkdir(parents=True, exist_ok=True)
+        profiles = (
+            self.library.profiles()
+            if settings["everyone"]
+            else [p for p in self.library.profiles() if p["id"] == self.main_profile]
+        )
+        with self.db.lock:
+            document = oml.build(
+                self.db.conn,
+                profiles,
+                {"plays": oml.PLAYS_ALL, "known": True, "settings": True},
+                generator=f"Cloudless Mixtape {self.frontend_version}".strip(),
+                backend=self.library.backend,
+            )
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        name = f"mixtape_{stamp}_{'all' if settings['everyone'] else f'p{self.main_profile}'}{oml.EXTENSION}.gz"
+        (folder / name).write_bytes(gzip.compress(json.dumps(document, ensure_ascii=False).encode("utf-8")))
+        self._prune_auto(folder, settings)
+        state = {"mark": mark, "at": int(time.time()), "name": name, "folder": str(folder)}
+        self.library.set_setting(SETTING_AUTO_EXPORT_LAST, state)
+        return state
+
+    @staticmethod
+    def _prune_auto(folder: Path, settings: dict[str, Any]) -> None:
+        """Keep the newest files, and the first of each month for a year if wanted."""
+        files = sorted(folder.glob("mixtape_*.oml.json.gz"), key=lambda p: p.name, reverse=True)
+        keep = set(files[: settings["keep"]])
+        if settings["monthly"]:
+            months: dict[str, Path] = {}
+            for path in sorted(files, key=lambda p: p.name):
+                months.setdefault(path.name[8:15], path)  # mixtape_YYYY-MM
+            keep.update(sorted(months.values(), key=lambda p: p.name, reverse=True)[:12])
+        for path in files:
+            if path not in keep:
+                path.unlink(missing_ok=True)
 
     async def _async_daily(self, _now: Any) -> None:
         await self._async_check_token()

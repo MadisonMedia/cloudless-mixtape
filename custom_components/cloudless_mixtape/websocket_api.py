@@ -990,6 +990,34 @@ async def ws_import_jobs(hass: HomeAssistant, connection: Any, msg: dict[str, An
     return await manager.async_import_jobs(_pid(msg))
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/export/auto"}, admin=True)
+async def ws_export_auto(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The regular export: settings, the last run and the files there are."""
+    return await manager.async_auto_export_state()
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/export/auto/set",
+        vol.Optional("enabled"): bool,
+        vol.Optional("keep"): vol.All(int, vol.Range(min=1, max=365)),
+        vol.Optional("monthly"): bool,
+        vol.Optional("folder"): str,
+        vol.Optional("everyone"): bool,
+    },
+    admin=True,
+)
+async def ws_export_auto_set(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    changes = {key: msg[key] for key in ("enabled", "keep", "monthly", "folder", "everyone") if key in msg}
+    return await manager.async_set_auto_export(changes)
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/export/auto/run"}, admin=True)
+async def ws_export_auto_run(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Write the regular export now, changed or not."""
+    return await manager.async_auto_export(force=True)
+
+
 _FILTERS = {
     vol.Optional("user_id"): str,
     vol.Optional("origin"): str,
@@ -1154,6 +1182,9 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_import_undo,
         ws_import_discard,
         ws_import_jobs,
+        ws_export_auto,
+        ws_export_auto_set,
+        ws_export_auto_run,
         ws_changes,
         ws_change_parts,
         ws_changes_undo,

@@ -74,3 +74,18 @@ async def test_a_table_without_known_columns_asks(hass: HomeAssistant, manager, 
     assert preview["stats"]["sure"] == 1
     # The upload is used up
     assert not (await send(hass, ws, "import/preview", upload=sent["upload"]))["success"]
+
+
+async def test_regular_export(hass: HomeAssistant, manager, hass_ws_client, tmp_path) -> None:
+    ws = await hass_ws_client(hass)
+    state = (await send(hass, ws, "export/auto"))["result"]
+    assert (state["enabled"], state["keep"], state["monthly"]) == (False, 14, True)
+    assert not (await send(hass, ws, "export/auto/set", folder="/etc"))["success"]
+    state = (await send(hass, ws, "export/auto/set", enabled=True, keep=2))["result"]
+    assert state["enabled"] and state["keep"] == 2
+    first = (await send(hass, ws, "export/auto/run"))["result"]
+    assert first["name"].endswith("_all.oml.json.gz")
+    # Nothing changed: the nightly run writes nothing
+    assert await manager.async_auto_export() is None
+    state = (await send(hass, ws, "export/auto"))["result"]
+    assert state["files"] == [first["name"]]
