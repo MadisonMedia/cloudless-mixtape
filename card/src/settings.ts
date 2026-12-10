@@ -314,6 +314,7 @@ export class MixtapeSettings extends LitElement {
       <cloudless-mixtape-library-mode
         .hass=${this.hass}
         .snapshot=${this.snapshot}
+        .profiles=${this._profiles}
         @mx-library-mode=${this._onLibraryMode}
       ></cloudless-mixtape-library-mode>
       ${mixtape

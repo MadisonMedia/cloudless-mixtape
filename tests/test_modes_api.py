@@ -50,9 +50,10 @@ async def test_switch_to_mixtape_and_back(hass: HomeAssistant, manager, hass_ws_
     state = (await send(hass, ws, "library_mode"))["result"]
     assert (state["mode"], state["can_switch"], state["songs"]) == ("ma", True, 2)
 
-    result = await send(hass, ws, "library_mode/set", mode="mixtape", how="take")
+    result = await send(hass, ws, "library_mode/set", mode="mixtape", how="take", share="everyone")
     assert result["success"], result
     assert manager.settings_of(manager.main_profile)["library_mode"] == "mixtape"
+    assert (await send(hass, ws, "sources"))["result"]["own"][0]["everyone"] is True
 
     # The library now lives in Mixtape: browsing reads it from there
     page = (await send(hass, ws, "library/list", media_type="track"))["result"]

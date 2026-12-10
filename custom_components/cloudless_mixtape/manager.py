@@ -1965,15 +1965,37 @@ class MixtapeManager:
         return await self.hass.async_add_executor_job(self.library.mode_state, profile)
 
     async def async_switch_mode(
-        self, mode: str, actor: Actor, how: str, only_mixtape: str, only_backend: str
+        self,
+        mode: str,
+        actor: Actor,
+        how: str,
+        only_mixtape: str,
+        only_backend: str,
+        share: str | None = None,
+        share_profiles: list[int] | None = None,
     ) -> dict[str, Any]:
-        """Hand a profile's library to Mixtape or give it back to Music Assistant."""
+        """Hand a profile's library to Mixtape or give it back to Music Assistant.
+
+        Taking over is when sharing starts to matter, so the person says then whether others go on
+        playing from the profile's accounts: everyone (as before), some, or nobody.
+        """
         try:
             result = await self.hass.async_add_executor_job(
                 self.library.switch_mode, actor.profile_id, mode, how, only_mixtape, only_backend, actor
             )
+            if mode == MODE_MIXTAPE and share is not None and result.get("changed"):
+
+                def apply_sharing() -> None:
+                    for account in self.library.accounts_of(actor.profile_id):
+                        self.library.set_account_sharing(
+                            account, share == "everyone", (share_profiles or []) if share == "some" else [], actor
+                        )
+
+                await self.hass.async_add_executor_job(apply_sharing)
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
+        except KeyError as err:
+            raise MixtapeError("unknown_profile") from err
         await self._async_refresh_settings()
         await self._async_flush_pushes()
         await self._async_refresh_songs()

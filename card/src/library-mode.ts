@@ -8,7 +8,7 @@ import { serviceName, translator, type Key, type Translate } from "./i18n";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
-import type { Hass, LibraryMode, LibraryModeState, OnRemoved, Snapshot, SyncAccount, SyncDirection } from "./types";
+import type { Hass, LibraryMode, LibraryModeState, OnRemoved, ProfileInfo, Snapshot, SyncAccount, SyncDirection } from "./types";
 
 type How = "take" | "empty" | "resume";
 type OnlyMixtape = "add" | "keep" | "discard";
@@ -33,6 +33,11 @@ export class MixtapeLibraryMode extends LitElement {
   @state() private _how: How = "take";
   @state() private _onlyMixtape: OnlyMixtape = "keep";
   @state() private _onlyBackend: OnlyBackend = "show";
+  /** Taking over: whether others go on playing from this profile's accounts. */
+  @state() private _share: "everyone" | "some" | "none" = "everyone";
+  @state() private _shareWith: Set<number> = new Set();
+  /** All profiles, to ask whom to share with. */
+  @property({ attribute: false }) profiles: ProfileInfo[] | null = null;
   @state() private _busy = false;
   /** The account whose settings are on their way. */
   @state() private _saving: string | null = null;
@@ -275,12 +280,41 @@ export class MixtapeLibraryMode extends LitElement {
         ${state.saved > 0 ? this._choice(how, "resume", t("lm_resume"), t("lm_resume_hint", { n: n(state.saved) }), pick) : nothing}
       </div>
       <p class="sub">${t("lm_to_mixtape_note")}</p>
-      <p class="sub">${t("lm_to_mixtape_share")}</p>
+      ${this._renderShare(t)}
       <div class="chips">
         <button class="pill primary" ?disabled=${this._busy} @click=${() => this._switch("mixtape", how)}>${icon("swap")}<span>${t("lm_switch")}</span></button>
         <button class="pill quiet" @click=${() => (this._switching = false)}>${t("cancel")}</button>
       </div>
     </div>`;
+  }
+
+  /** Whether other profiles go on playing from the accounts: asked when it starts to matter. */
+  private _renderShare(t: Translate): TemplateResult | typeof nothing {
+    const own = this.snapshot?.profile?.id;
+    const others = (this.profiles ?? []).filter((entry) => entry.id !== own);
+    if (!others.length) return nothing;
+    const pick = (value: "everyone" | "some" | "none") => (this._share = value);
+    const toggle = (id: number) => {
+      const next = new Set(this._shareWith);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      this._shareWith = next;
+    };
+    return html`<h4>${t("lm_share_title")}</h4>
+      <div class="choices" role="radiogroup" aria-label=${t("lm_share_title")}>
+        ${this._choice(this._share, "everyone", t("lm_share_everyone"), t("lm_share_everyone_hint"), pick)}
+        ${this._choice(this._share, "some", t("lm_share_some"), t("lm_share_some_hint"), pick)}
+        ${this._choice(this._share, "none", t("lm_share_none"), t("lm_share_none_hint"), pick)}
+      </div>
+      ${this._share === "some"
+        ? html`<div class="chips">
+            ${others.map(
+              (entry) =>
+                html`<button class="pill ${this._shareWith.has(entry.id) ? "primary" : "quiet"}" role="checkbox" aria-checked=${this._shareWith.has(entry.id) ? "true" : "false"} @click=${() => toggle(entry.id)}>${entry.name}</button>`,
+            )}
+          </div>`
+        : nothing}
+      <p class="sub">${t("lm_share_later")}</p>`;
   }
 
   private _renderToMa(t: Translate, state: LibraryModeState): TemplateResult {
@@ -385,6 +419,8 @@ export class MixtapeLibraryMode extends LitElement {
       return;
     }
     this._how = "take";
+    this._share = "everyone";
+    this._shareWith = new Set();
     this._onlyMixtape = "keep";
     this._onlyBackend = "show";
     this._switching = true;
@@ -399,7 +435,14 @@ export class MixtapeLibraryMode extends LitElement {
     try {
       await this.hass.callWS(
         mode === "mixtape"
-          ? { type: "cloudless_mixtape/library_mode/set", mode, how }
+          ? {
+              type: "cloudless_mixtape/library_mode/set",
+              mode,
+              how,
+              ...((this.profiles ?? []).some((entry) => entry.id !== this.snapshot?.profile?.id)
+                ? { share: this._share, share_profiles: [...this._shareWith] }
+                : {}),
+            }
           : { type: "cloudless_mixtape/library_mode/set", mode, only_mixtape: this._onlyMixtape, only_backend: this._onlyBackend },
       );
       this._switching = false;

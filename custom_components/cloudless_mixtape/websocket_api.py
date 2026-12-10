@@ -933,6 +933,9 @@ async def ws_library_mode(hass: HomeAssistant, connection: Any, msg: dict[str, A
             [ONLY_MIXTAPE_ADD, ONLY_MIXTAPE_KEEP, ONLY_MIXTAPE_DISCARD]
         ),
         vol.Optional("only_backend", default=ONLY_MA_SHOW): vol.In([ONLY_MA_SHOW, ONLY_MA_REMOVE]),
+        # Taking over: may other profiles go on playing from the profile's accounts?
+        vol.Optional("share"): vol.In(["everyone", "some", "none"]),
+        vol.Optional("share_profiles", default=[]): [int],
     }
 )
 async def ws_library_mode_set(
@@ -940,7 +943,13 @@ async def ws_library_mode_set(
 ) -> Any:
     """Hand the profile's library to Mixtape, or give it back to Music Assistant."""
     return await manager.async_switch_mode(
-        msg["mode"], msg["_actor"], msg["how"], msg["only_mixtape"], msg["only_backend"]
+        msg["mode"],
+        msg["_actor"],
+        msg["how"],
+        msg["only_mixtape"],
+        msg["only_backend"],
+        msg.get("share"),
+        msg["share_profiles"],
     )
 
 
