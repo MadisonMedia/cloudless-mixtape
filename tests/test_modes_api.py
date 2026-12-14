@@ -108,6 +108,36 @@ async def test_rotation_passes_over_what_cannot_play(
     assert [entry["title"] for entry in queue["result"]["unavailable"]] == ["Lost"]
 
 
+async def test_accounts_hold_no_more_than_a_library_mixtape_leads(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    fake_ma.provider_settings[(ACCOUNT, "library_sync_album_tracks")] = True
+    fake_ma.provider_settings[(ACCOUNT, "library_sync_playlist_tracks")] = ["Replay 2022"]
+    ws = await hass_ws_client(hass)
+    (account,) = (await send(hass, ws, "library_mode"))["result"]["accounts"]
+    assert account["imports"] == {"album_tracks": True, "playlist_tracks": ["Replay 2022"]}
+
+    # Only Music Assistant leads: nothing to align
+    assert not (await send(hass, ws, "library_mode/align"))["success"]
+
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="empty"))["success"]
+    song = await hass.async_add_executor_job(manager.library.song_for_uri, "library://track/1")
+    await hass.async_add_executor_job(manager.library.set_many_in_library, [song], True, Actor(manager.main_profile))
+    (account,) = (await send(hass, ws, "library_mode"))["result"]["accounts"]
+    assert account["extra"] == 1
+
+    # An account that is only read is left alone
+    assert (await send(hass, ws, "accounts/sync", account=ACCOUNT, direction="read"))["success"]
+    assert (await send(hass, ws, "library_mode/align"))["result"] == {"queued": 0}
+
+    assert (await send(hass, ws, "accounts/sync", account=ACCOUNT, direction="both"))["success"]
+    assert (await send(hass, ws, "library_mode/align"))["result"] == {"queued": 1}
+    await settle(hass)
+    assert set(fake_ma.tracks) == {"1"}
+    (account,) = (await send(hass, ws, "library_mode"))["result"]["accounts"]
+    assert (account["extra"], account["removing"]) == (0, 0)
+
+
 async def test_sources_and_sharing(hass: HomeAssistant, manager, hass_ws_client) -> None:
     ws = await hass_ws_client(hass)
     sources = (await send(hass, ws, "sources"))["result"]
@@ -144,6 +174,14 @@ async def test_playlists_once_mixtape_leads(
             {"media_type": "playlist", "item_id": key, "provider": "library", "name": f"List {key}",
              "uri": f"library://playlist/{key}", "is_editable": True}
             for key in fake_ma.playlists
+        ] + [
+            # An automatic one of the service, and one of Music Assistant's own that draws from its library
+            {"media_type": "playlist", "item_id": "50", "provider": "library", "name": "Replay 2022",
+             "uri": "library://playlist/50", "is_editable": False,
+             "provider_mappings": [{"provider_domain": "apple_music", "item_id": "pl.1"}]},
+            {"media_type": "playlist", "item_id": "51", "provider": "library", "name": "500 Random tracks",
+             "uri": "library://playlist/51", "is_editable": False,
+             "provider_mappings": [{"provider_domain": "builtin", "item_id": "random_tracks"}]},
         ]  # fmt: skip
 
     fake_ma.answers["music/playlists/library_items"] = listed
@@ -153,6 +191,7 @@ async def test_playlists_once_mixtape_leads(
     page = (await send(hass, ws, "library/list", media_type="playlist"))["result"]
     (own,) = [item for item in page["items"] if item["provider"] == "mixtape"]
     assert own["title"] == "List 1" and own["songs"] == 1
+    assert [item["title"] for item in page["items"] if item.get("automatic")] == ["Replay 2022"]
 
     # Adding in Mixtape goes back to Music Assistant
     targets = (await send(hass, ws, "library/playlists"))["result"]

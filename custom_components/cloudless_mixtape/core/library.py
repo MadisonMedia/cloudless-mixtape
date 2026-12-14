@@ -139,6 +139,14 @@ _OWNED_BY = """(
 )"""
 
 
+# A question whether two songs are one recording only matters once both are in the profile's library
+_PAIR_IN_LIBRARY = f"""(open_items.kind != '{OPEN_SAME_RECORDING}' OR (
+    EXISTS (SELECT 1 FROM profile_songs ps WHERE ps.profile_id = :pid AND ps.song_id = open_items.song_id
+            AND ps.in_library = 1)
+    AND EXISTS (SELECT 1 FROM profile_songs ps WHERE ps.profile_id = :pid AND ps.song_id = open_items.other_id
+                AND ps.in_library = 1)))"""
+
+
 class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
     """The songs Mixtape knows, in and outside the backend's library, and the profiles that use them."""
 
@@ -1776,8 +1784,9 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         with self.db.lock:
             rows = self.db.conn.execute(
                 f"""SELECT * FROM open_items WHERE state IN ({marks}) AND (profile_id IS NULL OR profile_id = ?)
+                    AND {_PAIR_IN_LIBRARY.replace(":pid", "?")}
                     ORDER BY state = 'later', created_at, id""",
-                (*wanted, pid),
+                (*wanted, pid, pid, pid),
             ).fetchall()
             songs = {
                 row["id"]: row
@@ -1824,8 +1833,9 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         pid = self._pid(profile)
         with self.db.lock:
             row = self.db.conn.execute(
-                "SELECT COUNT(*) FROM open_items WHERE state = 'open' AND (profile_id IS NULL OR profile_id = ?)",
-                (pid,),
+                f"""SELECT COUNT(*) FROM open_items WHERE state = 'open' AND (profile_id IS NULL OR profile_id = :pid)
+                    AND {_PAIR_IN_LIBRARY}""",
+                {"pid": pid},
             ).fetchone()
         return int(row[0])
 

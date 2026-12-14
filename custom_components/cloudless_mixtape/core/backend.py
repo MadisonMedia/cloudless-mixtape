@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Protocol
+from typing import Any, Protocol
 
 from .models import BackendTrack, MediaEntry, QueueEntry, QueueInfo
 
@@ -28,6 +28,13 @@ class MusicBackend(Protocol):
 
     async def set_favorite(self, item_id: str, favorite: bool) -> None:
         """Set or clear the favorite of a library track."""
+
+    async def import_settings(self, account: str) -> dict[str, Any] | None:
+        """Whether the backend takes more into an account's library than the service holds there.
+
+        `album_tracks`: every track of each album; `playlist_tracks`: the playlists whose tracks it takes.
+        None if the backend does not say.
+        """
 
     async def queues(self) -> list[QueueInfo]:
         """All queues, one per player."""

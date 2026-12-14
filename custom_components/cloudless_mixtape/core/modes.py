@@ -98,6 +98,15 @@ class LibraryModes:
         pid = self._pid(profile)
         with self.db.lock:
             rows = self._accounts_by_size(self.db.conn, pid)
+            extra = self._extra_at_accounts(self.db.conn, pid)
+            removing = {
+                row["account"]: row["songs"]
+                for row in self.db.conn.execute(
+                    """SELECT account, COUNT(*) AS songs FROM pending_pushes WHERE action = ? AND tries < ?
+                       GROUP BY account""",
+                    (PUSH_REMOVE, MAX_TRIES),
+                )
+            }
         result = []
         for index, row in enumerate(rows):
             direction = row["direction"] if row["direction"] in DIRECTIONS else None
@@ -114,9 +123,46 @@ class LibraryModes:
                     "effective_direction": effective,
                     "on_removed": on_removed,
                     "effective_on_removed": on_removed or default_on_removed(effective),
+                    # What the account holds beyond the library, and what is on its way out at Music Assistant
+                    "extra": len(extra.get(row["id"], set())),
+                    "removing": removing.get(row["id"], 0),
                 }
             )
         return result
+
+    def _extra_at_accounts(self: Library, conn: sqlite3.Connection, pid: int) -> dict[str, set[int]]:
+        """Per account of a profile: the songs it holds that are not in the profile's library nor being removed."""
+        here = self._in_library(conn, pid)
+        found: dict[str, set[int]] = {}
+        for row in conn.execute(
+            """SELECT DISTINCT ia.account, b.song_id FROM item_accounts ia
+               JOIN backend_items b ON b.backend = ia.backend AND b.item_id = ia.item_id
+               JOIN accounts a ON a.id = ia.account
+               WHERE b.present = 1 AND b.song_id IS NOT NULL AND COALESCE(a.profile_id, ?) = ?
+               AND NOT EXISTS (SELECT 1 FROM pending_pushes p WHERE p.account = ia.account
+                               AND p.song_id = b.song_id AND p.action = ? AND p.tries < ?)""",
+            (self.main_profile, pid, PUSH_REMOVE, MAX_TRIES),
+        ):
+            if int(row["song_id"]) not in here:
+                found.setdefault(row["account"], set()).add(int(row["song_id"]))
+        return found
+
+    def align_accounts(self: Library, profile: int | None = None) -> int:
+        """Make the accounts of a Mixtape-led library hold no more than the library: queue the removal of the rest.
+
+        Accounts that are only read are left alone. Returns how many removals were queued.
+        """
+        pid = self._pid(profile)
+        with self.db.transaction() as conn:
+            if self.library_mode(pid) != MODE_MIXTAPE:
+                raise ValueError("not_mixtape")
+            extra = self._extra_at_accounts(conn, pid)
+            queued = 0
+            for account, (direction, _removed) in self._directions(conn, pid).items():
+                if direction == DIRECTION_READ or not extra.get(account):
+                    continue
+                queued += self._queue_pushes(conn, account, sorted(extra[account]), PUSH_REMOVE, now=None)
+            return queued
 
     def _accounts_by_size(self: Library, conn: sqlite3.Connection, pid: int) -> list[sqlite3.Row]:
         return conn.execute(

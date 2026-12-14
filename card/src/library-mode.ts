@@ -5,6 +5,7 @@ import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
 
 import { serviceName, translator, type Key, type Translate } from "./i18n";
+import "./align";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
@@ -387,6 +388,7 @@ export class MixtapeLibraryMode extends LitElement {
   private _renderAccounts(t: Translate, state: LibraryModeState): TemplateResult {
     const failed = state.failed_pushes;
     return html`<h4>${t("lm_accounts")}</h4>
+      <cloudless-mixtape-align warnings .hass=${this.hass} .state=${state} @mx-aligned=${() => void this._load()}></cloudless-mixtape-align>
       ${state.accounts.map((account) => this._renderAccount(t, account))}
       ${failed > 0
         ? html`<p class="sub warn">${icon("alert")}<span>${failed === 1 ? t("lm_failed_push_one") : t("lm_failed_pushes", { n: failed.toLocaleString(this.hass?.language) })}</span></p>`

@@ -91,6 +91,7 @@ from .core.rotation import normalize_settings
 from .frontend import DATA_CARD_URL, card_version
 from .groups import GroupKeeper
 from .ma.backend import (
+    BUILTIN_PROVIDER,
     EVENT_ADDED,
     EVENT_DELETED,
     EVENT_PLAYED,
@@ -1625,9 +1626,12 @@ class MixtapeManager:
         automatic: list[dict[str, Any]] = []
         with contextlib.suppress(BackendError, MixtapeError):
             found = await self._browse_backend().browse("playlist", search=None, favorite=None, limit=500, offset=0)
+            # Music Assistant's own (random tracks, recently added, ...) draw from its library, not Mixtape's
             automatic = [
                 {**entry, "automatic": True}
-                for entry in await self._async_entries([e for e in found if not e.editable], profile)
+                for entry in await self._async_entries(
+                    [e for e in found if not e.editable and e.origin != BUILTIN_PROVIDER], profile
+                )
             ]
         items = [item for item in [*own, *automatic] if all(word in item["title"].casefold() for word in words)]
         return {"items": items[offset : offset + limit], "offset": offset, "more": len(items) > offset + limit}
@@ -2089,8 +2093,37 @@ class MixtapeManager:
             async_dispatcher_send(self.hass, self.signal)
 
     async def async_library_mode(self, profile: int | None = None) -> dict[str, Any]:
-        """Who leads a profile's library, what switching would move, and how each account is compared."""
-        return await self.hass.async_add_executor_job(self.library.mode_state, profile)
+        """Who leads a profile's library, what switching would move, and how each account is compared.
+
+        Each account also says whether Music Assistant takes whole albums or playlists into it: then its
+        library holds songs nobody added, and Mixtape cannot tell them apart.
+        """
+        state = await self.hass.async_add_executor_job(self.library.mode_state, profile)
+        backend = self.backend
+        for account in state["accounts"]:
+            account["imports"] = await backend.import_settings(account["id"]) if backend is not None else None
+        return state
+
+    async def async_align_accounts(self, actor: Actor) -> int:
+        """Take out at Music Assistant what the accounts of a Mixtape-led library hold beyond it.
+
+        Music Assistant cannot remove from every service (Apple Music among them): what is really in such an
+        account comes back with its next sync. What it took in by itself (whole albums) stays out.
+        """
+        try:
+            queued = await self.hass.async_add_executor_job(self.library.align_accounts, actor.profile_id)
+        except ValueError as err:
+            raise MixtapeError("invalid", str(err)) from err
+        if queued:
+            self._background(self._async_flush_all_pushes())
+        async_dispatcher_send(self.hass, self.signal)
+        return queued
+
+    async def _async_flush_all_pushes(self) -> None:
+        """Pass on every queued change, batch after batch, until nothing goes through any more."""
+        while not self._stopping and await self._async_flush_pushes():
+            async_dispatcher_send(self.hass, self.signal)
+        async_dispatcher_send(self.hass, self.signal)
 
     async def async_switch_mode(
         self,

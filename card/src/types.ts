@@ -108,6 +108,12 @@ export interface SyncAccount {
   effective_direction: SyncDirection;
   on_removed: OnRemoved | null;
   effective_on_removed: OnRemoved;
+  /** Songs the account holds that are not in the library. */
+  extra?: number;
+  /** Songs on their way out at Music Assistant. */
+  removing?: number;
+  /** Whether Music Assistant takes whole albums or the tracks of playlists into the account; null if unknown. */
+  imports?: { album_tracks: boolean; playlist_tracks: string[] } | null;
 }
 
 /** Who leads a profile's library, what switching would move, and its accounts. */

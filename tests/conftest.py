@@ -102,6 +102,7 @@ class FakeMusicAssistant:
         self.users: list[dict[str, Any]] = [{"user_id": "admin1", "username": "matt", "role": "admin"}]
         self.sleep: dict[str, float] = {}
         self.playlists: dict[str, list[str]] = {}  # library playlist id -> track URIs
+        self.provider_settings: dict[tuple[str, str], Any] = {}  # (account, key) -> value
         self._next_item = 0
 
     # ------------------------------------------------------------------ queues
@@ -260,6 +261,8 @@ class FakeClient:
         if command in server.answers:
             answer = server.answers[command]
             return answer(args) if callable(answer) else answer
+        if command == "config/providers/get_value":
+            return server.provider_settings.get((args["instance_id"], args["key"]))
         if command == "music/item_by_uri":
             provider, _, rest = args["uri"].partition("://")
             item_id = rest.rpartition("/")[2]

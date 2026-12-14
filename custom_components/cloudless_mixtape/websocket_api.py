@@ -1007,6 +1007,14 @@ async def ws_accounts_sync(hass: HomeAssistant, connection: Any, msg: dict[str, 
     return None
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/library_mode/align"})
+async def ws_library_mode_align(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Remove at Music Assistant what the profile's accounts hold beyond its Mixtape-led library."""
+    return {"queued": await manager.async_align_accounts(msg["_actor"])}
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/sources"})
 async def ws_sources(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """The order of services the profile plays from, the accounts it may use, and its own accounts' sharing."""
@@ -1511,6 +1519,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_unavailable,
         ws_library_mode,
         ws_library_mode_set,
+        ws_library_mode_align,
         ws_accounts_sync,
         ws_profiles,
         ws_profiles_assign,

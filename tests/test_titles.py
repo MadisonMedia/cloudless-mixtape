@@ -174,3 +174,20 @@ def test_a_heart_on_the_title_reaches_versions_without_a_rating(library: Library
     library.set_title_rating(results[1].song_id, 80, Actor())
     candidates = {c.song_id: c for c in library.candidates()}
     assert candidates[results[0].song_id].favorite and candidates[results[1].song_id].favorite
+
+
+def test_a_probable_duplicate_is_asked_about_only_while_both_are_in_the_library(library: Library) -> None:
+    def in_library(song_id: int, value: bool) -> None:
+        with library.db.transaction() as conn:
+            conn.execute("UPDATE profile_songs SET in_library = ? WHERE song_id = ?", (int(value), song_id))
+
+    results = sync(library, [track("1", "Heroes", duration=200), track("2", "Heroes", duration=205)])
+    assert library.merge_same_recordings() == 0
+    assert [item["kind"] for item in library.open_items()] == ["same_recording"]
+    assert library.open_count() == 1
+
+    # One of them leaves the library: the question waits until both are back
+    in_library(results[1].song_id, False)
+    assert library.open_items() == [] and library.open_count() == 0
+    in_library(results[1].song_id, True)
+    assert library.open_count() == 1

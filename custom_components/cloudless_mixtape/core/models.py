@@ -165,6 +165,7 @@ class MediaEntry:
     image: str | None = None
     favorite: bool = False
     editable: bool = False  # a playlist whose tracks can be changed
+    origin: str = ""  # the service a library entry comes from, as the backend names it
 
     @property
     def in_library(self) -> bool:

@@ -4,6 +4,8 @@ import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
 
 import { translator, type Key, type Translate } from "./i18n";
+import "./align";
+import type { MixtapeAlign } from "./align";
 import { icon, type IconName } from "./icons";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
@@ -769,7 +771,9 @@ export class MixtapeImport extends LitElement {
     // Until something is uploaded the sources stay, so another one is a tap away
     const source = this._source;
     const choosing = !source || this._step === "rules";
-    return html`${choosing ? this._renderSources(t, source) : this._renderFlow(t, source)} ${this._renderJobs(t)}`;
+    // After an import into a library Mixtape leads: what the accounts hold beyond it
+    return html`<cloudless-mixtape-align .hass=${this.hass}></cloudless-mixtape-align>
+      ${choosing ? this._renderSources(t, source) : this._renderFlow(t, source)} ${this._renderJobs(t)}`;
   }
 
   // ---- sources
@@ -1148,6 +1152,7 @@ export class MixtapeImport extends LitElement {
         actions: questions ? [{ label: t("imp_show_questions"), run: () => this._showQuestions(job), primary: true }] : undefined,
       });
       void this._loadJobs();
+      void this.renderRoot.querySelector<MixtapeAlign>("cloudless-mixtape-align")?.reload();
     } catch (err) {
       this._step = "preview";
       this._error = errText(t, err);

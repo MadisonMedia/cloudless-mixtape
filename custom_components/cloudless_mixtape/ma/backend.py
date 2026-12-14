@@ -143,6 +143,23 @@ class MusicAssistantBackend:
         found = await self._command(f"music/{media_type}s/library_items", **args)
         return [entry for entry in map(parse_media, found or []) if entry is not None]
 
+    async def import_settings(self, account: str) -> dict[str, Any] | None:
+        try:
+            album_tracks = await self._command(
+                "config/providers/get_value", instance_id=account, key="library_sync_album_tracks"
+            )
+            playlist_tracks = await self._command(
+                "config/providers/get_value", instance_id=account, key="library_sync_playlist_tracks"
+            )
+        except BackendError:
+            return None  # an older Music Assistant, or a token that may not read settings
+        if isinstance(playlist_tracks, str):
+            playlist_tracks = [playlist_tracks] if playlist_tracks else []
+        return {
+            "album_tracks": bool(album_tracks),
+            "playlist_tracks": [str(entry) for entry in playlist_tracks or [] if entry],
+        }
+
     async def account_names(self) -> dict[str, str]:
         """How Music Assistant calls its accounts at music services, by their id."""
         found = await self._command("providers") or []
@@ -536,6 +553,14 @@ def parse_media(data: Any) -> MediaEntry | None:
         image=_image(data.get("image")) or _first_image(data) or _first_image(album),
         favorite=bool(data.get("favorite")),
         editable=bool(data.get("is_editable")),
+        origin=next(
+            (
+                str(mapping["provider_domain"])
+                for mapping in data.get("provider_mappings") or []
+                if isinstance(mapping, dict) and mapping.get("provider_domain") not in (None, "", "library")
+            ),
+            "",
+        ),
     )
 
 
