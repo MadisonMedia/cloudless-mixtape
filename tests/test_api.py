@@ -65,11 +65,18 @@ async def test_player_sensor_shows_the_current_song(hass: HomeAssistant, playing
     assert state.attributes["media_player"] == PLAYER
     assert state.attributes["rotation"] is False
 
+    # Rated while Heroes plays: the next song comes with its rating and its place in the library
+    low = playing.library.song_for_uri("library://track/2")
+    await hass.services.async_call(DOMAIN, "rate", {"song_id": low, "stars": 5}, blocking=True)
+    await settle(hass)
+
     fake_ma.advance("kitchen")
     await settle(hass)
     state = hass.states.get(SENSOR)
     assert state.attributes["title"] == "Low"
     assert state.attributes["favorite"] is True
+    assert state.attributes["in_library"] is True
+    assert state.attributes["rating"] == 100
 
 
 async def test_rate_and_favorite_actions(hass: HomeAssistant, playing, fake_ma: FakeMusicAssistant) -> None:

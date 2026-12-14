@@ -1162,6 +1162,8 @@ class MixtapeManager:
         track_changed = known is None or _track_key(known.current_track) != _track_key(queue.current_track)
         if track_changed:
             self.songs[queue.queue_id] = await self._async_song_of(queue.current_track)
+            # Rating, heart and library of the new song, or it would show as not in the library
+            await self._async_refresh_states()
         if new_player:
             async_dispatcher_send(self.hass, SIGNAL_PLAYERS.format(self.entry.entry_id), queue.queue_id)
         async_dispatcher_send(self.hass, self.signal)
@@ -1187,12 +1189,16 @@ class MixtapeManager:
         """Read rating and heart of every player's current song again, for every profile."""
         for queue_id, queue in list(self.queues.items()):
             self.songs[queue_id] = await self._async_song_of(queue.current_track)
+        await self._async_refresh_states()
+        async_dispatcher_send(self.hass, self.signal)
+
+    async def _async_refresh_states(self) -> None:
+        """Read rating, heart, library, tags and corrections of the songs the players play, for every profile."""
         song_ids = [song["song_id"] for song in self.songs.values() if song and song["song_id"] is not None]
         profiles = [entry["id"] for entry in self.profiles] or [self.main_profile]
         self.song_states = await self.hass.async_add_executor_job(self.library.song_states, song_ids, profiles)
         self.song_tags = await self.hass.async_add_executor_job(self.library.song_tags, song_ids, profiles)
         self.song_corrections = await self.hass.async_add_executor_job(self.library.corrections_of, song_ids)
-        async_dispatcher_send(self.hass, self.signal)
 
     def song_view(self, queue_id: str, profile: int) -> dict[str, Any] | None:
         """The song a player plays, with rating and heart as a profile has them."""
