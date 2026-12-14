@@ -83,6 +83,8 @@ export interface RatingSettings {
   grouping?: Grouping;
   /** Who leads the profile's library. */
   library_mode?: LibraryMode;
+  /** How the card behaves for the profile; null while it has stored nothing, absent from older integrations. */
+  card?: Record<string, unknown> | null;
 }
 
 /** Who leads a profile's library: Music Assistant, or Mixtape itself. */
@@ -428,6 +430,8 @@ export interface FollowedArtist {
 export interface FollowList {
   artists: FollowedArtist[];
   auto_min: number;
+  /** With stars, the rating songs need to count (60, 80 or 100); 0 counts hearts. */
+  auto_rating: number;
   checked_at: number | null;
 }
 

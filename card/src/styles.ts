@@ -169,6 +169,7 @@ export const controls = css`
   }
   select,
   input[type="number"],
+  input[type="search"],
   input[type="text"] {
     font: inherit;
     font-size: 14px;

@@ -163,11 +163,26 @@ ISSUE_TOKEN = "token_expiring"
 DAILY = timedelta(hours=24)
 SETTING_FOLLOW_CHECKED = "follow_checked_at"
 SETTING_FOLLOW_AUTO = "follow_auto_min"  # per profile: follow artists with this many hearts, 0 = off
+SETTING_FOLLOW_AUTO_RATING = "follow_auto_rating"  # per profile: count songs from these stars instead, 0 = hearts
 SETTING_FOLLOW_TOLD = "follow_notified_at"  # per profile: releases up to then were announced
 FOLLOW_AUTO_CHOICES = (0, 2, 3, 5)
+FOLLOW_RATING_CHOICES = (0, 60, 80, 100)
 FOLLOW_DUE = 20 * 3600  # a check after connecting only when the last one is this old
+SETTING_CARD_PREFS = "card_prefs"  # per profile: how the card behaves for the person, on every device
+CARD_PREFS: dict[str, tuple[Any, ...]] = {
+    "confirm_library_remove": (True, False),
+    "library_swipe_right": ("end", "next"),
+    "room_headings": (True, False),
+    "radio_source": (SOURCE_LIBRARY, SOURCE_CATALOG),
+}
 DISCOVER_TTL = 6 * 3600  # seconds suggestions are kept per profile
 DISCOVER_CALL_TIMEOUT = 25  # lookups at the provider take a few seconds each
+
+
+def _card_pref_valid(key: str, value: Any) -> bool:
+    """A preference of the card the integration knows, with one of its values (a bool is no number here)."""
+    choices = CARD_PREFS.get(key)
+    return choices is not None and any(type(value) is type(choice) and value == choice for choice in choices)
 
 
 class MixtapeManager:
@@ -2363,8 +2378,16 @@ class MixtapeManager:
         pid = profile or self.main_profile
         artists = await self.hass.async_add_executor_job(self.library.follows, pid)
         auto = await self.hass.async_add_executor_job(self.library.get_profile_setting, pid, SETTING_FOLLOW_AUTO, 0)
+        rating = await self.hass.async_add_executor_job(
+            self.library.get_profile_setting, pid, SETTING_FOLLOW_AUTO_RATING, 0
+        )
         checked = await self.hass.async_add_executor_job(self.library.get_setting, SETTING_FOLLOW_CHECKED, None)
-        return {"artists": artists, "auto_min": auto or 0, "checked_at": checked}
+        return {
+            "artists": artists,
+            "auto_min": auto or 0,
+            "auto_rating": rating if rating in FOLLOW_RATING_CHOICES else 0,
+            "checked_at": checked,
+        }
 
     async def async_follow(self, uri: str, name: str | None = None, actor: Actor | None = None) -> dict[str, Any]:
         """Follow an artist from the library or a provider. Its releases are looked at once."""
@@ -2394,16 +2417,32 @@ class MixtapeManager:
         found = await self.hass.async_add_executor_job(self.library.follow_state, uri, name or "", profile)
         return {"following": found is not None, **({"follow_id": found["id"]} if found else {})}
 
-    async def async_follow_settings(self, auto_min: int, actor: Actor | None = None) -> dict[str, Any]:
+    async def async_follow_settings(
+        self, auto_min: int | None = None, actor: Actor | None = None, auto_rating: int | None = None
+    ) -> dict[str, Any]:
+        """Following by itself: from how many liked songs of an artist, and whether hearts or stars count.
+
+        Each part can be set alone; the answer holds what is set now.
+        """
         actor = actor or Actor(self.main_profile)
-        if auto_min not in FOLLOW_AUTO_CHOICES:
+        if (auto_min is not None and auto_min not in FOLLOW_AUTO_CHOICES) or (
+            auto_rating is not None and auto_rating not in FOLLOW_RATING_CHOICES
+        ):
             raise MixtapeError("unsupported")
-        await self.hass.async_add_executor_job(
-            self.library.set_profile_setting, actor.profile_id, SETTING_FOLLOW_AUTO, auto_min
+        pid = actor.profile_id
+        if auto_min is not None:
+            await self.hass.async_add_executor_job(self.library.set_profile_setting, pid, SETTING_FOLLOW_AUTO, auto_min)
+        if auto_rating is not None:
+            await self.hass.async_add_executor_job(
+                self.library.set_profile_setting, pid, SETTING_FOLLOW_AUTO_RATING, auto_rating
+            )
+        minimum = await self.hass.async_add_executor_job(self.library.get_profile_setting, pid, SETTING_FOLLOW_AUTO, 0)
+        rating = await self.hass.async_add_executor_job(
+            self.library.get_profile_setting, pid, SETTING_FOLLOW_AUTO_RATING, 0
         )
-        if auto_min:
+        if minimum:
             self._background(self.async_check_follows())
-        return {"auto_min": auto_min}
+        return {"auto_min": minimum or 0, "auto_rating": rating if rating in FOLLOW_RATING_CHOICES else 0}
 
     async def _async_artist_source(
         self, uri: str, name: str | None, profile: int | None
@@ -2468,9 +2507,13 @@ class MixtapeManager:
                 )
                 if not minimum:
                     continue
-                for artist in (await self.hass.async_add_executor_job(self.library.hearted_artists, profile, minimum))[
-                    :20
-                ]:
+                rating = await self.hass.async_add_executor_job(
+                    self.library.get_profile_setting, profile, SETTING_FOLLOW_AUTO_RATING, 0
+                )
+                liked = await self.hass.async_add_executor_job(
+                    self.library.hearted_artists, profile, minimum, rating if rating in FOLLOW_RATING_CHOICES else None
+                )
+                for artist in liked[:20]:
                     try:
                         source, name, image, albums = await self._async_artist_source(
                             artist["uri"], artist["name"], profile
@@ -3212,12 +3255,37 @@ class MixtapeManager:
                 "half_stars": self.library.half_stars_for(entry["id"]),
                 "grouping": self.library.grouping_for(entry["id"]),
                 "library_mode": self.library.library_mode(entry["id"]),
+                "card": self._card_prefs(entry["id"]),
             }
             for entry in profiles
         }
         presets = {entry["id"]: self.library.presets(entry["id"]) for entry in profiles}
         tags = {entry["id"]: self.library.tags(entry["id"]) for entry in profiles}
         return profiles, users, settings, presets, tags
+
+    def _card_prefs(self, profile: int) -> dict[str, Any] | None:
+        """How the card behaves for a profile; None until it stored anything, so a card can bring its own."""
+        raw = self.library.get_profile_setting(profile, SETTING_CARD_PREFS, None)
+        if not isinstance(raw, dict):
+            return None
+        return {key: value for key, value in raw.items() if _card_pref_valid(key, value)}
+
+    async def async_set_card_prefs(self, changes: dict[str, Any], actor: Actor | None = None) -> dict[str, Any]:
+        """Change how the card behaves for a profile, on every device. Only the parts given change."""
+        actor = actor or Actor(self.main_profile)
+        pid = actor.profile_id or self.main_profile
+
+        def write() -> dict[str, Any]:
+            merged = {**(self._card_prefs(pid) or {})}
+            merged.update({key: value for key, value in changes.items() if _card_pref_valid(key, value)})
+            self.library.set_profile_setting(pid, SETTING_CARD_PREFS, merged)
+            return merged
+
+        merged = await self.hass.async_add_executor_job(write)
+        if pid in self.profile_settings:
+            self.profile_settings[pid]["card"] = merged
+        async_dispatcher_send(self.hass, self.signal)
+        return merged
 
     def _seed_presets(self, profile: int) -> None:
         """A profile starts with a few presets, once."""

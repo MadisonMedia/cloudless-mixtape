@@ -253,6 +253,32 @@ def test_threshold_of_five_stars(library: Library) -> None:
     assert library.get_song(song_id)["favorite"] is True
 
 
+def test_threshold_of_three_stars(library: Library) -> None:
+    library.set_rating_mode(RATING_MODE_STARS, 60)
+    assert library.threshold_for() == 60
+    song_id = sync(library, [track("1")])[0].song_id
+    library.set_favorite(song_id, True)
+    assert (library.get_song(song_id)["rating"], library.get_song(song_id)["favorite"]) == (60, True)
+    library.set_favorite(song_id, False)
+    assert (library.get_song(song_id)["rating"], library.get_song(song_id)["favorite"]) == (40, False)
+    library.set_rating(song_id, 60)
+    assert library.get_song(song_id)["favorite"] is True
+
+
+def test_artists_to_follow_by_hearts_or_by_stars(library: Library) -> None:
+    songs = sync(
+        library,
+        [track("1", "Heroes"), track("2", "Low"), track("3", "Atlas", "Kraftwerk"), track("4", "Model", "Kraftwerk")],
+    )
+    for result in songs[:2]:
+        library.set_favorite(result.song_id, True)
+    for result in songs[2:]:
+        library.set_rating(result.song_id, 60)
+    assert [artist["name"] for artist in library.hearted_artists(None, 2)] == ["David Bowie"]
+    assert [artist["name"] for artist in library.hearted_artists(None, 2, 60)] == ["David Bowie", "Kraftwerk"]
+    assert library.hearted_artists(None, 2, 100) == []
+
+
 def test_heart_in_heart_mode_sets_the_threshold(library: Library) -> None:
     song_id = sync(library, [track("1")])[0].song_id
     library.set_rating(song_id, 20)

@@ -86,6 +86,11 @@ def test_mirroring_a_second_service(library: Library) -> None:
 
     (question,) = [item for item in library.open_items() if item["kind"] == catalog.OPEN_CATALOG_MATCH]
     assert question["data"]["uri"] == f"{SPOTIFY}://track/s3"
+    # Searched again, the same track is one question still
+    assert library.catalog_found(three, found("Three", "s3", 212), False) == "asked"
+    assert [item["id"] for item in library.open_items() if item["kind"] == catalog.OPEN_CATALOG_MATCH] == [
+        question["id"]
+    ]
     library.resolve_open_item(question["id"], "merge")
     assert {library.get_song(p["song_id"])["title"] for p in library.pending_pushes()} == {"One", "Two", "Three"}
     assert library.song_for_uri("spotify://track/s3") == song(library, "Three")
@@ -116,3 +121,27 @@ def test_songs_that_cannot_play_are_looked_for(library: Library) -> None:
     )
     assert library.catalog_found(task, apple, True) == "found"
     assert library.play_sources(None, [lost]) == {lost: f"{APPLE}://track/a7"}
+
+
+def test_a_track_said_to_be_another_song_is_not_asked_about_again(library: Library) -> None:
+    sync(library, [track("1", "One", [APPLE], provider_ids=[("apple_music", "a1")]), track("9", "Nine", [SPOTIFY])])
+    library.switch_mode(None, modes.MODE_MIXTAPE, modes.TAKE)
+    (task,) = library.catalog_work()
+    assert library.catalog_found(task, found("One", "s1", 212), False) == "asked"
+    (question,) = [item for item in library.open_items() if item["kind"] == catalog.OPEN_CATALOG_MATCH]
+    library.resolve_open_item(question["id"], "apart")
+
+    def asked() -> list[dict]:
+        return [item for item in library.open_items() if item["kind"] == catalog.OPEN_CATALOG_MATCH]
+
+    # The next search finds the same track: no question
+    assert library.catalog_found(task, found("One", "s1", 212), False) == "missing"
+    assert asked() == []
+    # Another track is a new question, in the place of the old one
+    assert library.catalog_found(task, found("One", "s7", 213), False) == "asked"
+    (again,) = asked()
+    assert again["id"] == question["id"] and again["data"]["item_id"] == "s7"
+    # Not to be asked any more: nothing at all
+    library.resolve_open_item(again["id"], "ignore")
+    assert library.catalog_found(task, found("One", "s8", 214), False) == "missing"
+    assert asked() == []

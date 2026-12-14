@@ -8,7 +8,7 @@ import { translator, type Translate } from "./i18n";
 import { icon } from "./icons";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
-import type { Hass, Tag, TagState, TagTarget } from "./types";
+import type { Hass, MediaItem, SearchResult, Tag, TagState, TagTarget } from "./types";
 
 /** The colours a tag can have, readable on the dark player. */
 export const TAG_COLORS: Record<string, string> = {
@@ -394,7 +394,13 @@ export class MixtapeTagManager extends LitElement {
   @state() private _editable = true;
   @state() private _deleting: Tag | null = null;
   @state() private _busy = false;
+  /** The tag whose songs are shown instead of the list, with them and a search to add more. */
+  @state() private _songsOf: Tag | null = null;
+  @state() private _songs: MediaItem[] | null = null;
+  @state() private _query = "";
+  @state() private _found: MediaItem[] | null = null;
   private _stamp: string | null = null;
+  private _searchTimer?: number;
 
   static override styles = [
     ...STYLES,
@@ -450,6 +456,124 @@ export class MixtapeTagManager extends LitElement {
       .edit .chips {
         gap: 8px;
       }
+      .tag-row {
+        display: flex;
+        align-items: center;
+      }
+      .tag-row .tag-line {
+        flex: 1;
+        min-width: 0;
+      }
+      .songs-link {
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        min-height: 44px;
+        padding: 0 4px 0 10px;
+        border-radius: 12px;
+        font-size: 13px;
+        color: var(--mx-sub);
+      }
+      .songs-link:hover,
+      .songs-link:focus-visible {
+        color: var(--mx-text);
+      }
+      .songs-link .ic,
+      .song .go {
+        width: 18px;
+        height: 18px;
+        transform: rotate(-90deg);
+      }
+      .back {
+        justify-self: start;
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        min-height: 36px;
+        margin-left: -8px;
+        padding-right: 10px;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--mx-sub);
+      }
+      .songs-view {
+        display: grid;
+        gap: 10px;
+      }
+      .songs-head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 16px;
+        font-weight: 600;
+      }
+      .songs-head .dot {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: var(--tag);
+      }
+      .songs-head .sub {
+        font-weight: 400;
+      }
+      .songs-view input[type="search"] {
+        width: 100%;
+        box-sizing: border-box;
+      }
+      .song-list {
+        display: grid;
+        gap: 2px;
+      }
+      .song {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 48px;
+      }
+      .song .text {
+        flex: 1;
+        min-width: 0;
+        display: grid;
+      }
+      .song .text span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .song .text .by {
+        font-size: 12.5px;
+        color: var(--mx-sub);
+      }
+      .icon-btn {
+        flex: none;
+        width: 40px;
+        height: 40px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        color: var(--mx-sub);
+      }
+      .icon-btn:hover:not(:disabled),
+      .icon-btn:focus-visible {
+        color: var(--mx-text);
+        background: rgba(255, 255, 255, 0.08);
+      }
+      .icon-btn:disabled {
+        opacity: 0.4;
+      }
+      .icon-btn .ic {
+        width: 20px;
+        height: 20px;
+      }
+      h4 {
+        margin: 6px 0 0;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--mx-sub);
+      }
     `,
   ];
 
@@ -475,6 +599,7 @@ export class MixtapeTagManager extends LitElement {
     const t = translator(this.hass);
     const list = this._list;
     if (!list) return html`<p class="sub">${t("loading")}</p>`;
+    if (this._songsOf) return this._renderSongs(t, this._songsOf);
     return html`
       <div class="list">
         ${list.map((tag, index) => this._renderTag(t, tag, index))}
@@ -495,35 +620,166 @@ export class MixtapeTagManager extends LitElement {
     if (tag.own === false && tag.can_edit) {
       // Shared by somebody else and open to everybody: name and colour can change here
       return html`<div class="tag mx-row-in ${open ? "open" : ""}" style="--i:${index}">
-        <button class="tag-line" aria-expanded=${open ? "true" : "false"} @click=${() => this._edit(tag)}>
-          <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
-          <span class="name">${tag.name}</span>
-          <span class="sub">${[tag.owner_name ? t("tag_of", { name: tag.owner_name }) : "", songs].filter(Boolean).join(" · ")}</span>
-          ${icon("people")}
-        </button>
+        <div class="tag-row">
+          <button class="tag-line" aria-expanded=${open ? "true" : "false"} @click=${() => this._edit(tag)}>
+            <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
+            <span class="name">${tag.name}</span>
+            ${tag.owner_name ? html`<span class="sub">${t("tag_of", { name: tag.owner_name })}</span>` : nothing} ${icon("people")}
+          </button>
+          ${this._songsLink(songs, tag)}
+        </div>
         <cloudless-mixtape-fold .open=${open} .content=${() => this._renderEdit(t, tag)}></cloudless-mixtape-fold>
       </div>`;
     }
     if (tag.own === false) {
       // Shared by somebody else who keeps it closed: it can be given to songs, but only its owner changes it
       return html`<div class="tag mx-row-in" style="--i:${index}">
-        <div class="tag-line" title=${t("tag_shared_hint")}>
-          <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
-          <span class="name">${tag.name}</span>
-          <span class="sub">${[tag.owner_name ? t("tag_of", { name: tag.owner_name }) : "", songs].filter(Boolean).join(" · ")}</span>
-          ${icon("people")}
+        <div class="tag-row">
+          <div class="tag-line" title=${t("tag_shared_hint")}>
+            <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
+            <span class="name">${tag.name}</span>
+            ${tag.owner_name ? html`<span class="sub">${t("tag_of", { name: tag.owner_name })}</span>` : nothing} ${icon("people")}
+          </div>
+          ${this._songsLink(songs, tag)}
         </div>
       </div>`;
     }
     return html`<div class="tag mx-row-in ${open ? "open" : ""}" style="--i:${index}">
-      <button class="tag-line" aria-expanded=${open ? "true" : "false"} @click=${() => this._edit(tag)}>
-        <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
-        <span class="name">${tag.name}</span>
-        <span class="sub">${tag.shared ? `${t("tag_shared")} · ${songs}` : songs}</span>
-        ${icon(tag.shared ? "people" : "pencil")}
-      </button>
+      <div class="tag-row">
+        <button class="tag-line" aria-expanded=${open ? "true" : "false"} @click=${() => this._edit(tag)}>
+          <i class="dot" style="--tag:${tagColor(tag.color)}"></i>
+          <span class="name">${tag.name}</span>
+          ${tag.shared ? html`<span class="sub">${t("tag_shared")}</span>` : nothing} ${icon(tag.shared ? "people" : "pencil")}
+        </button>
+        ${this._songsLink(songs, tag)}
+      </div>
       <cloudless-mixtape-fold .open=${open} .content=${() => this._renderEdit(t, tag)}></cloudless-mixtape-fold>
     </div>`;
+  }
+
+  /** How many songs carry a tag, leading to them. */
+  private _songsLink(label: string, tag: Tag): TemplateResult {
+    return html`<button class="songs-link" @click=${() => this._showSongs(tag)}>${label}${icon("chevron")}</button>`;
+  }
+
+  /** The songs of a tag: each can lose it, and a search finds more to give it to. */
+  private _renderSongs(t: Translate, tag: Tag): TemplateResult {
+    const songs = this._songs;
+    const tagged = new Set((songs ?? []).map((song) => song.uri));
+    const found = (this._found ?? []).filter((item) => item.media_type === "track");
+    return html`<div class="songs-view mx-pane-in">
+      <button class="back" @click=${() => this._showSongs(null)}>${icon("back")}${t("tags")}</button>
+      <div class="songs-head">
+        <i class="dot" style="--tag:${tagColor(tag.color)}"></i><span>${tag.name}</span>
+        ${songs ? html`<span class="sub">${t("n_songs", { n: songs.length.toLocaleString(this.hass?.language) })}</span>` : nothing}
+      </div>
+      <input
+        type="search"
+        placeholder=${t("tag_songs_add")}
+        aria-label=${t("tag_songs_add")}
+        .value=${this._query}
+        @input=${(event: Event) => this._search((event.target as HTMLInputElement).value)}
+      />
+      ${this._query.trim()
+        ? html`<div class="song-list">
+            ${this._found === null
+              ? html`<p class="sub">${t("loading")}</p>`
+              : found.length
+                ? found.map((item) => {
+                    const has = tagged.has(item.uri);
+                    return html`<div class="song">
+                      <span class="text"><span>${item.title}</span><span class="by">${item.artists.join(", ")}</span></span>
+                      <button
+                        class="icon-btn"
+                        ?disabled=${has || this._busy}
+                        aria-label=${t(has ? "tag_song_has" : "tag_song_add")}
+                        title=${t(has ? "tag_song_has" : "tag_song_add")}
+                        @click=${() => this._tagSong(tag, item, true)}
+                      >
+                        ${icon(has ? "check" : "plus")}
+                      </button>
+                    </div>`;
+                  })
+                : html`<p class="sub">${t("tag_songs_nothing")}</p>`}
+          </div>`
+        : nothing}
+      ${this._query.trim() && songs?.length ? html`<h4>${t("tag_songs_with")}</h4>` : nothing}
+      <div class="song-list">
+        ${songs === null
+          ? html`<p class="sub">${t("loading")}</p>`
+          : songs.length
+            ? songs.map(
+                (song) => html`<div class="song">
+                  <span class="text"><span>${song.title}</span><span class="by">${song.artists.join(", ")}</span></span>
+                  <button class="icon-btn" ?disabled=${this._busy} aria-label=${t("tag_song_remove")} title=${t("tag_song_remove")} @click=${() => this._tagSong(tag, song, false)}>
+                    ${icon("close")}
+                  </button>
+                </div>`,
+              )
+            : html`<p class="sub">${t("tag_songs_none")}</p>`}
+      </div>
+    </div>`;
+  }
+
+  private async _showSongs(tag: Tag | null): Promise<void> {
+    // The page around steps back while the songs show, so there is one way back
+    this.dispatchEvent(new CustomEvent("mx-subpage", { detail: { open: !!tag }, bubbles: true, composed: true }));
+    this._songsOf = tag;
+    this._songs = null;
+    this._query = "";
+    this._found = null;
+    this._open = null;
+    if (!tag || !this.hass) return;
+    try {
+      const found = await this.hass.callWS<{ tracks?: MediaItem[] }>({
+        type: "cloudless_mixtape/library/open",
+        media_type: "tag",
+        item_id: String(tag.id),
+        provider: "mixtape",
+      });
+      if (this._songsOf === tag) this._songs = found.tracks ?? [];
+    } catch (err: any) {
+      if (this._songsOf === tag) this._songs = [];
+      this._toast(translator(this.hass)("failed", { detail: err?.message ?? String(err) }));
+    }
+  }
+
+  /** Look for songs to tag, a moment after typing stops. */
+  private _search(query: string): void {
+    this._query = query;
+    this._found = null;
+    window.clearTimeout(this._searchTimer);
+    if (!query.trim()) return;
+    this._searchTimer = window.setTimeout(async () => {
+      try {
+        const found = await this.hass!.callWS<SearchResult>({ type: "cloudless_mixtape/library/search", query: query.trim(), limit: 8 });
+        if (this._query === query) this._found = found.track ?? [];
+      } catch {
+        if (this._query === query) this._found = [];
+      }
+    }, 300);
+  }
+
+  /** Give a song the tag or take it away. */
+  private async _tagSong(tag: Tag, song: MediaItem, add: boolean): Promise<void> {
+    if (!this.hass) return;
+    const t = translator(this.hass);
+    this._busy = true;
+    try {
+      await this.hass.callWS({
+        type: "cloudless_mixtape/tags/set",
+        ...(song.song_id ? { song_ids: [song.song_id] } : { uris: [song.uri] }),
+        ...(add ? { add: [tag.id] } : { remove: [tag.id] }),
+      });
+      if (this._songsOf !== tag) return;
+      const songs = this._songs ?? [];
+      this._songs = add ? [song, ...songs.filter((entry) => entry.uri !== song.uri)] : songs.filter((entry) => entry.uri !== song.uri);
+      this._toast(t(add ? "tag_song_added" : "tag_song_removed", { name: song.title }));
+    } catch (err: any) {
+      this._toast(t("failed", { detail: err?.message ?? String(err) }));
+    } finally {
+      this._busy = false;
+    }
   }
 
   private _renderEdit(t: Translate, tag: Tag | null): TemplateResult {

@@ -646,6 +646,14 @@ export class MixtapeImport extends LitElement {
         width: 18px;
         height: 18px;
         transform: rotate(-90deg);
+        transition: transform 0.2s;
+      }
+      .src.on {
+        background: rgba(255, 255, 255, 0.08);
+        border-color: var(--mx-accent);
+      }
+      .src.on > .ic.turn {
+        transform: none;
       }
       .src .text {
         flex: 1;
@@ -758,23 +766,28 @@ export class MixtapeImport extends LitElement {
 
   override render() {
     const t = translator(this.hass);
-    return html`${this._source ? this._renderFlow(t, this._source) : this._renderSources(t)} ${this._renderJobs(t)}`;
+    // Until something is uploaded the sources stay, so another one is a tap away
+    const source = this._source;
+    const choosing = !source || this._step === "rules";
+    return html`${choosing ? this._renderSources(t, source) : this._renderFlow(t, source)} ${this._renderJobs(t)}`;
   }
 
   // ---- sources
 
-  private _renderSources(t: Translate): TemplateResult {
+  private _renderSources(t: Translate, chosen: Source | null): TemplateResult {
     return html`<div class="list">
-      ${SOURCES.map(
-        (source) => html`<button class="src" @click=${() => this._pick(source)}>
-          ${icon(source.icon)}
-          <span class="text">
-            <span class="name">${t(`imp_src_${source.key}` as Key)}</span>
-            <span class="desc">${t(`imp_src_${source.key}_desc` as Key)}</span>
-          </span>
-          ${icon("chevron", "turn")}
-        </button>`,
-      )}
+      ${SOURCES.map((source) => {
+        const on = source === chosen;
+        return html`<button class="src ${on ? "on" : ""}" aria-expanded=${on ? "true" : "false"} @click=${() => (on ? void this._cancel() : this._pick(source))}>
+            ${icon(source.icon)}
+            <span class="text">
+              <span class="name">${t(`imp_src_${source.key}` as Key)}</span>
+              <span class="desc">${t(`imp_src_${source.key}_desc` as Key)}</span>
+            </span>
+            ${icon("chevron", "turn")}
+          </button>
+          ${on ? this._renderFlow(t, source, true) : nothing}`;
+      })}
       ${LATER.map(
         (source) => html`<button class="src" disabled aria-disabled="true">
           ${icon("clock")}
@@ -800,15 +813,18 @@ export class MixtapeImport extends LitElement {
 
   // ---- the steps of one import
 
-  private _renderFlow(t: Translate, source: Source): TemplateResult {
+  /** The steps of an import; beside its source in the list it needs no head of its own. */
+  private _renderFlow(t: Translate, source: Source, inList = false): TemplateResult {
     const step = this._step;
     const working = step === "uploading" || step === "reading" || step === "applying";
     return html`<div class="box mx-fade-in">
-      <div class="box-head">
-        ${icon(source.icon)}
-        <span>${t(`imp_src_${source.key}` as Key)}</span>
-        ${working ? nothing : html`<button class="pill quiet small" @click=${this._cancel}>${t("cancel")}</button>`}
-      </div>
+      ${inList
+        ? nothing
+        : html`<div class="box-head">
+            ${icon(source.icon)}
+            <span>${t(`imp_src_${source.key}` as Key)}</span>
+            ${working ? nothing : html`<button class="pill quiet small" @click=${this._cancel}>${t("cancel")}</button>`}
+          </div>`}
       ${step === "rules" ? this._renderRules(t, source) : nothing}
       ${step === "uploading"
         ? html`<div class="spin" role="status">

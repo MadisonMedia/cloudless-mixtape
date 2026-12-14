@@ -309,7 +309,6 @@ export class MixtapeOpenItems extends LitElement {
         ${symbol ? icon(symbol) : nothing}<span>${t(label)}</span>
       </button>`;
     const putOff = item.state === "later" ? nothing : button("later", "open_later", "quiet");
-    const ignore = button("ignore", "open_ignore", "quiet");
     const head = (title: Key, side: string | TemplateResult | typeof nothing = nothing) =>
       html`<div class="item-head">
         <span>${t(title)} ${later}</span>
@@ -324,13 +323,13 @@ export class MixtapeOpenItems extends LitElement {
             <div><span class="label">${t("open_in_file")}</span>${this._rating(t, item.data.theirs ?? null)}</div>
           </div>
           <div class="chips">
-            ${button("theirs", "open_theirs", "primary", undefined, !item.song)} ${button("ours", "open_ours")} ${putOff} ${ignore}
+            ${button("theirs", "open_theirs", "primary", undefined, !item.song)} ${button("ours", "open_ours")} ${putOff}
           </div>`;
         break;
       case "import_match":
         body = html`${head("open_match")} ${this._renderFile(t, item.data, true)} ${this._renderSong(t, item.song)}
           <div class="chips">
-            ${button("merge", "open_match_yes", "primary", "merge", !item.song)} ${button("apart", "open_match_no", "", "linkOff")} ${putOff} ${ignore}
+            ${button("merge", "open_match_yes", "primary", "merge", !item.song)} ${button("apart", "open_match_no", "", "linkOff")} ${putOff}
           </div>`;
         break;
       case "import_missing": {
@@ -343,7 +342,7 @@ export class MixtapeOpenItems extends LitElement {
                   ${icon("search")}<span>${t("open_youtube")}</span>
                 </a>`
               : nothing}
-            ${putOff} ${ignore}
+            ${button("done", "open_done")} ${putOff}
           </div>`;
         break;
       }
@@ -360,7 +359,7 @@ export class MixtapeOpenItems extends LitElement {
           <p class="sub">${t("open_account_removed_text", { name: service })}</p>
           <div class="chips">
             ${button("remove", "open_remove", "", "libRemove", !item.song)} ${button("keep", "open_keep", "primary")}
-            ${button("readd", "open_readd", "", "libAdd", !item.song || !item.data.account)} ${putOff} ${ignore}
+            ${button("readd", "open_readd", "", "libAdd", !item.song || !item.data.account)} ${putOff}
           </div>`;
         break;
       }
@@ -370,7 +369,7 @@ export class MixtapeOpenItems extends LitElement {
         body = html`${head("open_catalog_match")} ${this._renderSong(t, item.song)} ${this._renderFound(t, item.data, service)}
           <p class="sub">${item.data.reason === "unavailable" ? t("open_catalog_unavailable") : t("open_catalog_mirror", { service })}</p>
           <div class="chips">
-            ${button("merge", "open_catalog_yes", "primary", "merge", !item.song)} ${button("apart", "open_catalog_no", "", "linkOff")} ${putOff} ${ignore}
+            ${button("merge", "open_catalog_yes", "primary", "merge", !item.song)} ${button("apart", "open_catalog_no", "", "linkOff")} ${putOff}
           </div>`;
         break;
       }
@@ -381,7 +380,9 @@ export class MixtapeOpenItems extends LitElement {
         body = html`${head("open_same_recording", gap ? t("open_gap", { n: gap }) : t("open_gap_none"))} ${this._renderSong(t, item.song)}
           ${this._renderSong(t, item.other)}
           <div class="chips">
-            ${button("merge", "open_merge", "primary", "merge", !both)} ${button("apart", "open_apart", "", "linkOff", !both)} ${putOff} ${ignore}
+            ${both
+              ? html`${button("merge", "open_merge", "primary", "merge")} ${button("apart", "open_apart", "", "linkOff")} ${putOff}`
+              : button("ignore", "open_done", "primary")}
           </div>`;
       }
     }

@@ -174,37 +174,65 @@ class LibraryCatalog:
             if not item_id:
                 return "missing"
             if not sure:
-                # The question belongs to whoever owns the account it was searched for
-                owner = conn.execute("SELECT profile_id FROM accounts WHERE id = ?", (task.get("account"),)).fetchone()
-                conn.execute(
-                    """INSERT INTO open_items (profile_id, kind, origin, song_id, other_id, data, created_at)
-                       VALUES (?, ?, 'catalog', ?, NULL, ?, ?)
-                       ON CONFLICT (kind, song_id, other_id) DO UPDATE SET data = excluded.data,
-                       state = CASE WHEN open_items.state = 'ignored' THEN 'ignored' ELSE 'open' END""",
-                    (
-                        (owner["profile_id"] if owner and owner["profile_id"] is not None else self.main_profile),
-                        OPEN_CATALOG_MATCH,
-                        song_id,
-                        json.dumps(
-                            {
-                                "provider": provider,
-                                "account": task.get("account"),
-                                "reason": task.get("reason"),
-                                "item_id": item_id,
-                                "title": track.title,
-                                "version": track.version,
-                                "artists": track.artists,
-                                "album": track.album,
-                                "duration": track.duration,
-                                "uri": f"{task.get('account') or provider}://track/{item_id}",
-                            }
-                        ),
-                        now,
-                    ),
-                )
-                return "asked"
+                return self._ask_catalog(conn, task, track, item_id, now)
             self._take_catalog_id(conn, song_id, provider, item_id, track.isrcs, task)
             return "found"
+
+    def _ask_catalog(
+        self: Library, conn: sqlite3.Connection, task: dict[str, Any], track: BackendTrack, item_id: str, now: int
+    ) -> str:
+        """Ask whether a track found at a service is the song. One question per song and service: a candidate
+        answered with "another song" is not asked about again, and nothing more is asked once a person chose
+        not to be asked. Returns "asked", or "missing" when there is nothing to ask.
+        """
+        song_id, provider = task["song_id"], task["provider"]
+        data = {
+            "provider": provider,
+            "account": task.get("account"),
+            "reason": task.get("reason"),
+            "item_id": item_id,
+            "title": track.title,
+            "version": track.version,
+            "artists": track.artists,
+            "album": track.album,
+            "duration": track.duration,
+            "uri": f"{task.get('account') or provider}://track/{item_id}",
+        }
+        # The unique key cannot hold a question without a second song, so the earlier one is looked up here
+        earlier = next(
+            (
+                row
+                for row in conn.execute(
+                    "SELECT id, state, data FROM open_items WHERE kind = ? AND song_id = ? ORDER BY id DESC",
+                    (OPEN_CATALOG_MATCH, song_id),
+                )
+                if json.loads(row["data"] or "{}").get("provider") == provider
+            ),
+            None,
+        )
+        if earlier is not None:
+            if earlier["state"] == "ignored":
+                return "missing"
+            if earlier["state"] == "done" and json.loads(earlier["data"] or "{}").get("item_id") == item_id:
+                return "missing"
+            conn.execute(
+                "UPDATE open_items SET data = ?, state = 'open' WHERE id = ?", (json.dumps(data), earlier["id"])
+            )
+            return "asked"
+        # The question belongs to whoever owns the account it was searched for
+        owner = conn.execute("SELECT profile_id FROM accounts WHERE id = ?", (task.get("account"),)).fetchone()
+        conn.execute(
+            """INSERT INTO open_items (profile_id, kind, origin, song_id, other_id, data, created_at)
+               VALUES (?, ?, 'catalog', ?, NULL, ?, ?)""",
+            (
+                (owner["profile_id"] if owner and owner["profile_id"] is not None else self.main_profile),
+                OPEN_CATALOG_MATCH,
+                song_id,
+                json.dumps(data),
+                now,
+            ),
+        )
+        return "asked"
 
     def _take_catalog_id(
         self: Library,

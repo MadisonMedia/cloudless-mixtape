@@ -26,7 +26,24 @@ import type { UnavailableDetail } from "./unavailable";
 import type { AutoExport, Grouping, Hass, LibraryMode, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnavailablePage } from "./types";
 
 /** The pages of the settings, in the order of the overview. */
-const PAGES = ["profile", "stats", "history", "rating", "library", "transfer", "open", "tags", "follow", "former", "controls", "app", "profiles", "ma"] as const;
+const PAGES = [
+  "profile",
+  "stats",
+  "history",
+  "rating",
+  "tags",
+  "follow",
+  "library",
+  "versions",
+  "open",
+  "former",
+  "unavailable",
+  "transfer",
+  "controls",
+  "app",
+  "profiles",
+  "ma",
+] as const;
 type Page = (typeof PAGES)[number];
 
 /** A line of the overview: where it leads and what it says about the page's state. */
@@ -45,7 +62,7 @@ interface Section {
 }
 
 /** The parts of a page that fold open. */
-type FoldPart = "import" | "export" | "auto" | "unavailable";
+type FoldPart = "import" | "export" | "auto";
 
 const GROUPINGS: Grouping[] = ["none", "edits", "all"];
 
@@ -56,6 +73,11 @@ const WIDE_START: Page = "stats";
 
 /** The page open last, so the tab comes back to it after another one. */
 let lastPage: Page | null = null;
+
+/** How a favorite threshold reads, e.g. "4 stars". */
+function thresholdKey(value: number): "threshold_60" | "threshold_80" | "threshold_100" {
+  return value >= 100 ? "threshold_100" : value <= 60 ? "threshold_60" : "threshold_80";
+}
 
 /** The rating settings alone, as the integration takes them: the grouping of versions has a command of its own. */
 function ratingPart(settings: RatingSettings): Pick<RatingSettings, "rating_mode" | "favorite_threshold" | "half_stars"> {
@@ -73,6 +95,8 @@ export class MixtapeSettings extends LitElement {
   @state() private _navHeight = 0;
   /** 1 when the new page lies further down the overview, -1 when it lies above or is the overview. */
   private _dir = 1;
+  /** A view inside the page, such as the songs of a tag, brings its own way back: the page's head steps aside. */
+  @state() private _inner = false;
   /** Pages slide in only once someone moves between them: the tab itself slides in already. */
   private _moved = false;
   private _overviewTop = 0;
@@ -230,6 +254,23 @@ export class MixtapeSettings extends LitElement {
         font-variant-numeric: tabular-nums;
         background: var(--mx-accent);
         color: var(--mx-on-accent);
+      }
+      .device {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin: 8px 0 0;
+        padding: 8px 0;
+      }
+      .device > .ic {
+        flex: none;
+        width: 22px;
+        height: 22px;
+        color: var(--mx-accent);
+      }
+      .device select {
+        flex: 0 1 auto;
+        max-width: 50%;
       }
       .ic.go {
         flex: none;
@@ -398,13 +439,13 @@ export class MixtapeSettings extends LitElement {
       settings.rating_mode === "stars"
         ? [
             t("mode_stars"),
-            t("set_rating_from", { value: t(settings.favorite_threshold >= 100 ? "threshold_100" : "threshold_80") }),
+            t("set_rating_from", { value: t(thresholdKey(settings.favorite_threshold)) }),
             settings.half_stars ? t("half_stars") : "",
           ]
             .filter(Boolean)
             .join(" · ")
         : t("mode_heart");
-    const device = this._prefs.device_player && !app ? snapshot.players.find((player) => player.entity_id === this._prefs.device_player) : undefined;
+    const grouping = this._grouping ?? settings.grouping ?? "all";
     const sections: Section[] = [
       {
         heading: t("set_group_insights"),
@@ -418,38 +459,37 @@ export class MixtapeSettings extends LitElement {
         entries: [
           { page: "rating", symbol: settings.rating_mode === "stars" ? "star" : "heart", title: t("set_rating"), summary: rating },
           {
-            page: "library",
-            symbol: "music",
-            title: t("lib_heading"),
-            summary: t(mode === "mixtape" ? "set_lib_mixtape" : "set_lib_ma"),
-            count: this._nowhere,
-          },
-          {
-            page: "transfer",
-            symbol: "swap",
-            title: t("set_transfer"),
-            summary: admin && this._auto?.enabled ? t("set_transfer_auto") : t("set_transfer_hint"),
-          },
-          { page: "open", symbol: "merge", title: t("open_items"), summary: t(open ? "set_open_waiting" : "set_open_none"), count: open },
-          {
             page: "tags",
             symbol: "tag",
             title: t("tags"),
             summary: tags === 0 ? t("set_tags_none") : tags === 1 ? t("set_tags_one") : t("set_tags_count", { n: tags }),
           },
           { page: "follow", symbol: "bell", title: t("follow_title"), summary: t("set_follow_hint") },
-          { page: "former", symbol: "libRemove", title: t("former"), summary: t("set_former_hint") },
+          { page: "library", symbol: "music", title: t("lib_heading"), summary: t(mode === "mixtape" ? "set_lib_mixtape" : "set_lib_ma") },
+          { page: "versions", symbol: "split", title: t("versions_heading"), summary: t(`grouping_${grouping}`) },
         ],
       },
       {
-        heading: t("set_group_device"),
+        // What changes the library itself, as against settings
+        heading: t("set_group_care"),
         entries: [
+          { page: "open", symbol: "merge", title: t("open_items"), summary: t(open ? "set_open_waiting" : "set_open_none"), count: open },
+          { page: "former", symbol: "libRemove", title: t("former"), summary: t("set_former_hint") },
+          ...(mode === "mixtape" || this._nowhere > 0
+            ? [{ page: "unavailable" as const, symbol: "block" as const, title: t("unav_title"), summary: t("set_unav_hint"), count: this._nowhere }]
+            : []),
           {
-            page: "controls",
-            symbol: app ? "phone" : "devTablet",
-            title: t("prefs"),
-            summary: device ? t("set_device_is", { name: device.name }) : t("prefs_hint"),
+            page: "transfer",
+            symbol: "swap",
+            title: t("set_transfer"),
+            summary: admin && this._auto?.enabled ? t("set_transfer_auto") : t("set_transfer_hint"),
           },
+        ],
+      },
+      {
+        heading: t("set_group_general"),
+        entries: [
+          { page: "controls", symbol: "select", title: t("prefs"), summary: t("set_controls_hint") },
           ...(app
             ? [{ page: "app" as const, symbol: "phone" as const, title: t("app_title"), summary: [app.user, app.ha_url.replace(/^https?:\/\//, "")].filter(Boolean).join(" · ") }]
             : []),
@@ -482,6 +522,7 @@ export class MixtapeSettings extends LitElement {
             ${icon("chevron", "go")}
           </button>`
         : nothing}
+      ${this._renderDevice(t)}
       ${sections.map(
         (section) => html`<div class="section">
           <h3>${section.heading}</h3>
@@ -489,6 +530,25 @@ export class MixtapeSettings extends LitElement {
         </div>`,
       )}
     `;
+  }
+
+  /** Which player is this device: what the card starts with, so right on the overview. Not in the app, where it is the phone. */
+  private _renderDevice(t: Translate) {
+    if (this.hass?.mixtape_app) return nothing;
+    const chosen = this._prefs.device_player;
+    return html`<label class="device">
+      ${icon("devTablet")}
+      <span class="text">
+        <span>${t("this_device")}</span>
+        <span class="by">${t("set_device_hint")}</span>
+      </span>
+      <select aria-label=${t("this_device")} @change=${(event: Event) => setPref("device_player", (event.target as HTMLSelectElement).value || null)}>
+        <option value="" ?selected=${!chosen}>${t("set_device_auto")}</option>
+        ${(this.snapshot?.players ?? [])
+          .filter((player) => player.entity_id)
+          .map((player) => html`<option value=${player.entity_id!} ?selected=${chosen === player.entity_id}>${player.name}</option>`)}
+      </select>
+    </label>`;
   }
 
   private _renderEntry(entry: Entry, current: Page | null) {
@@ -513,6 +573,7 @@ export class MixtapeSettings extends LitElement {
     const scroller = this._scroller();
     if (scroller && !this._wide && from === null) this._overviewTop = scroller.scrollTop;
     this._moved = true;
+    this._inner = false;
     this._page = page;
     lastPage = page;
     void this.updateComplete.then(() => {
@@ -520,6 +581,14 @@ export class MixtapeSettings extends LitElement {
       scroller.scrollTop = !this._wide && page === null ? this._overviewTop : 0;
     });
   }
+
+  /** A view inside the page opens or closes: it starts at the top. */
+  private _onInner = (event: CustomEvent<{ open: boolean }>) => {
+    event.stopPropagation();
+    this._inner = event.detail.open;
+    const scroller = this._scroller();
+    if (scroller) scroller.scrollTop = 0;
+  };
 
   /** The panel that scrolls the settings. */
   private _scroller(): HTMLElement | null {
@@ -540,7 +609,8 @@ export class MixtapeSettings extends LitElement {
 
   private _renderPage(t: Translate, page: Page, back: boolean): TemplateResult {
     const [title, hint, body] = this._pageParts(t, page);
-    return html`<div class="page-head">
+    // The same parts either way, so the content keeps its state while the head steps aside
+    return html`<div class="page-head" ?hidden=${this._inner}>
         ${back ? html`<button class="back" @click=${() => this._go(null)}>${icon("back")}${t("settings")}</button>` : nothing}
         <h2>${title}</h2>
         ${hint ? html`<p class="sub">${hint}</p>` : nothing}
@@ -561,7 +631,19 @@ export class MixtapeSettings extends LitElement {
       case "rating":
         return [t("set_rating"), "", this._renderRating(t)];
       case "library":
-        return [t("lib_heading"), "", this._renderLibrary(t)];
+        return [t("lib_heading"), "", this._renderLibrary()];
+      case "versions":
+        return [t("versions_heading"), "", this._renderVersions(t)];
+      case "unavailable":
+        return [
+          t("unav_title"),
+          t("unav_hint"),
+          html`<cloudless-mixtape-unavailable
+            .hass=${this.hass}
+            .snapshot=${this.snapshot}
+            @mx-unavailable=${(event: CustomEvent<UnavailableDetail>) => (this._nowhere = event.detail.nowhere)}
+          ></cloudless-mixtape-unavailable>`,
+        ];
       case "transfer":
         return [t("set_transfer"), "", this._renderTransfer(t, admin)];
       case "open":
@@ -577,7 +659,11 @@ export class MixtapeSettings extends LitElement {
           ></cloudless-mixtape-open-items>`,
         ];
       case "tags":
-        return [t("tags"), t("tags_hint"), html`<cloudless-mixtape-tag-manager .hass=${this.hass} .tags=${this.snapshot?.tags}></cloudless-mixtape-tag-manager>`];
+        return [
+          t("tags"),
+          t("tags_hint"),
+          html`<cloudless-mixtape-tag-manager .hass=${this.hass} .tags=${this.snapshot?.tags} @mx-subpage=${this._onInner}></cloudless-mixtape-tag-manager>`,
+        ];
       case "follow":
         return [t("follow_title"), t("follow_hint"), html`<cloudless-mixtape-follow .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-follow>`];
       case "former":
@@ -592,7 +678,7 @@ export class MixtapeSettings extends LitElement {
           ></cloudless-mixtape-former>`,
         ];
       case "controls":
-        return [t("prefs"), t("prefs_hint"), this._renderPrefs(t)];
+        return [t("prefs"), t("set_controls_profile"), this._renderPrefs(t)];
       case "app":
         return [t("app_title"), "", this._renderApp(t)];
       case "profiles":
@@ -624,10 +710,14 @@ export class MixtapeSettings extends LitElement {
         ? html`<div class="row">
               <span>${t("threshold")}</span>
               <div class="segmented">
-                ${([80, 100] as const).map(
+                ${([60, 80, 100] as const).map(
                   (value) =>
-                    html`<button class=${draft.favorite_threshold === value ? "on" : ""} @click=${() => this._set({ favorite_threshold: value })}>
-                      ${t(`threshold_${value}`)}
+                    html`<button
+                      class=${draft.favorite_threshold === value ? "on" : ""}
+                      aria-label=${t(`threshold_${value}`)}
+                      @click=${() => this._set({ favorite_threshold: value })}
+                    >
+                      ${t("stars_short", { n: value / 20 })}
                     </button>`,
                 )}
               </div>
@@ -657,59 +747,46 @@ export class MixtapeSettings extends LitElement {
     </div>`;
   }
 
-  /** The library: who leads it, its sources, how versions form titles and the songs that play nowhere. */
-  private _renderLibrary(t: Translate) {
+  /** The library: who leads it and, when Mixtape does, its sources. */
+  private _renderLibrary() {
     const mixtape = (this.snapshot?.settings.library_mode ?? this._mode) === "mixtape";
-    const nowhere = this._nowhere;
-    const reported = this.snapshot?.settings.grouping ?? "all";
-    const grouping = this._grouping ?? reported;
     return html`<div class="group">
-        <cloudless-mixtape-library-mode
-          .hass=${this.hass}
-          .snapshot=${this.snapshot}
-          .profiles=${this._profiles}
-          @mx-library-mode=${this._onLibraryMode}
-        ></cloudless-mixtape-library-mode>
-        ${mixtape
-          ? html`<cloudless-mixtape-sources .hass=${this.hass} .snapshot=${this.snapshot} .profiles=${this._profiles}></cloudless-mixtape-sources>`
-          : nothing}
-      </div>
-      <div class="group">
-        <h3>${t("versions_heading")}</h3>
-        <div class="field">
-          <div class="head"><span>${t("grouping")}</span></div>
-          <div class="segmented grouping" role="radiogroup" aria-label=${t("grouping")}>
-            ${GROUPINGS.map(
-              (level) =>
-                html`<button
-                  role="radio"
-                  aria-checked=${grouping === level ? "true" : "false"}
-                  class=${grouping === level ? "on" : ""}
-                  ?disabled=${this._busy}
-                  @click=${() => this._setGrouping(level)}
-                >
-                  ${t(`grouping_${level}`)}
-                </button>`,
-            )}
-          </div>
+      <cloudless-mixtape-library-mode
+        .hass=${this.hass}
+        .snapshot=${this.snapshot}
+        .profiles=${this._profiles}
+        @mx-library-mode=${this._onLibraryMode}
+      ></cloudless-mixtape-library-mode>
+      ${mixtape
+        ? html`<cloudless-mixtape-sources .hass=${this.hass} .snapshot=${this.snapshot} .profiles=${this._profiles}></cloudless-mixtape-sources>`
+        : nothing}
+    </div>`;
+  }
+
+  /** How far the versions of a song form one title. */
+  private _renderVersions(t: Translate) {
+    const grouping = this._grouping ?? this.snapshot?.settings.grouping ?? "all";
+    return html`<div class="group">
+      <div class="field">
+        <div class="head"><span>${t("grouping")}</span></div>
+        <div class="segmented grouping" role="radiogroup" aria-label=${t("grouping")}>
+          ${GROUPINGS.map(
+            (level) =>
+              html`<button
+                role="radio"
+                aria-checked=${grouping === level ? "true" : "false"}
+                class=${grouping === level ? "on" : ""}
+                ?disabled=${this._busy}
+                @click=${() => this._setGrouping(level)}
+              >
+                ${t(`grouping_${level}`)}
+              </button>`,
+          )}
         </div>
-        <p class="sub">${t(`grouping_hint_${grouping}`)}</p>
       </div>
-      ${mixtape || nowhere > 0 || this._shown.unavailable
-        ? html`<div class="group">
-            ${this._foldEntry("unavailable", "block", t("unav_title"), t("unav_hint"), nowhere)}
-            <cloudless-mixtape-fold
-              .open=${!!this._shown.unavailable}
-              .content=${() => html`<div class="part">
-                <cloudless-mixtape-unavailable
-                  .hass=${this.hass}
-                  .snapshot=${this.snapshot}
-                  @mx-unavailable=${(event: CustomEvent<UnavailableDetail>) => (this._nowhere = event.detail.nowhere)}
-                ></cloudless-mixtape-unavailable>
-              </div>`}
-            ></cloudless-mixtape-fold>
-          </div>`
-        : nothing}`;
+      <p class="sub">${t(`grouping_hint_${grouping}`)}</p>
+      <p class="sub">${t("set_versions_open")}</p>
+    </div>`;
   }
 
   /** The library in and out: importing, exporting and, for admins, the regular export. */
@@ -969,15 +1046,6 @@ export class MixtapeSettings extends LitElement {
               </button>`,
           )}
         </div>
-      </div>
-      <div class="row" ?hidden=${!!this.hass?.mixtape_app}>
-        <span>${t("this_device_is")}</span>
-        <select @change=${(event: Event) => setPref("device_player", (event.target as HTMLSelectElement).value || null)}>
-          <option value="" ?selected=${!prefs.device_player}>${t("this_device_auto")}</option>
-          ${(this.snapshot?.players ?? [])
-            .filter((player) => player.entity_id)
-            .map((player) => html`<option value=${player.entity_id!} ?selected=${prefs.device_player === player.entity_id}>${player.name}</option>`)}
-        </select>
       </div>
       <div class="row">
         <span>${t("pref_room_headings")}</span>

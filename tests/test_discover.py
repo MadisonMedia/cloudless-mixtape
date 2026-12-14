@@ -265,14 +265,19 @@ async def test_following_artists(hass: HomeAssistant, playing, fake_ma: FakeMusi
     fake_ma.answers["music/item_by_uri"] = lambda args: (
         {**artist_one, "uri": args["uri"]} if "/artist/" in args["uri"] else item(args)
     )
-    assert (await send(hass, client, "follow/settings", auto_min=2))["result"] == {"auto_min": 2}
+    assert (await send(hass, client, "follow/settings", auto_min=2))["result"] == {"auto_min": 2, "auto_rating": 0}
     await send(hass, client, "follow/check")
     listing = (await send(hass, client, "follow/list"))["result"]
     assert [(entry["name"], entry["auto"]) for entry in listing["artists"]] == [
         ("Artist 1", True),
         ("Kraftklub", False),
     ]
-    assert listing["auto_min"] == 2 and listing["checked_at"]
+    assert listing["auto_min"] == 2 and listing["auto_rating"] == 0 and listing["checked_at"]
+    # Stars instead of hearts, set on their own
+    result = (await send(hass, client, "follow/settings", auto_rating=80))["result"]
+    assert result == {"auto_min": 2, "auto_rating": 80}
+    assert (await send(hass, client, "follow/list"))["result"]["auto_rating"] == 80
+    assert (await send(hass, client, "follow/settings", auto_rating=70))["success"] is False
 
     assert (await send(hass, client, "follow/remove", follow_id=followed["result"]["id"]))["success"]
     assert (await send(hass, client, "follow/state", uri="library://artist/7"))["result"] == {"following": False}

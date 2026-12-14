@@ -59,18 +59,6 @@ export class MixtapeLibraryMode extends LitElement {
       p {
         margin: 0;
       }
-      .lead {
-        flex-wrap: wrap;
-      }
-      .lead .ends {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        margin-left: auto;
-      }
-      .lead strong {
-        font-weight: 650;
-      }
       .panel {
         display: grid;
         grid-template-columns: minmax(0, 1fr);
@@ -133,6 +121,37 @@ export class MixtapeLibraryMode extends LitElement {
       .choice .text .sub {
         font-size: 12.5px;
         font-weight: 400;
+      }
+      .choice.next {
+        border-color: var(--mx-accent);
+        border-style: dashed;
+      }
+      .choice:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .leads .choice {
+        padding: 12px 14px;
+      }
+      .leads .title {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 15px;
+      }
+      .leads .active {
+        padding: 1px 8px;
+        border-radius: 999px;
+        font-size: 11.5px;
+        font-weight: 700;
+        background: var(--mx-accent);
+        color: var(--mx-on-accent);
+      }
+      .leads .go {
+        margin-top: 4px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--mx-accent);
       }
       .account {
         display: grid;
@@ -239,24 +258,38 @@ export class MixtapeLibraryMode extends LitElement {
     const t = translator(this.hass);
     const mixtape = state.mode === "mixtape";
     return html`
-      <div class="row lead">
-        <span>${t("lm_leads")}</span>
-        <span class="ends">
-          <strong>${t(mixtape ? "lm_mixtape" : "lm_ma")}</strong>
-          ${state.can_switch
-            ? html`<button class="pill ${this._switching ? "on" : ""}" aria-expanded=${this._switching ? "true" : "false"} ?disabled=${this._busy} @click=${this._toggleSwitch}>
-                ${icon("swap")}<span>${t("lm_switch")}</span>
-              </button>`
-            : nothing}
-        </span>
+      <h4>${t("lm_question")}</h4>
+      <div class="choices leads" role="radiogroup" aria-label=${t("lm_question")}>
+        ${this._renderLead(t, state, "ma")} ${this._renderLead(t, state, "mixtape")}
       </div>
-      <p class="sub">${t(mixtape ? "lm_hint_mixtape" : "lm_hint_ma")}</p>
       <cloudless-mixtape-fold
         .open=${this._switching}
         .content=${() => (this._state ? (this._state.mode === "mixtape" ? this._renderToMa(t, this._state) : this._renderToMixtape(t, this._state)) : nothing)}
       ></cloudless-mixtape-fold>
       ${mixtape ? this._renderAccounts(t, state) : nothing}
     `;
+  }
+
+  /** One of the two that can lead the library: the active one is marked, the other starts a switch to it. */
+  private _renderLead(t: Translate, state: LibraryModeState, mode: LibraryMode): TemplateResult {
+    const active = state.mode === mode;
+    const next = !active && this._switching;
+    const locked = !active && !state.can_switch;
+    return html`<button
+      class="choice ${active ? "on" : ""} ${next ? "next" : ""}"
+      role="radio"
+      aria-checked=${active ? "true" : "false"}
+      aria-expanded=${active ? nothing : this._switching ? "true" : "false"}
+      ?disabled=${this._busy || locked}
+      @click=${() => (active ? (this._switching = false) : this._toggleSwitch())}
+    >
+      <span class="dot"></span>
+      <span class="text">
+        <span class="title">${t(mode === "mixtape" ? "lm_mixtape" : "lm_ma")} ${active ? html`<span class="active">${t("lm_active")}</span>` : nothing}</span>
+        <span class="sub">${t(mode === "mixtape" ? "lm_hint_mixtape" : "lm_hint_ma")}</span>
+        ${!active && !locked && !this._switching ? html`<span class="go">${t(mode === "mixtape" ? "lm_switch_to_mixtape" : "lm_switch_to_ma")}</span>` : nothing}
+      </span>
+    </button>`;
   }
 
   /** A choice with one line of what it means, as a radio button. */
@@ -282,7 +315,7 @@ export class MixtapeLibraryMode extends LitElement {
       <p class="sub">${t("lm_to_mixtape_note")}</p>
       ${this._renderShare(t)}
       <div class="chips">
-        <button class="pill primary" ?disabled=${this._busy} @click=${() => this._switch("mixtape", how)}>${icon("swap")}<span>${t("lm_switch")}</span></button>
+        <button class="pill primary" ?disabled=${this._busy} @click=${() => this._switch("mixtape", how)}>${icon("swap")}<span>${t("lm_switch_to_mixtape")}</span></button>
         <button class="pill quiet" @click=${() => (this._switching = false)}>${t("cancel")}</button>
       </div>
     </div>`;
@@ -344,7 +377,7 @@ export class MixtapeLibraryMode extends LitElement {
         : nothing}
       <p class="sub">${t("lm_saved_note")}</p>
       <div class="chips">
-        <button class="pill primary" ?disabled=${this._busy} @click=${() => this._switch("ma")}>${icon("swap")}<span>${t("lm_switch")}</span></button>
+        <button class="pill primary" ?disabled=${this._busy} @click=${() => this._switch("ma")}>${icon("swap")}<span>${t("lm_switch_to_ma")}</span></button>
         <button class="pill quiet" @click=${() => (this._switching = false)}>${t("cancel")}</button>
       </div>
     </div>`;

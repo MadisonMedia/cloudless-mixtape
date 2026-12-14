@@ -13,6 +13,8 @@ import type { FollowedArtist, FollowList, Hass, Snapshot } from "./types";
 
 /** "Follow by themselves from … hearts on"; 0 is off. */
 const AUTO_MIN = [0, 2, 3, 5] as const;
+/** With stars: how well rated the songs that count must be. */
+const AUTO_RATING = [60, 80, 100] as const;
 
 export class MixtapeFollow extends LitElement {
   @property({ attribute: false }) hass?: Hass;
@@ -140,9 +142,9 @@ export class MixtapeFollow extends LitElement {
   private async _load(): Promise<void> {
     try {
       const list = await this.hass!.callWS<FollowList>({ type: "cloudless_mixtape/follow/list" });
-      this._list = { artists: list?.artists ?? [], auto_min: list?.auto_min ?? 0, checked_at: list?.checked_at ?? null };
+      this._list = { artists: list?.artists ?? [], auto_min: list?.auto_min ?? 0, auto_rating: list?.auto_rating ?? 0, checked_at: list?.checked_at ?? null };
     } catch {
-      this._list = this._list ?? { artists: [], auto_min: 0, checked_at: null };
+      this._list = this._list ?? { artists: [], auto_min: 0, auto_rating: 0, checked_at: null };
     }
   }
 
@@ -153,19 +155,35 @@ export class MixtapeFollow extends LitElement {
     const checked = list.checked_at
       ? new Date(list.checked_at * 1000).toLocaleString(this.hass?.language, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
       : null;
+    // With stars the songs that count are those rated at least this well; unset it is the favorite threshold
+    const settings = this.snapshot?.settings;
+    const stars = settings?.rating_mode === "stars";
+    const rating = list.auto_rating || settings?.favorite_threshold || 80;
+    const starsText = t(rating >= 100 ? "threshold_100" : rating <= 60 ? "threshold_60" : "threshold_80");
     return html`
       <div class="auto">
         <span>${t("follow_auto")}</span>
         <div class="segmented">
           ${AUTO_MIN.map(
             (value) =>
-              html`<button class=${list.auto_min === value ? "on" : ""} ?disabled=${this._busy} @click=${() => this._setAuto(value)}>
-                ${value ? t("follow_auto_from", { n: value }) : t("follow_off")}
+              html`<button class=${list.auto_min === value ? "on" : ""} ?disabled=${this._busy} @click=${() => this._setAuto({ auto_min: value })}>
+                ${value ? (stars ? t("follow_songs", { n: value }) : t("follow_auto_from", { n: value })) : t("follow_off")}
               </button>`,
           )}
         </div>
+        ${stars && list.auto_min
+          ? html`<span>${t("follow_min_rating")}</span>
+              <div class="segmented">
+                ${AUTO_RATING.map(
+                  (value) =>
+                    html`<button class=${rating === value ? "on" : ""} ?disabled=${this._busy} @click=${() => this._setAuto({ auto_rating: value })}>
+                      ${t("stars_short", { n: value / 20 })}
+                    </button>`,
+                )}
+              </div>`
+          : nothing}
       </div>
-      <p class="sub">${t("follow_auto_hint")}</p>
+      <p class="sub">${stars ? t("follow_auto_hint_stars", { stars: starsText }) : t("follow_auto_hint")}</p>
       <div class="artists">
         ${repeat(
           list.artists,
@@ -212,15 +230,16 @@ export class MixtapeFollow extends LitElement {
     </div>`;
   }
 
-  private async _setAuto(value: number): Promise<void> {
-    if (!this.hass || !this._list || this._list.auto_min === value) return;
-    const before = this._list.auto_min;
-    this._list = { ...this._list, auto_min: value };
+  private async _setAuto(change: { auto_min?: number; auto_rating?: number }): Promise<void> {
+    const list = this._list;
+    if (!this.hass || !list) return;
+    if (Object.entries(change).every(([key, value]) => list[key as keyof typeof change] === value)) return;
+    this._list = { ...list, ...change };
     try {
-      await this.hass.callWS({ type: "cloudless_mixtape/follow/settings", auto_min: value });
+      await this.hass.callWS({ type: "cloudless_mixtape/follow/settings", ...change });
       void this._load();
     } catch (err: any) {
-      this._list = { ...this._list, auto_min: before };
+      this._list = list;
       this._toast(translator(this.hass)("failed", { detail: err?.message ?? String(err) }));
     }
   }

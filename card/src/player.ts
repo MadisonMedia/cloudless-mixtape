@@ -44,7 +44,7 @@ import type {
   TitleInfo,
 } from "./types";
 import { accentOf, ageWords, fmtTime, lsGet, lsSet } from "./util";
-import { getPrefs, setPref } from "./prefs";
+import { getPrefs, setPref, useProfilePrefs } from "./prefs";
 import { waitingToAsk, type Upcoming } from "./waiting";
 
 const TOAST_MS = 5000;
@@ -276,6 +276,12 @@ export class MixtapePlayer extends LitElement {
     const take = () => {
       this._snapshot = store.snapshot;
       this._error = store.error;
+      // How the card behaves belongs to the profile: its values come with the snapshot
+      const snapshot = store.snapshot;
+      if (snapshot)
+        useProfilePrefs(snapshot.profile?.id, snapshot.settings.card, (change) =>
+          this._hass!.callWS({ type: "cloudless_mixtape/settings/card", ...change }),
+        );
       // Tags shown ahead of the integration step back once it reports them, or the song is gone
       const shown = this._songTags;
       if (shown) {

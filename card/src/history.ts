@@ -503,7 +503,7 @@ export class MixtapeHistory extends LitElement {
 
   private _setting(t: Translate, key: string, value: unknown): string {
     if (key === "rating_mode") return t(value === "stars" ? "mode_stars" : "mode_heart");
-    if (key === "favorite_threshold") return t(value === 100 ? "threshold_100" : "threshold_80");
+    if (key === "favorite_threshold") return t(value === 100 ? "threshold_100" : value === 60 ? "threshold_60" : "threshold_80");
     if (key === "half_stars") return `${t("half_stars")}: ${t(value ? "on" : "off")}`;
     return String(value);
   }

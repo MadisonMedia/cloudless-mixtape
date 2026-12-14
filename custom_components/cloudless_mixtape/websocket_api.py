@@ -18,6 +18,7 @@ from .const import DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
 from .core.library import (
     CORRECTABLE,
+    FAVORITE_THRESHOLDS,
     FORMER_ALL,
     FORMER_MIXTAPE_LIBRARY,
     FORMER_NEVER,
@@ -43,6 +44,8 @@ from .core.modes import (
 from .core.readers import FORMATS as IMPORT_FORMATS
 from .manager import (
     EXPORT_FORMATS,
+    FOLLOW_AUTO_CHOICES,
+    FOLLOW_RATING_CHOICES,
     RADIO_MODES,
     RADIO_NEXT,
     SOURCE_CATALOG,
@@ -192,7 +195,7 @@ async def ws_lookup(hass: HomeAssistant, connection: Any, msg: dict[str, Any], m
 
 _RATING_SETTINGS = {
     vol.Required("rating_mode"): vol.In(["heart", "stars"]),
-    vol.Required("favorite_threshold"): vol.In([80, 100]),
+    vol.Required("favorite_threshold"): vol.In(FAVORITE_THRESHOLDS),
 }
 
 
@@ -796,9 +799,16 @@ async def ws_follow_state(hass: HomeAssistant, connection: Any, msg: dict[str, A
     return await manager.async_follow_state(msg["uri"], msg.get("name"), _pid(msg))
 
 
-@_command({vol.Required("type"): f"{DOMAIN}/follow/settings", vol.Required("auto_min"): vol.In([0, 2, 3, 5])})
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/follow/settings",
+        vol.Optional("auto_min"): vol.In(FOLLOW_AUTO_CHOICES),
+        vol.Optional("auto_rating"): vol.In(FOLLOW_RATING_CHOICES),
+    }
+)
 async def ws_follow_settings(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    return await manager.async_follow_settings(msg["auto_min"], msg["_actor"])
+    """Following by itself: how many liked songs, and whether hearts or stars from a rating count."""
+    return await manager.async_follow_settings(msg.get("auto_min"), msg["_actor"], msg.get("auto_rating"))
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/follow/check"})
@@ -1102,6 +1112,25 @@ async def ws_settings_grouping(
     """Which versions the profile sees as one title."""
     await manager.async_set_grouping(msg["level"], msg["_actor"])
     return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/settings/card",
+        vol.Optional("confirm_library_remove"): bool,
+        vol.Optional("library_swipe_right"): vol.In(["end", "next"]),
+        vol.Optional("room_headings"): bool,
+        vol.Optional("radio_source"): vol.In([SOURCE_LIBRARY, SOURCE_CATALOG]),
+    }
+)
+async def ws_settings_card(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """How the card behaves for the profile on every device: the parts given change, the answer holds all."""
+    changes = {
+        key: msg[key]
+        for key in ("confirm_library_remove", "library_swipe_right", "room_headings", "radio_source")
+        if key in msg
+    }
+    return await manager.async_set_card_prefs(changes, msg["_actor"])
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/open_items"})
@@ -1456,6 +1485,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_title_choose,
         ws_correct,
         ws_settings_grouping,
+        ws_settings_card,
         ws_open_items,
         ws_open_items_resolve,
         ws_queue_swap,

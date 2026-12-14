@@ -79,6 +79,7 @@ GROUP_EDITS = "edits"
 GROUP_ALL = "all"
 
 DEFAULT_FAVORITE_THRESHOLD = 80  # four stars
+FAVORITE_THRESHOLDS = (60, 80, 100)  # a heart from three, four or five stars
 DURATION_TOLERANCE = 2  # seconds
 
 KIND_ISRC = "isrc"
@@ -186,7 +187,7 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
 
     def threshold_for(self, profile: int | None = None) -> int:
         value = self.get_profile_setting(profile, SETTING_FAVORITE_THRESHOLD, DEFAULT_FAVORITE_THRESHOLD)
-        return value if value in (80, 100) else DEFAULT_FAVORITE_THRESHOLD
+        return value if value in FAVORITE_THRESHOLDS else DEFAULT_FAVORITE_THRESHOLD
 
     def half_stars_for(self, profile: int | None = None) -> bool:
         return bool(self.get_profile_setting(profile, SETTING_HALF_STARS, False))
@@ -3115,7 +3116,7 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         actor = actor or Actor()
         pid = self._pid(actor.profile_id)
         mode = mode if mode in (RATING_MODE_HEART, RATING_MODE_STARS) else RATING_MODE_HEART
-        threshold = threshold if threshold in (80, 100) else DEFAULT_FAVORITE_THRESHOLD
+        threshold = threshold if threshold in FAVORITE_THRESHOLDS else DEFAULT_FAVORITE_THRESHOLD
         now = int(self._clock())
         pushes: list[FavoritePush] = []
         with self.db.transaction() as conn:
@@ -3802,15 +3803,21 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def hearted_artists(self, profile: int | None = None, minimum: int = 3) -> list[dict[str, Any]]:
-        """First artists with at least `minimum` hearts in a profile's library that it never followed, with a song."""
+    def hearted_artists(
+        self, profile: int | None = None, minimum: int = 3, rating: int | None = None
+    ) -> list[dict[str, Any]]:
+        """First artists with at least `minimum` hearts in a profile's library that it never followed, with a song.
+
+        With a rating, songs count from that many stars on instead of by their heart.
+        """
         pid = self._pid(profile)
+        liked = "ps.rating >= ?" if rating else "ps.favorite = 1"
         with self.db.lock:
             rows = self.db.conn.execute(
                 f"""SELECT {_FIRST_ARTIST} AS name, s.id, {_PLAY_URI} AS play_uri
                     FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
-                    WHERE ps.profile_id = ? AND ps.in_library = 1 AND ps.favorite = 1 AND {_FIRST_ARTIST} != ''""",
-                (self.backend, pid),
+                    WHERE ps.profile_id = ? AND ps.in_library = 1 AND {liked} AND {_FIRST_ARTIST} != ''""",
+                (self.backend, pid, *((rating,) if rating else ())),
             ).fetchall()
             known = {
                 row["artist_key"]

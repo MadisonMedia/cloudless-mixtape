@@ -143,6 +143,7 @@ async def test_stars_mode_through_the_websocket(
         "half_stars": True,
         "grouping": "all",
         "library_mode": "ma",
+        "card": None,
     }
     # The favorite Low from Music Assistant got four stars when it came in
     assert fake_ma.tracks["1"]["favorite"] is True
@@ -242,6 +243,34 @@ async def test_rating_settings_belong_to_a_profile(
     assert response["success"] is False and response["error"]["code"] == "unauthorized"
     response = await ws(hass, hass_ws_client, "settings/set", rating_mode="heart", favorite_threshold=80)
     assert response["success"] and playing.settings_of(own)["rating_mode"] == "heart"
+    # A heart from three stars on; two stars are too few
+    response = await ws(hass, hass_ws_client, "settings/set", rating_mode="stars", favorite_threshold=60)
+    assert response["success"] and playing.settings_of(own)["favorite_threshold"] == 60
+    response = await ws(hass, hass_ws_client, "settings/preview", rating_mode="stars", favorite_threshold=40)
+    assert response["success"] is False
+
+
+async def test_card_preferences_belong_to_a_profile(hass: HomeAssistant, playing, hass_ws_client) -> None:
+    own = playing.main_profile
+    # Nothing stored yet: the card brings what it kept in the browser
+    assert playing.settings_of(own)["card"] is None
+    response = await ws(hass, hass_ws_client, "settings/card", confirm_library_remove=False, library_swipe_right="next")
+    assert response["result"] == {"confirm_library_remove": False, "library_swipe_right": "next"}
+    # Only what is given changes; the snapshot carries it at once
+    response = await ws(hass, hass_ws_client, "settings/card", room_headings=True, radio_source="library")
+    assert response["result"] == {
+        "confirm_library_remove": False,
+        "library_swipe_right": "next",
+        "room_headings": True,
+        "radio_source": "library",
+    }
+    assert playing.settings_of(own)["card"] == response["result"]
+    assert (await ws(hass, hass_ws_client, "settings/card", library_swipe_right="left"))["success"] is False
+    # Another profile keeps its own
+    other = await hass.async_add_executor_job(playing.library.create_profile, "Lena")
+    await playing._async_refresh_settings()
+    assert playing.settings_of(other)["card"] is None
+    assert playing.settings_of(own)["card"]["room_headings"] is True
 
 
 async def test_queue_lists_what_comes_next(
