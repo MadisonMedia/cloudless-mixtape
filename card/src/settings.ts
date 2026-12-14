@@ -1,7 +1,10 @@
-// Settings that live in the integration: the profile, how songs are rated, and for admins who is who.
+// The settings tab: an overview of areas, each opening a page of its own. Narrow it shows one at a time,
+// wide the overview stays beside the page. Holds what lives in the integration, the profile's look back
+// (statistics and history) and how the card behaves on this device.
 
-import { LitElement, css, html, nothing } from "lit";
+import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
+import { keyed } from "lit/directives/keyed.js";
 
 import { translator, type Translate } from "./i18n";
 import { controls } from "./styles";
@@ -10,20 +13,49 @@ import { motionStyles } from "./motion";
 import { getPrefs, onPrefs, setPref, type Prefs } from "./prefs";
 import "./follow";
 import "./former";
+import "./history";
 import "./library-io";
 import "./library-mode";
 import type { OpenQuestionsDetail } from "./library-io";
 import "./open-items";
 import "./sources";
+import "./stats";
 import "./tags";
 import "./unavailable";
 import type { UnavailableDetail } from "./unavailable";
 import type { AutoExport, Grouping, Hass, LibraryMode, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnavailablePage } from "./types";
 
-/** The parts of the library area that fold open. */
-type LibraryPart = "import" | "export" | "auto" | "open" | "unavailable";
+/** The pages of the settings, in the order of the overview. */
+const PAGES = ["profile", "stats", "history", "rating", "library", "transfer", "open", "tags", "follow", "former", "controls", "app", "profiles", "ma"] as const;
+type Page = (typeof PAGES)[number];
+
+/** A line of the overview: where it leads and what it says about the page's state. */
+interface Entry {
+  page: Page;
+  symbol: IconName;
+  title: string;
+  summary: string;
+  count?: number;
+  warn?: boolean;
+}
+
+interface Section {
+  heading: string;
+  entries: Entry[];
+}
+
+/** The parts of a page that fold open. */
+type FoldPart = "import" | "export" | "auto" | "unavailable";
 
 const GROUPINGS: Grouping[] = ["none", "edits", "all"];
+
+/** From this width on the overview stays beside the page. */
+const SPLIT_PX = 640;
+/** What a wide view shows before a page was chosen. */
+const WIDE_START: Page = "stats";
+
+/** The page open last, so the tab comes back to it after another one. */
+let lastPage: Page | null = null;
 
 /** The rating settings alone, as the integration takes them: the grouping of versions has a command of its own. */
 function ratingPart(settings: RatingSettings): Pick<RatingSettings, "rating_mode" | "favorite_threshold" | "half_stars"> {
@@ -33,6 +65,18 @@ function ratingPart(settings: RatingSettings): Pick<RatingSettings, "rating_mode
 export class MixtapeSettings extends LitElement {
   @property({ attribute: false }) hass?: Hass;
   @property({ attribute: false }) snapshot: Snapshot | null = null;
+
+  /** The page shown; none is the overview (narrow) or the first page (wide). */
+  @state() private _page: Page | null = lastPage;
+  @state() private _wide = false;
+  /** The height of the scrolling panel, so the overview beside a page can scroll on its own. */
+  @state() private _navHeight = 0;
+  /** 1 when the new page lies further down the overview, -1 when it lies above or is the overview. */
+  private _dir = 1;
+  /** Pages slide in only once someone moves between them: the tab itself slides in already. */
+  private _moved = false;
+  private _overviewTop = 0;
+  private _resize?: ResizeObserver;
 
   @state() private _draft: RatingSettings | null = null;
   @state() private _changes: number | null = null;
@@ -46,8 +90,8 @@ export class MixtapeSettings extends LitElement {
   @state() private _signingOut = false;
   /** The grouping just chosen, shown until the snapshot reports it. */
   @state() private _grouping: Grouping | null = null;
-  /** Which parts of the library area are open. */
-  @state() private _shown: Partial<Record<LibraryPart, boolean>> = {};
+  /** Which folding parts of a page are open. */
+  @state() private _shown: Partial<Record<FoldPart, boolean>> = {};
   /** The open questions shown only for one import, e.g. "import:12"; empty for all. */
   @state() private _openOrigin = "";
   @state() private _auto: AutoExport | null = null;
@@ -74,20 +118,163 @@ export class MixtapeSettings extends LitElement {
       p {
         margin: 0;
       }
-      .song-text {
+
+      /* ---------- overview ---------- */
+      .split {
+        display: grid;
+        grid-template-columns: minmax(230px, 34%) minmax(0, 1fr);
+        gap: 0 24px;
+        align-items: start;
+      }
+      .split > nav {
+        position: sticky;
+        top: 0;
+        max-height: var(--mx-nav-h, none);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        scrollbar-width: thin;
+        /* Room for the marked entry, which reaches a little past the text on both sides */
+        margin-left: -8px;
+        padding: 0 14px 0 8px;
+        border-right: 1px solid var(--mx-line);
+      }
+      .section {
+        display: grid;
+        gap: 2px;
+        padding: 12px 0 4px;
+      }
+      .section h3 {
+        padding-bottom: 4px;
+      }
+      .me,
+      .nav-entry {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: calc(100% + 16px);
+        margin: 0 -8px;
+        padding: 6px 8px;
+        border-radius: 12px;
+        text-align: left;
+        transition: background-color 0.15s;
+      }
+      .nav-entry {
+        min-height: 52px;
+      }
+      .me {
+        padding: 10px 8px;
+        background: rgba(255, 255, 255, 0.05);
+      }
+      .me:hover,
+      .me:focus-visible,
+      .nav-entry:hover,
+      .nav-entry:focus-visible {
+        background: rgba(255, 255, 255, 0.08);
+      }
+      .me.on,
+      .nav-entry.on {
+        background: rgba(255, 255, 255, 0.12);
+      }
+      .nav-entry > .ic:first-child {
+        flex: none;
+        width: 22px;
+        height: 22px;
+        color: var(--mx-sub);
+      }
+      .nav-entry.on > .ic:first-child {
+        color: var(--mx-accent);
+      }
+      .avatar {
+        flex: none;
+        width: 44px;
+        height: 44px;
+        border-radius: 50%;
+        display: grid;
+        place-items: center;
+        font-size: 18px;
+        font-weight: 700;
+        background: var(--mx-accent);
+        color: var(--mx-on-accent);
+      }
+      .text {
         flex: 1;
         min-width: 0;
         display: grid;
       }
-      .song-text span {
+      .text span {
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .song-text .by {
+      .text .by {
         font-size: 12.5px;
         color: var(--mx-sub);
       }
+      .text .by.warn {
+        color: var(--mx-danger, #ff6b6b);
+      }
+      .me .name {
+        font-size: 16px;
+        font-weight: 600;
+      }
+      .count {
+        flex: none;
+        min-width: 22px;
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 999px;
+        display: grid;
+        place-items: center;
+        font-size: 12px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        background: var(--mx-accent);
+        color: var(--mx-on-accent);
+      }
+      .ic.go {
+        flex: none;
+        width: 20px;
+        height: 20px;
+        color: var(--mx-sub);
+        transform: rotate(-90deg);
+      }
+      .split .ic.go {
+        display: none;
+      }
+
+      /* ---------- page ---------- */
+      .page-head {
+        display: grid;
+        gap: 6px;
+        padding-bottom: 14px;
+      }
+      .back {
+        justify-self: start;
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        min-height: 36px;
+        margin-left: -8px;
+        padding-right: 10px;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--mx-sub);
+      }
+      .back:hover,
+      .back:focus-visible {
+        color: var(--mx-text);
+      }
+      h2 {
+        margin: 0;
+        font-size: 21px;
+        font-weight: 700;
+        line-height: 1.2;
+      }
+      .page-body {
+        display: grid;
+      }
+
+      /* ---------- inside the pages ---------- */
       .group-inner {
         display: grid;
         gap: 10px;
@@ -112,18 +299,11 @@ export class MixtapeSettings extends LitElement {
       .token.soon {
         color: var(--mx-danger, #ff6b6b);
       }
-      .badge {
-        font-size: 12px;
-        color: var(--mx-sub);
-      }
       .entry {
         display: flex;
         align-items: center;
         gap: 10px;
         min-height: 40px;
-      }
-      .entry .song-text {
-        flex: 1;
       }
       .entry > .ic {
         width: 22px;
@@ -159,38 +339,24 @@ export class MixtapeSettings extends LitElement {
         overflow: hidden;
         text-overflow: ellipsis;
       }
-      .open-entry {
+      .fold-entry {
         width: 100%;
         padding: 6px 0;
         text-align: left;
         border-radius: 10px;
       }
-      .open-entry .song-text .by {
+      .fold-entry .text .by {
         white-space: normal;
       }
-      .open-entry .count {
-        flex: none;
-        min-width: 22px;
-        height: 22px;
-        padding: 0 7px;
-        border-radius: 999px;
-        display: grid;
-        place-items: center;
-        font-size: 12px;
-        font-weight: 700;
-        font-variant-numeric: tabular-nums;
-        background: var(--mx-accent);
-        color: var(--mx-on-accent);
-      }
-      .open-entry > .ic:last-child {
+      .fold-entry > .ic:last-child {
         width: 20px;
         height: 20px;
         transition: transform 0.2s;
       }
-      .open-entry > .ic.turned {
+      .fold-entry > .ic.turned {
         transform: rotate(180deg);
       }
-      .library .part {
+      .part {
         padding: 2px 0 12px;
       }
     `,
@@ -198,164 +364,340 @@ export class MixtapeSettings extends LitElement {
 
   override render() {
     const t = translator(this.hass);
-    const current = this.snapshot?.settings;
-    if (!current) return html`<p class="sub">${t("not_ready")}</p>`;
+    if (!this.snapshot?.settings) return html`<p class="sub">${t("not_ready")}</p>`;
+    const sections = this._sections(t);
+    const available = new Set<Page>(sections.flatMap((section) => section.entries.map((entry) => entry.page)));
+    if (this.snapshot.profile) available.add("profile");
+    const chosen = this._page && available.has(this._page) ? this._page : null;
+    const style = `--mx-dir:${this._dir}`;
+    const slide = this._moved ? "mx-pane-in" : "";
+    if (!this._wide)
+      return keyed(
+        chosen ?? "overview",
+        html`<div class=${slide} style=${style}>${chosen ? this._renderPage(t, chosen, true) : this._renderOverview(t, sections, null)}</div>`,
+      );
+    const page = chosen ?? WIDE_START;
+    return html`<div class="split" style=${this._navHeight ? `--mx-nav-h:${this._navHeight}px` : ""}>
+      <nav aria-label=${t("settings")}>${this._renderOverview(t, sections, page)}</nav>
+      ${keyed(page, html`<section class=${slide} style=${style}>${this._renderPage(t, page, false)}</section>`)}
+    </div>`;
+  }
+
+  // ---------------------------------------------------------------- overview
+
+  /** The areas of the overview with a line each about their state; some only for admins or in the app. */
+  private _sections(t: Translate): Section[] {
+    const snapshot = this.snapshot!;
+    const settings = snapshot.settings;
     const admin = !!this.hass?.user?.is_admin;
-    const draft = this._draft ?? current;
-    const changed = JSON.stringify(ratingPart(draft)) !== JSON.stringify(ratingPart(current));
+    const app = this.hass?.mixtape_app;
+    const open = snapshot.open_items ?? 0;
+    const tags = snapshot.tags?.length ?? 0;
+    const mode = settings.library_mode ?? this._mode;
+    const rating =
+      settings.rating_mode === "stars"
+        ? [
+            t("mode_stars"),
+            t("set_rating_from", { value: t(settings.favorite_threshold >= 100 ? "threshold_100" : "threshold_80") }),
+            settings.half_stars ? t("half_stars") : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : t("mode_heart");
+    const device = this._prefs.device_player && !app ? snapshot.players.find((player) => player.entity_id === this._prefs.device_player) : undefined;
+    const sections: Section[] = [
+      {
+        heading: t("set_group_insights"),
+        entries: [
+          { page: "stats", symbol: "chart", title: t("stats"), summary: t("set_stats_hint") },
+          { page: "history", symbol: "undo", title: t("view_history"), summary: t("set_history_hint") },
+        ],
+      },
+      {
+        heading: t("set_group_music"),
+        entries: [
+          { page: "rating", symbol: settings.rating_mode === "stars" ? "star" : "heart", title: t("set_rating"), summary: rating },
+          {
+            page: "library",
+            symbol: "music",
+            title: t("lib_heading"),
+            summary: t(mode === "mixtape" ? "set_lib_mixtape" : "set_lib_ma"),
+            count: this._nowhere,
+          },
+          {
+            page: "transfer",
+            symbol: "swap",
+            title: t("set_transfer"),
+            summary: admin && this._auto?.enabled ? t("set_transfer_auto") : t("set_transfer_hint"),
+          },
+          { page: "open", symbol: "merge", title: t("open_items"), summary: t(open ? "set_open_waiting" : "set_open_none"), count: open },
+          {
+            page: "tags",
+            symbol: "tag",
+            title: t("tags"),
+            summary: tags === 0 ? t("set_tags_none") : tags === 1 ? t("set_tags_one") : t("set_tags_count", { n: tags }),
+          },
+          { page: "follow", symbol: "bell", title: t("follow_title"), summary: t("set_follow_hint") },
+          { page: "former", symbol: "libRemove", title: t("former"), summary: t("set_former_hint") },
+        ],
+      },
+      {
+        heading: t("set_group_device"),
+        entries: [
+          {
+            page: "controls",
+            symbol: app ? "phone" : "devTablet",
+            title: t("prefs"),
+            summary: device ? t("set_device_is", { name: device.name }) : t("prefs_hint"),
+          },
+          ...(app
+            ? [{ page: "app" as const, symbol: "phone" as const, title: t("app_title"), summary: [app.user, app.ha_url.replace(/^https?:\/\//, "")].filter(Boolean).join(" · ") }]
+            : []),
+        ],
+      },
+    ];
+    if (admin) {
+      const entries: Entry[] = [{ page: "profiles", symbol: "people", title: t("profiles_admin"), summary: t("set_profiles_hint") }];
+      const expires = snapshot.token_expires;
+      if (expires) {
+        const days = Math.floor((expires - Date.now() / 1000) / 86400);
+        entries.push({ page: "ma", symbol: "link", title: t("token_title"), summary: `${t("token_valid_until")} ${this._date(expires)}`, warn: days < 30 });
+      }
+      sections.push({ heading: t("set_group_admin"), entries });
+    }
+    return sections;
+  }
+
+  /** The overview: the own profile on top, then the areas. In a wide view the page shown is marked. */
+  private _renderOverview(t: Translate, sections: Section[], current: Page | null) {
     const profile = this.snapshot?.profile;
     return html`
-      ${this._renderApp(t)} ${this._renderPrefs(t)} ${this._renderProfile(t)}
-      <div class="group">
-        <h3>${t("rating_mode")}</h3>
-        <div class="row">
-          <span>${t("rating_mode")}</span>
-          <div class="segmented">
-            ${(["heart", "stars"] as const).map(
-              (mode) =>
-                html`<button class=${draft.rating_mode === mode ? "on" : ""} @click=${() => this._set({ rating_mode: mode })}>
-                  ${t(`mode_${mode}`)}
-                </button>`,
-            )}
-          </div>
-        </div>
-        ${draft.rating_mode === "stars"
-          ? html`<div class="row">
-                <span>${t("threshold")}</span>
-                <div class="segmented">
-                  ${([80, 100] as const).map(
-                    (value) =>
-                      html`<button
-                        class=${draft.favorite_threshold === value ? "on" : ""}
-                        @click=${() => this._set({ favorite_threshold: value })}
-                      >
-                        ${t(`threshold_${value}`)}
-                      </button>`,
-                  )}
-                </div>
-              </div>
-              <div class="row">
-                <span>${t("half_stars")}</span>
-                <button
-                  class="switch ${draft.half_stars ? "on" : ""}"
-                  role="switch"
-                  aria-checked=${draft.half_stars ? "true" : "false"}
-                  aria-label=${t("half_stars")}
-                  @click=${() => this._set({ half_stars: !draft.half_stars })}
-                ></button>
-              </div>`
-          : nothing}
-        ${profile ? html`<p class="sub">${t("rating_profile_hint", { name: profile.name })}</p>` : nothing}
-        <cloudless-mixtape-fold
-          .open=${changed}
-          .content=${() => html`<div class="group-inner">
-            <p class="sub">${this._changes === null ? "…" : this._changes ? t("changes", { n: this._changes }) : t("changes_none")}</p>
-            <div class="chips">
-              <button class="pill primary" ?disabled=${this._busy || this._changes === null} @click=${this._apply}>${t("apply")}</button>
-              <button class="pill quiet" @click=${() => (this._draft = null)}>${t("cancel")}</button>
-            </div>
-          </div>`}
-        ></cloudless-mixtape-fold>
-      </div>
-      ${this._renderVersions(t)} ${this._renderLibrary(t, admin)}
-      <div class="group">
-        <h3>${t("tags")}</h3>
-        <p class="sub">${t("tags_hint")}</p>
-        <cloudless-mixtape-tag-manager .hass=${this.hass} .tags=${this.snapshot?.tags}></cloudless-mixtape-tag-manager>
-      </div>
-      <div class="group">
-        <h3>${t("follow_title")}</h3>
-        <p class="sub">${t("follow_hint")}</p>
-        <cloudless-mixtape-follow .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-follow>
-      </div>
-      <div class="group">
-        <h3>${t("former")}</h3>
-        <p class="sub">${t("former_hint")}</p>
-        <cloudless-mixtape-former
-          .hass=${this.hass}
-          .snapshot=${this.snapshot}
-          .oldLibrary=${this._oldLibrary}
-          .mixtapeLibrary=${this._mixtapeLibrary}
-        ></cloudless-mixtape-former>
-      </div>
-      ${admin ? this._renderToken(t) : nothing} ${admin ? this._renderAdmin(t) : nothing}
+      ${profile
+        ? html`<button class="me ${current === "profile" ? "on" : ""}" aria-current=${current === "profile" ? "page" : "false"} @click=${() => this._go("profile")}>
+            <span class="avatar" aria-hidden="true">${(profile.name.trim()[0] ?? "?").toUpperCase()}</span>
+            <span class="text">
+              <span class="name">${profile.name}</span>
+              <span class="by">${t(profile.main ? "main_badge" : "set_profile_own")}</span>
+            </span>
+            ${icon("chevron", "go")}
+          </button>`
+        : nothing}
+      ${sections.map(
+        (section) => html`<div class="section">
+          <h3>${section.heading}</h3>
+          ${section.entries.map((entry) => this._renderEntry(entry, current))}
+        </div>`,
+      )}
     `;
   }
 
-  /** Versions of a song: how far they form one title, and the questions about probable duplicates. */
-  private _renderVersions(t: Translate) {
-    const reported = this.snapshot?.settings.grouping ?? "all";
-    const grouping = this._grouping ?? reported;
+  private _renderEntry(entry: Entry, current: Page | null) {
+    const on = entry.page === current;
+    return html`<button class="nav-entry ${on ? "on" : ""}" data-page=${entry.page} aria-current=${on ? "page" : "false"} @click=${() => this._go(entry.page)}>
+      ${icon(entry.symbol)}
+      <span class="text">
+        <span>${entry.title}</span>
+        ${entry.summary ? html`<span class="by ${entry.warn ? "warn" : ""}">${entry.summary}</span>` : nothing}
+      </span>
+      ${entry.count ? html`<span class="count" aria-label=${String(entry.count)}>${entry.count.toLocaleString(this.hass?.language)}</span>` : nothing}
+      ${icon("chevron", "go")}
+    </button>`;
+  }
+
+  /** Open a page, or the overview again. Narrow the overview keeps its place; a page starts at its top. */
+  private _go(page: Page | null): void {
+    const from = this._page ?? (this._wide ? WIDE_START : null);
+    if (page === from) return;
+    const order = (value: Page | null) => (value === null ? -1 : PAGES.indexOf(value));
+    this._dir = order(page) >= order(from) ? 1 : -1;
+    const scroller = this._scroller();
+    if (scroller && !this._wide && from === null) this._overviewTop = scroller.scrollTop;
+    this._moved = true;
+    this._page = page;
+    lastPage = page;
+    void this.updateComplete.then(() => {
+      if (!scroller) return;
+      scroller.scrollTop = !this._wide && page === null ? this._overviewTop : 0;
+    });
+  }
+
+  /** The panel that scrolls the settings. */
+  private _scroller(): HTMLElement | null {
+    return this.closest<HTMLElement>(".panel-body");
+  }
+
+  private _measure = (): void => {
+    const width = this.getBoundingClientRect().width;
+    if (width > 0) this._wide = width >= SPLIT_PX;
+    // The overview beside a page fits into what the panel shows inside its padding
+    const scroller = this._scroller();
+    if (!scroller) return;
+    const style = getComputedStyle(scroller);
+    this._navHeight = Math.max(0, scroller.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom));
+  };
+
+  // ---------------------------------------------------------------- pages
+
+  private _renderPage(t: Translate, page: Page, back: boolean): TemplateResult {
+    const [title, hint, body] = this._pageParts(t, page);
+    return html`<div class="page-head">
+        ${back ? html`<button class="back" @click=${() => this._go(null)}>${icon("back")}${t("settings")}</button>` : nothing}
+        <h2>${title}</h2>
+        ${hint ? html`<p class="sub">${hint}</p>` : nothing}
+      </div>
+      <div class="page-body">${body}</div>`;
+  }
+
+  /** Title, hint and content of a page. */
+  private _pageParts(t: Translate, page: Page): [string, string, unknown] {
+    const admin = !!this.hass?.user?.is_admin;
+    switch (page) {
+      case "profile":
+        return [t("profile"), "", this._renderProfile(t)];
+      case "stats":
+        return [t("stats"), "", html`<cloudless-mixtape-stats .hass=${this.hass}></cloudless-mixtape-stats>`];
+      case "history":
+        return [t("view_history"), "", html`<cloudless-mixtape-history .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-history>`];
+      case "rating":
+        return [t("set_rating"), "", this._renderRating(t)];
+      case "library":
+        return [t("lib_heading"), "", this._renderLibrary(t)];
+      case "transfer":
+        return [t("set_transfer"), "", this._renderTransfer(t, admin)];
+      case "open":
+        return [
+          t("open_items"),
+          t("open_items_hint"),
+          html`<cloudless-mixtape-open-items
+            .hass=${this.hass}
+            .count=${this.snapshot?.open_items ?? 0}
+            .settings=${this.snapshot?.settings}
+            .origin=${this._openOrigin}
+            @mx-open-filter=${(event: CustomEvent<OpenQuestionsDetail>) => (this._openOrigin = event.detail.origin)}
+          ></cloudless-mixtape-open-items>`,
+        ];
+      case "tags":
+        return [t("tags"), t("tags_hint"), html`<cloudless-mixtape-tag-manager .hass=${this.hass} .tags=${this.snapshot?.tags}></cloudless-mixtape-tag-manager>`];
+      case "follow":
+        return [t("follow_title"), t("follow_hint"), html`<cloudless-mixtape-follow .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-follow>`];
+      case "former":
+        return [
+          t("former"),
+          t("former_hint"),
+          html`<cloudless-mixtape-former
+            .hass=${this.hass}
+            .snapshot=${this.snapshot}
+            .oldLibrary=${this._oldLibrary}
+            .mixtapeLibrary=${this._mixtapeLibrary}
+          ></cloudless-mixtape-former>`,
+        ];
+      case "controls":
+        return [t("prefs"), t("prefs_hint"), this._renderPrefs(t)];
+      case "app":
+        return [t("app_title"), "", this._renderApp(t)];
+      case "profiles":
+        return [t("profiles_admin"), "", this._renderAdmin(t)];
+      case "ma":
+        return [t("token_title"), "", this._renderToken(t)];
+    }
+  }
+
+  /** How songs are rated, with the number of songs a change would touch before it applies. */
+  private _renderRating(t: Translate) {
+    const current = this.snapshot!.settings;
+    const draft = this._draft ?? current;
+    const changed = JSON.stringify(ratingPart(draft)) !== JSON.stringify(ratingPart(current));
+    const profile = this.snapshot?.profile;
     return html`<div class="group">
-      <h3>${t("versions_heading")}</h3>
-      <div class="field">
-        <div class="head"><span>${t("grouping")}</span></div>
-        <div class="segmented grouping" role="radiogroup" aria-label=${t("grouping")}>
-          ${GROUPINGS.map(
-            (level) =>
-              html`<button role="radio" aria-checked=${grouping === level ? "true" : "false"} class=${grouping === level ? "on" : ""} ?disabled=${this._busy} @click=${() => this._setGrouping(level)}>
-                ${t(`grouping_${level}`)}
+      <div class="row">
+        <span>${t("rating_mode")}</span>
+        <div class="segmented">
+          ${(["heart", "stars"] as const).map(
+            (mode) =>
+              html`<button class=${draft.rating_mode === mode ? "on" : ""} @click=${() => this._set({ rating_mode: mode })}>
+                ${t(`mode_${mode}`)}
               </button>`,
           )}
         </div>
       </div>
-      <p class="sub">${t(`grouping_hint_${grouping}`)}</p>
+      ${draft.rating_mode === "stars"
+        ? html`<div class="row">
+              <span>${t("threshold")}</span>
+              <div class="segmented">
+                ${([80, 100] as const).map(
+                  (value) =>
+                    html`<button class=${draft.favorite_threshold === value ? "on" : ""} @click=${() => this._set({ favorite_threshold: value })}>
+                      ${t(`threshold_${value}`)}
+                    </button>`,
+                )}
+              </div>
+            </div>
+            <div class="row">
+              <span>${t("half_stars")}</span>
+              <button
+                class="switch ${draft.half_stars ? "on" : ""}"
+                role="switch"
+                aria-checked=${draft.half_stars ? "true" : "false"}
+                aria-label=${t("half_stars")}
+                @click=${() => this._set({ half_stars: !draft.half_stars })}
+              ></button>
+            </div>`
+        : nothing}
+      ${profile ? html`<p class="sub">${t("rating_profile_hint", { name: profile.name })}</p>` : nothing}
+      <cloudless-mixtape-fold
+        .open=${changed}
+        .content=${() => html`<div class="group-inner">
+          <p class="sub">${this._changes === null ? "…" : this._changes ? t("changes", { n: this._changes }) : t("changes_none")}</p>
+          <div class="chips">
+            <button class="pill primary" ?disabled=${this._busy || this._changes === null} @click=${this._apply}>${t("apply")}</button>
+            <button class="pill quiet" @click=${() => (this._draft = null)}>${t("cancel")}</button>
+          </div>
+        </div>`}
+      ></cloudless-mixtape-fold>
     </div>`;
   }
 
-  /** The library in and out: importing, exporting, the regular export (admins) and the open questions. */
-  private _renderLibrary(t: Translate, admin: boolean) {
-    const open = this.snapshot?.open_items ?? 0;
-    const auto = this._auto;
+  /** The library: who leads it, its sources, how versions form titles and the songs that play nowhere. */
+  private _renderLibrary(t: Translate) {
     const mixtape = (this.snapshot?.settings.library_mode ?? this._mode) === "mixtape";
     const nowhere = this._nowhere;
-    return html`<div class="group library">
-      <h3>${t("lib_heading")}</h3>
-      <cloudless-mixtape-library-mode
-        .hass=${this.hass}
-        .snapshot=${this.snapshot}
-        .profiles=${this._profiles}
-        @mx-library-mode=${this._onLibraryMode}
-      ></cloudless-mixtape-library-mode>
-      ${mixtape
-        ? html`<cloudless-mixtape-sources .hass=${this.hass} .snapshot=${this.snapshot} .profiles=${this._profiles}></cloudless-mixtape-sources>`
-        : nothing}
-      ${this._libraryEntry("import", "upload", t("lib_import"), t("lib_import_hint"))}
-      <cloudless-mixtape-fold
-        .open=${!!this._shown.import}
-        .content=${() => html`<div class="part">
-          <cloudless-mixtape-import .hass=${this.hass} .settings=${this.snapshot?.settings} @mx-open-questions=${this._onOpenQuestions}></cloudless-mixtape-import>
-        </div>`}
-      ></cloudless-mixtape-fold>
-      ${this._libraryEntry("export", "download", t("export"), t("lib_export_hint"))}
-      <cloudless-mixtape-fold
-        .open=${!!this._shown.export}
-        .content=${() => html`<div class="part"><cloudless-mixtape-export .hass=${this.hass}></cloudless-mixtape-export></div>`}
-      ></cloudless-mixtape-fold>
-      ${admin
-        ? html`${this._libraryEntry("auto", "clock", t("lib_auto"), auto ? t(auto.enabled ? "lib_auto_on" : "lib_auto_off") : "")}
-            <cloudless-mixtape-fold
-              .open=${!!this._shown.auto}
-              .content=${() => html`<div class="part">
-                <cloudless-mixtape-auto-export .hass=${this.hass} @mx-auto-export=${(event: CustomEvent<AutoExport>) => (this._auto = event.detail)}></cloudless-mixtape-auto-export>
-              </div>`}
-            ></cloudless-mixtape-fold>`
-        : nothing}
-      ${this._libraryEntry("open", "merge", t("open_items"), t("open_items_hint"), open)}
-      <cloudless-mixtape-fold
-        .open=${!!this._shown.open}
-        .content=${() => html`<div class="part">
-          <cloudless-mixtape-open-items
-            .hass=${this.hass}
-            .count=${open}
-            .settings=${this.snapshot?.settings}
-            .origin=${this._openOrigin}
-            @mx-open-filter=${(event: CustomEvent<OpenQuestionsDetail>) => (this._openOrigin = event.detail.origin)}
-          ></cloudless-mixtape-open-items>
-        </div>`}
-      ></cloudless-mixtape-fold>
+    const reported = this.snapshot?.settings.grouping ?? "all";
+    const grouping = this._grouping ?? reported;
+    return html`<div class="group">
+        <cloudless-mixtape-library-mode
+          .hass=${this.hass}
+          .snapshot=${this.snapshot}
+          .profiles=${this._profiles}
+          @mx-library-mode=${this._onLibraryMode}
+        ></cloudless-mixtape-library-mode>
+        ${mixtape
+          ? html`<cloudless-mixtape-sources .hass=${this.hass} .snapshot=${this.snapshot} .profiles=${this._profiles}></cloudless-mixtape-sources>`
+          : nothing}
+      </div>
+      <div class="group">
+        <h3>${t("versions_heading")}</h3>
+        <div class="field">
+          <div class="head"><span>${t("grouping")}</span></div>
+          <div class="segmented grouping" role="radiogroup" aria-label=${t("grouping")}>
+            ${GROUPINGS.map(
+              (level) =>
+                html`<button
+                  role="radio"
+                  aria-checked=${grouping === level ? "true" : "false"}
+                  class=${grouping === level ? "on" : ""}
+                  ?disabled=${this._busy}
+                  @click=${() => this._setGrouping(level)}
+                >
+                  ${t(`grouping_${level}`)}
+                </button>`,
+            )}
+          </div>
+        </div>
+        <p class="sub">${t(`grouping_hint_${grouping}`)}</p>
+      </div>
       ${mixtape || nowhere > 0 || this._shown.unavailable
-        ? html`${this._libraryEntry("unavailable", "block", t("unav_title"), t("unav_hint"), nowhere)}
+        ? html`<div class="group">
+            ${this._foldEntry("unavailable", "block", t("unav_title"), t("unav_hint"), nowhere)}
             <cloudless-mixtape-fold
               .open=${!!this._shown.unavailable}
               .content=${() => html`<div class="part">
@@ -364,6 +706,34 @@ export class MixtapeSettings extends LitElement {
                   .snapshot=${this.snapshot}
                   @mx-unavailable=${(event: CustomEvent<UnavailableDetail>) => (this._nowhere = event.detail.nowhere)}
                 ></cloudless-mixtape-unavailable>
+              </div>`}
+            ></cloudless-mixtape-fold>
+          </div>`
+        : nothing}`;
+  }
+
+  /** The library in and out: importing, exporting and, for admins, the regular export. */
+  private _renderTransfer(t: Translate, admin: boolean) {
+    const auto = this._auto;
+    return html`<div class="group">
+      ${this._foldEntry("import", "upload", t("lib_import"), t("lib_import_hint"))}
+      <cloudless-mixtape-fold
+        .open=${!!this._shown.import}
+        .content=${() => html`<div class="part">
+          <cloudless-mixtape-import .hass=${this.hass} .settings=${this.snapshot?.settings} @mx-open-questions=${this._onOpenQuestions}></cloudless-mixtape-import>
+        </div>`}
+      ></cloudless-mixtape-fold>
+      ${this._foldEntry("export", "download", t("export"), t("lib_export_hint"))}
+      <cloudless-mixtape-fold
+        .open=${!!this._shown.export}
+        .content=${() => html`<div class="part"><cloudless-mixtape-export .hass=${this.hass}></cloudless-mixtape-export></div>`}
+      ></cloudless-mixtape-fold>
+      ${admin
+        ? html`${this._foldEntry("auto", "clock", t("lib_auto"), auto ? t(auto.enabled ? "lib_auto_on" : "lib_auto_off") : "")}
+            <cloudless-mixtape-fold
+              .open=${!!this._shown.auto}
+              .content=${() => html`<div class="part">
+                <cloudless-mixtape-auto-export .hass=${this.hass} @mx-auto-export=${(event: CustomEvent<AutoExport>) => (this._auto = event.detail)}></cloudless-mixtape-auto-export>
               </div>`}
             ></cloudless-mixtape-fold>`
         : nothing}
@@ -377,11 +747,11 @@ export class MixtapeSettings extends LitElement {
     this._mode = state.mode;
   };
 
-  private _libraryEntry(part: LibraryPart, symbol: IconName, title: string, hint: string, count = 0) {
+  private _foldEntry(part: FoldPart, symbol: IconName, title: string, hint: string, count = 0) {
     const shown = !!this._shown[part];
-    return html`<button class="entry open-entry" data-part=${part} aria-expanded=${shown ? "true" : "false"} @click=${() => (this._shown = { ...this._shown, [part]: !shown })}>
+    return html`<button class="entry fold-entry" data-part=${part} aria-expanded=${shown ? "true" : "false"} @click=${() => (this._shown = { ...this._shown, [part]: !shown })}>
       ${icon(symbol)}
-      <span class="song-text">
+      <span class="text">
         <span>${title}</span>
         ${hint ? html`<span class="by">${hint}</span>` : nothing}
       </span>
@@ -390,14 +760,11 @@ export class MixtapeSettings extends LitElement {
     </button>`;
   }
 
-  /** An import's questions: open them, only those, and bring them into view. */
+  /** An import's questions: their page, showing only those. */
   private _onOpenQuestions = (event: CustomEvent<OpenQuestionsDetail>) => {
     event.stopPropagation();
     this._openOrigin = event.detail.origin;
-    this._shown = { ...this._shown, open: true };
-    void this.updateComplete.then(() =>
-      window.setTimeout(() => this.renderRoot.querySelector(".open-entry[data-part='open']")?.scrollIntoView({ behavior: "smooth", block: "start" }), 80),
-    );
+    this._go("open");
   };
 
   private async _setGrouping(level: Grouping): Promise<void> {
@@ -419,7 +786,6 @@ export class MixtapeSettings extends LitElement {
     const app = this.hass?.mixtape_app;
     if (!app) return nothing;
     return html`<div class="group">
-      <h3>${t("app_title")}</h3>
       <div class="row"><span>${t("app_signed_in")}</span><span>${app.user ?? "?"}</span></div>
       <div class="row"><span>${t("app_server")}</span><span>${app.ha_url.replace(/^https?:\/\//, "")}</span></div>
       <div class="row"><span>${t("app_device")}</span><span>${app.device_name}</span></div>
@@ -452,16 +818,18 @@ export class MixtapeSettings extends LitElement {
     const expires = this.snapshot?.token_expires;
     if (!expires) return nothing;
     const days = Math.floor((expires - Date.now() / 1000) / 86400);
-    const date = new Date(expires * 1000).toLocaleDateString(this.hass?.language, { day: "numeric", month: "long", year: "numeric" });
     const soon = days < 30;
     return html`<div class="group">
-      <h3>${t("token_title")}</h3>
       <div class="row">
         <span>${t("token_valid_until")}</span>
-        <span class="token ${soon ? "soon" : ""}">${date}</span>
+        <span class="token ${soon ? "soon" : ""}">${this._date(expires)}</span>
       </div>
       ${soon ? html`<p class="sub">${t(days < 0 ? "token_expired" : "token_soon", { n: Math.max(days, 0) })}</p>` : nothing}
     </div>`;
+  }
+
+  private _date(seconds: number): string {
+    return new Date(seconds * 1000).toLocaleDateString(this.hass?.language, { day: "numeric", month: "long", year: "numeric" });
   }
 
   /** The own profile: its name, what its library is, and taking over another profile's songs. */
@@ -472,23 +840,24 @@ export class MixtapeSettings extends LitElement {
     const others = (this._profiles ?? []).filter((entry) => entry.id !== profile.id);
     const source = this._copySource ?? others.find((entry) => entry.main)?.id ?? others[0]?.id ?? null;
     return html`<div class="group">
-      <h3>${t("profile")}</h3>
-      <div class="name-row">
-        <input
-          type="text"
-          maxlength="60"
-          aria-label=${t("profile_name")}
-          .value=${name}
-          @input=${(event: Event) => (this._name = (event.target as HTMLInputElement).value)}
-          @keydown=${(event: KeyboardEvent) => event.key === "Enter" && this._rename(profile.id, name)}
-        />
-        <button class="pill" ?disabled=${!name.trim() || name.trim() === profile.name} @click=${() => this._rename(profile.id, name)}>
-          ${t("save")}
-        </button>
+        <div class="name-row">
+          <input
+            type="text"
+            maxlength="60"
+            aria-label=${t("profile_name")}
+            .value=${name}
+            @input=${(event: Event) => (this._name = (event.target as HTMLInputElement).value)}
+            @keydown=${(event: KeyboardEvent) => event.key === "Enter" && this._rename(profile.id, name)}
+          />
+          <button class="pill" ?disabled=${!name.trim() || name.trim() === profile.name} @click=${() => this._rename(profile.id, name)}>
+            ${t("save")}
+          </button>
+        </div>
+        <p class="sub">${t(profile.main ? "profile_hint_main" : "profile_hint_own")}</p>
       </div>
-      <p class="sub">${t(profile.main ? "profile_hint_main" : "profile_hint_own")}</p>
       ${!profile.main && others.length
-        ? html`<h3>${t("copy_library")}</h3>
+        ? html`<div class="group">
+            <h3>${t("copy_library")}</h3>
             <p class="sub">${t("copy_library_hint")}</p>
             <div class="row">
               <span>${t("copy_from")}</span>
@@ -501,62 +870,65 @@ export class MixtapeSettings extends LitElement {
               <button class="pill" ?disabled=${this._busy || source === null} @click=${() => this._copy(source!, true)}>
                 ${icon("heart")}<span>${t("copy_favorites")}</span>
               </button>
-            </div>`
-        : nothing}
-    </div>`;
+            </div>
+          </div>`
+        : nothing}`;
   }
 
   /** For admins: who acts as which profile, the profiles themselves, and whom players play for. */
   private _renderAdmin(t: Translate) {
     const profiles = this._profiles;
     const users = this._users;
-    if (!profiles || !users) return nothing;
+    if (!profiles || !users) return html`<p class="sub">…</p>`;
     const players = (this.snapshot?.players ?? []).filter((player) => player.available || player.entity_id);
     const defaultOf = (playerId: string) => profiles.find((entry) => entry.default_players?.includes(playerId))?.id ?? null;
     const main = profiles.find((entry) => entry.main);
     return html`<div class="group">
-      <h3>${t("profiles_admin")}</h3>
-      <h3>${t("people")}</h3>
-      <p class="sub">${t("people_hint")}</p>
-      ${users.map(
-        (user) => html`<div class="row">
-          <span>${user.name}</span>
-          <select @change=${(event: Event) => this._assign(user, (event.target as HTMLSelectElement).value)}>
-            ${user.profile === null ? html`<option value="" selected>${t("not_used_yet")}</option>` : nothing}
-            ${profiles.map((entry) => html`<option value=${entry.id} ?selected=${entry.id === user.profile}>${entry.name}</option>`)}
-            <option value="new">${t("own_new_profile")}</option>
-          </select>
-        </div>`,
-      )}
-      <h3>${t("profiles_list")}</h3>
-      ${profiles.map(
-        (entry) => html`<div class="entry">
-          ${icon("account")}
-          <span class="song-text">
-            <span>${entry.name}</span>
-            <span class="by"
-              >${[entry.main ? t("main_badge") : "", (entry.users ?? []).map((user) => user.name).join(", ") || (entry.main ? "" : t("not_used_yet"))]
-                .filter(Boolean)
-                .join(" · ")}</span
-            >
-          </span>
-          ${entry.main
-            ? nothing
-            : html`<button class="icon-btn" aria-label=${t("delete")} title=${t("delete")} @click=${() => (this._deleting = entry)}>${icon("trash")}</button>`}
-        </div>`,
-      )}
-      <cloudless-mixtape-fold
-        .open=${!!this._deleting}
-        .content=${() => html`<div class="group-inner">
-          <p>${t("delete_profile_question", { name: this._deleting?.name ?? "" })}</p>
-          <div class="chips">
-            <button class="pill danger" ?disabled=${this._busy} @click=${this._delete}>${icon("trash")}<span>${t("delete")}</span></button>
-            <button class="pill quiet" @click=${() => (this._deleting = null)}>${t("cancel")}</button>
-          </div>
-        </div>`}
-      ></cloudless-mixtape-fold>
+        <h3>${t("people")}</h3>
+        <p class="sub">${t("people_hint")}</p>
+        ${users.map(
+          (user) => html`<div class="row">
+            <span>${user.name}</span>
+            <select @change=${(event: Event) => this._assign(user, (event.target as HTMLSelectElement).value)}>
+              ${user.profile === null ? html`<option value="" selected>${t("not_used_yet")}</option>` : nothing}
+              ${profiles.map((entry) => html`<option value=${entry.id} ?selected=${entry.id === user.profile}>${entry.name}</option>`)}
+              <option value="new">${t("own_new_profile")}</option>
+            </select>
+          </div>`,
+        )}
+      </div>
+      <div class="group">
+        <h3>${t("profiles_list")}</h3>
+        ${profiles.map(
+          (entry) => html`<div class="entry">
+            ${icon("account")}
+            <span class="text">
+              <span>${entry.name}</span>
+              <span class="by"
+                >${[entry.main ? t("main_badge") : "", (entry.users ?? []).map((user) => user.name).join(", ") || (entry.main ? "" : t("not_used_yet"))]
+                  .filter(Boolean)
+                  .join(" · ")}</span
+              >
+            </span>
+            ${entry.main
+              ? nothing
+              : html`<button class="icon-btn" aria-label=${t("delete")} title=${t("delete")} @click=${() => (this._deleting = entry)}>${icon("trash")}</button>`}
+          </div>`,
+        )}
+        <cloudless-mixtape-fold
+          .open=${!!this._deleting}
+          .content=${() => html`<div class="group-inner">
+            <p>${t("delete_profile_question", { name: this._deleting?.name ?? "" })}</p>
+            <div class="chips">
+              <button class="pill danger" ?disabled=${this._busy} @click=${this._delete}>${icon("trash")}<span>${t("delete")}</span></button>
+              <button class="pill quiet" @click=${() => (this._deleting = null)}>${t("cancel")}</button>
+            </div>
+          </div>`}
+        ></cloudless-mixtape-fold>
+      </div>
       ${players.length
-        ? html`<h3>${t("player_defaults")}</h3>
+        ? html`<div class="group">
+            <h3>${t("player_defaults")}</h3>
             <p class="sub">${t("player_defaults_hint")}</p>
             ${players.map(
               (player) => html`<div class="row">
@@ -568,16 +940,15 @@ export class MixtapeSettings extends LitElement {
                   )}
                 </select>
               </div>`,
-            )}`
-        : nothing}
-    </div>`;
+            )}
+          </div>`
+        : nothing}`;
   }
 
-  /** How the card behaves on this device: asking before removing, and what a full swipe does. */
+  /** How the card behaves on this device: asking before removing, what a full swipe does, which player is this one. */
   private _renderPrefs(t: Translate) {
     const prefs = this._prefs;
     return html`<div class="group">
-      <h3>${t("prefs")}</h3>
       <div class="row">
         <span>${t("pref_confirm_remove")}</span>
         <button
@@ -605,10 +976,7 @@ export class MixtapeSettings extends LitElement {
           <option value="" ?selected=${!prefs.device_player}>${t("this_device_auto")}</option>
           ${(this.snapshot?.players ?? [])
             .filter((player) => player.entity_id)
-            .map(
-              (player) =>
-                html`<option value=${player.entity_id!} ?selected=${prefs.device_player === player.entity_id}>${player.name}</option>`,
-            )}
+            .map((player) => html`<option value=${player.entity_id!} ?selected=${prefs.device_player === player.entity_id}>${player.name}</option>`)}
         </select>
       </div>
       <div class="row">
@@ -621,18 +989,27 @@ export class MixtapeSettings extends LitElement {
           @click=${() => setPref("room_headings", !prefs.room_headings)}
         ></button>
       </div>
-      <p class="sub">${t("prefs_hint")}</p>
     </div>`;
   }
+
+  // ---------------------------------------------------------------- lifecycle
 
   override connectedCallback(): void {
     super.connectedCallback();
     this._stopPrefs = onPrefs(() => (this._prefs = getPrefs()));
+    // Know the width before the first drawing, so a wide view does not start narrow
+    const width = this.parentElement?.getBoundingClientRect().width ?? 0;
+    if (width > 0) this._wide = width >= SPLIT_PX;
+    this._resize = new ResizeObserver(this._measure);
+    this._resize.observe(this);
+    const scroller = this._scroller();
+    if (scroller) this._resize.observe(scroller);
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     this._stopPrefs?.();
+    this._resize?.disconnect();
   }
 
   override willUpdate(): void {
@@ -667,6 +1044,8 @@ export class MixtapeSettings extends LitElement {
       void this._loadProfiles();
     }
   }
+
+  // ---------------------------------------------------------------- actions
 
   private async _loadProfiles(): Promise<void> {
     if (!this.hass) return;

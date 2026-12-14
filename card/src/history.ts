@@ -8,13 +8,10 @@ import { translator, type Key, type Translate } from "./i18n";
 import { icon, type IconName } from "./icons";
 import { controls } from "./styles";
 import { motionStyles } from "./motion";
-import "./stats";
 import type { Change, Hass, Snapshot, UndoResult } from "./types";
-import { lsGet, lsSet } from "./util";
 
 const PAGE = 100;
 const DAY_MS = 86400000;
-const STORE_VIEW = "cloudless_mixtape_stats_view";
 
 type Range = "today" | "week" | "month" | "all";
 const RANGES: Range[] = ["today", "week", "month", "all"];
@@ -42,49 +39,6 @@ interface Pending {
   ids?: number[];
   filter?: Record<string, unknown>;
   preview: UndoResult | null;
-}
-
-/** The Statistics tab: numbers or the history, chosen at the top. */
-export class MixtapeInsights extends LitElement {
-  @property({ attribute: false }) hass?: Hass;
-  @property({ attribute: false }) snapshot: Snapshot | null = null;
-  @state() private _view: "numbers" | "history" = lsGet(STORE_VIEW) === "history" ? "history" : "numbers";
-
-  static override styles = [
-    controls,
-    css`
-      :host {
-        display: block;
-      }
-      .switch-row {
-        display: flex;
-        justify-content: center;
-        margin-bottom: 14px;
-      }
-    `,
-  ];
-
-  override render() {
-    const t = translator(this.hass);
-    return html`<div class="switch-row">
-        <div class="segmented">
-          ${(["numbers", "history"] as const).map(
-            (view) =>
-              html`<button class=${this._view === view ? "on" : ""} @click=${() => this._choose(view)}>
-                ${t(view === "numbers" ? "view_numbers" : "view_history")}
-              </button>`,
-          )}
-        </div>
-      </div>
-      ${this._view === "history"
-        ? html`<cloudless-mixtape-history .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-history>`
-        : html`<cloudless-mixtape-stats .hass=${this.hass}></cloudless-mixtape-stats>`}`;
-  }
-
-  private _choose(view: "numbers" | "history"): void {
-    this._view = view;
-    lsSet(STORE_VIEW, view);
-  }
 }
 
 export class MixtapeHistory extends LitElement {
@@ -645,4 +599,3 @@ export class MixtapeHistory extends LitElement {
 }
 
 if (!customElements.get("cloudless-mixtape-history")) customElements.define("cloudless-mixtape-history", MixtapeHistory);
-if (!customElements.get("cloudless-mixtape-insights")) customElements.define("cloudless-mixtape-insights", MixtapeInsights);

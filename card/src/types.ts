@@ -470,7 +470,7 @@ export interface Preview {
 
 export type Size = "auto" | "icon" | "mini" | "compact" | "medium" | "large";
 export type Tier = Exclude<Size, "auto">;
-export type Tab = "queue" | "library" | "devices" | "mix" | "stats" | "settings";
+export type Tab = "queue" | "library" | "devices" | "mix" | "settings";
 
 /** What a search finds. */
 export type SearchType = "track" | "album" | "artist" | "playlist";

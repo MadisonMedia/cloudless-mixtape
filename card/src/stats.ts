@@ -1,4 +1,4 @@
-// The Statistics tab: what the library holds and what was heard.
+// The statistics page of the settings: what the library holds and what was heard.
 
 import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
@@ -277,7 +277,7 @@ export class MixtapeStats extends LitElement {
     return html`
       <div class="group">
         <div class="head">
-          <h3>${t("stats")}</h3>
+          <h3>${t("stats_overview")}</h3>
           <button class="pill quiet" @click=${() => this._load()}><span>${t("refresh")}</span></button>
         </div>
         <div class="tiles">

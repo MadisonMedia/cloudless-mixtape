@@ -11,8 +11,6 @@ import "./clock";
 import "./steady";
 import "./library";
 import "./lyrics";
-import "./stats";
-import "./history";
 import "./mix";
 import "./rating";
 import type { RateDetail } from "./rating";
@@ -62,13 +60,12 @@ const FEATURE_GROUPING = 524288;
 const FEATURE_SHUFFLE = 32768;
 const FEATURE_REPEAT = 262144;
 const STORE_LYRICS = "cloudless_mixtape_lyrics";
-const TABS: Tab[] = ["queue", "library", "devices", "mix", "stats", "settings"];
+const TABS: Tab[] = ["queue", "library", "devices", "mix", "settings"];
 const TAB_ICONS: Record<Tab, IconName> = {
   queue: "queue",
   library: "music",
   devices: "speakers",
   mix: "tune",
-  stats: "chart",
   settings: "settings",
 };
 /** From this width on, queue rows show their actions at once instead of opening on a tap. */
@@ -1115,9 +1112,7 @@ export class MixtapePlayer extends LitElement {
           ? html`<cloudless-mixtape-mix .hass=${this._hass} .snapshot=${this._snapshot} .player=${player}></cloudless-mixtape-mix>`
           : this.tab === "settings"
             ? html`<cloudless-mixtape-settings .hass=${this._hass} .snapshot=${this._snapshot}></cloudless-mixtape-settings>`
-            : this.tab === "stats"
-              ? html`<cloudless-mixtape-insights .hass=${this._hass} .snapshot=${this._snapshot}></cloudless-mixtape-insights>`
-              : this.tab === "library"
+            : this.tab === "library"
               ? nothing
               : this.tab === "devices"
                 ? this._renderDevices(t, player)
