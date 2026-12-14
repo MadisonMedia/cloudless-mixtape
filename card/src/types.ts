@@ -474,7 +474,7 @@ export interface Preview {
 
 export type Size = "auto" | "icon" | "mini" | "compact" | "medium" | "large";
 export type Tier = Exclude<Size, "auto">;
-export type Tab = "queue" | "library" | "devices" | "mix" | "settings";
+export type Tab = "queue" | "library" | "mix" | "settings";
 
 /** What a search finds. */
 export type SearchType = "track" | "album" | "artist" | "playlist";
@@ -776,6 +776,7 @@ export type VersionMode = "play" | "queue" | "swap";
 /** A sheet that slides over the player: the menu and the pickers it opens. */
 export type Sheet =
   | { kind: "menu" }
+  | { kind: "devices" }
   | { kind: "sleep" }
   | { kind: "playlists"; uris: string[]; title: string }
   | { kind: "device"; uri: string; title: string }

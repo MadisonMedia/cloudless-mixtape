@@ -43,6 +43,9 @@ from .core.modes import (
 )
 from .core.readers import FORMATS as IMPORT_FORMATS
 from .manager import (
+    CARD_PREFS,
+    CHANGE_DAY_CHOICES,
+    DISCOVER_FAMILIES,
     EXPORT_FORMATS,
     FOLLOW_AUTO_CHOICES,
     FOLLOW_RATING_CHOICES,
@@ -661,6 +664,18 @@ async def ws_library_open(hass: HomeAssistant, connection: Any, msg: dict[str, A
     return await manager.async_children(msg["media_type"], msg["item_id"], msg["provider"], _pid(msg))
 
 
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/library/related",
+        vol.Required("uri"): vol.All(str, vol.Length(min=1, max=500)),
+        vol.Optional("song_id"): int,
+    }
+)
+async def ws_library_related(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The album and the artists of a song, to open them in the library."""
+    return await manager.async_related(msg["uri"], msg.get("song_id"), _pid(msg))
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/genres"})
 async def ws_genres(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     return await manager.async_genres(_pid(msg))
@@ -776,6 +791,19 @@ async def ws_former_delete(hass: HomeAssistant, connection: Any, msg: dict[str, 
 async def ws_discover(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """Suggestions: new releases of followed artists, the provider's picks, similar artists and new songs."""
     return await manager.async_discover(_pid(msg), msg["refresh"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/settings/discover",
+        vol.Optional("hidden"): vol.All([vol.In(DISCOVER_FAMILIES)], vol.Length(max=len(DISCOVER_FAMILIES))),
+    }
+)
+async def ws_settings_discover(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Which kinds of rows the profile sees in Discover. Without `hidden` it only reads."""
+    return await manager.async_discover_settings(msg.get("hidden"), msg["_actor"])
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/follow/list"})
@@ -1121,16 +1149,29 @@ async def ws_settings_grouping(
         vol.Optional("library_swipe_right"): vol.In(["end", "next"]),
         vol.Optional("room_headings"): bool,
         vol.Optional("radio_source"): vol.In([SOURCE_LIBRARY, SOURCE_CATALOG]),
+        vol.Optional("library_tap"): vol.In(["actions", "play", "next", "end"]),
+        vol.Optional("confirm_replace"): bool,
+        vol.Optional("start_tab"): vol.In(["queue", "library", "mix", "last"]),
     }
 )
 async def ws_settings_card(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """How the card behaves for the profile on every device: the parts given change, the answer holds all."""
-    changes = {
-        key: msg[key]
-        for key in ("confirm_library_remove", "library_swipe_right", "room_headings", "radio_source")
-        if key in msg
-    }
+    changes = {key: msg[key] for key in CARD_PREFS if key in msg}
     return await manager.async_set_card_prefs(changes, msg["_actor"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/settings/notify",
+        vol.Optional("releases"): bool,
+        vol.Optional("changes"): bool,
+        vol.Optional("target"): vol.All(str, vol.Length(min=1, max=255)),
+    }
+)
+async def ws_settings_notify(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Which news the profile gets and where: in Home Assistant or on a phone. Without fields it only reads."""
+    changes = {key: msg[key] for key in ("releases", "changes", "target") if key in msg}
+    return await manager.async_notify_settings(changes, msg["_actor"])
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/open_items"})
@@ -1314,7 +1355,7 @@ async def ws_changes_days(hass: HomeAssistant, connection: Any, msg: dict[str, A
     """How many days the change log keeps. Only admins change it."""
     if "days" in msg and not connection.user.is_admin:
         raise MixtapeError(websocket_api.ERR_UNAUTHORIZED, "Admin only")
-    return {"days": await manager.async_change_days(msg.get("days"))}
+    return {"days": await manager.async_change_days(msg.get("days")), "choices": list(CHANGE_DAY_CHOICES)}
 
 
 _DEVICE_ID = vol.All(str, vol.Length(min=8, max=64))
@@ -1486,6 +1527,8 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_correct,
         ws_settings_grouping,
         ws_settings_card,
+        ws_settings_notify,
+        ws_settings_discover,
         ws_open_items,
         ws_open_items_resolve,
         ws_queue_swap,
@@ -1522,6 +1565,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_library_list,
         ws_library_search,
         ws_library_open,
+        ws_library_related,
         ws_rotation_explain,
         ws_statistics,
         ws_library_recent,

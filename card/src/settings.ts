@@ -18,12 +18,13 @@ import "./library-io";
 import "./library-mode";
 import type { OpenQuestionsDetail } from "./library-io";
 import "./open-items";
+import { displaySummary } from "./settings-more";
 import "./sources";
 import "./stats";
 import "./tags";
 import "./unavailable";
 import type { UnavailableDetail } from "./unavailable";
-import type { AutoExport, Grouping, Hass, LibraryMode, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnavailablePage } from "./types";
+import type { AutoExport, CardConfig, Grouping, Hass, LibraryMode, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnavailablePage } from "./types";
 
 /** The pages of the settings, in the order of the overview. */
 const PAGES = [
@@ -33,6 +34,7 @@ const PAGES = [
   "rating",
   "tags",
   "follow",
+  "discover",
   "library",
   "versions",
   "open",
@@ -40,6 +42,8 @@ const PAGES = [
   "unavailable",
   "transfer",
   "controls",
+  "display",
+  "notify",
   "app",
   "profiles",
   "ma",
@@ -87,6 +91,8 @@ function ratingPart(settings: RatingSettings): Pick<RatingSettings, "rating_mode
 export class MixtapeSettings extends LitElement {
   @property({ attribute: false }) hass?: Hass;
   @property({ attribute: false }) snapshot: Snapshot | null = null;
+  /** The card's options, which this device's display choices start from. */
+  @property({ attribute: false }) config: CardConfig = {};
 
   /** The page shown; none is the overview (narrow) or the first page (wide). */
   @state() private _page: Page | null = lastPage;
@@ -465,6 +471,7 @@ export class MixtapeSettings extends LitElement {
             summary: tags === 0 ? t("set_tags_none") : tags === 1 ? t("set_tags_one") : t("set_tags_count", { n: tags }),
           },
           { page: "follow", symbol: "bell", title: t("follow_title"), summary: t("set_follow_hint") },
+          { page: "discover", symbol: "search", title: t("set_discover"), summary: t("set_discover_hint") },
           { page: "library", symbol: "music", title: t("lib_heading"), summary: t(mode === "mixtape" ? "set_lib_mixtape" : "set_lib_ma") },
           { page: "versions", symbol: "split", title: t("versions_heading"), summary: t(`grouping_${grouping}`) },
         ],
@@ -490,6 +497,8 @@ export class MixtapeSettings extends LitElement {
         heading: t("set_group_general"),
         entries: [
           { page: "controls", symbol: "select", title: t("prefs"), summary: t("set_controls_hint") },
+          { page: "display", symbol: "devTablet", title: t("set_display"), summary: displaySummary(t) },
+          { page: "notify", symbol: "bell", title: t("set_notify"), summary: t("set_notify_hint") },
           ...(app
             ? [{ page: "app" as const, symbol: "phone" as const, title: t("app_title"), summary: [app.user, app.ha_url.replace(/^https?:\/\//, "")].filter(Boolean).join(" · ") }]
             : []),
@@ -627,7 +636,18 @@ export class MixtapeSettings extends LitElement {
       case "stats":
         return [t("stats"), "", html`<cloudless-mixtape-stats .hass=${this.hass}></cloudless-mixtape-stats>`];
       case "history":
-        return [t("view_history"), "", html`<cloudless-mixtape-history .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-history>`];
+        return [
+          t("view_history"),
+          "",
+          html`<cloudless-mixtape-history-days .hass=${this.hass}></cloudless-mixtape-history-days>
+            <cloudless-mixtape-history .hass=${this.hass} .snapshot=${this.snapshot}></cloudless-mixtape-history>`,
+        ];
+      case "discover":
+        return [t("set_discover"), t("disc_page_hint"), html`<cloudless-mixtape-discover-prefs .hass=${this.hass}></cloudless-mixtape-discover-prefs>`];
+      case "display":
+        return [t("set_display"), t("disp_page_hint"), html`<cloudless-mixtape-display-prefs .hass=${this.hass} .config=${this.config}></cloudless-mixtape-display-prefs>`];
+      case "notify":
+        return [t("set_notify"), t("notify_page_hint"), html`<cloudless-mixtape-notify-prefs .hass=${this.hass}></cloudless-mixtape-notify-prefs>`];
       case "rating":
         return [t("set_rating"), "", this._renderRating(t)];
       case "library":
@@ -1038,14 +1058,37 @@ export class MixtapeSettings extends LitElement {
       </div>
       <div class="row">
         <span>${t("pref_swipe_right")}</span>
-        <div class="segmented">
+        <select aria-label=${t("pref_swipe_right")} @change=${(event: Event) => setPref("library_swipe_right", (event.target as HTMLSelectElement).value as Prefs["library_swipe_right"])}>
           ${(["end", "next"] as const).map(
-            (value) =>
-              html`<button class=${prefs.library_swipe_right === value ? "on" : ""} @click=${() => setPref("library_swipe_right", value)}>
-                ${t(value === "end" ? "add_end" : "play_next")}
-              </button>`,
+            (value) => html`<option value=${value} ?selected=${prefs.library_swipe_right === value}>${t(value === "end" ? "add_end" : "play_next")}</option>`,
           )}
-        </div>
+        </select>
+      </div>
+      <div class="row">
+        <span>${t("pref_library_tap")}</span>
+        <select aria-label=${t("pref_library_tap")} @change=${(event: Event) => setPref("library_tap", (event.target as HTMLSelectElement).value as Prefs["library_tap"])}>
+          ${(["actions", "play", "next", "end"] as const).map(
+            (value) => html`<option value=${value} ?selected=${prefs.library_tap === value}>${t(`pref_tap_${value}`)}</option>`,
+          )}
+        </select>
+      </div>
+      <div class="row">
+        <span>${t("pref_confirm_replace")}</span>
+        <button
+          class="switch ${prefs.confirm_replace ? "on" : ""}"
+          role="switch"
+          aria-checked=${prefs.confirm_replace ? "true" : "false"}
+          aria-label=${t("pref_confirm_replace")}
+          @click=${() => setPref("confirm_replace", !prefs.confirm_replace)}
+        ></button>
+      </div>
+      <div class="row">
+        <span>${t("pref_start_tab")}</span>
+        <select aria-label=${t("pref_start_tab")} @change=${(event: Event) => setPref("start_tab", (event.target as HTMLSelectElement).value as Prefs["start_tab"])}>
+          ${(["queue", "library", "mix", "last"] as const).map(
+            (value) => html`<option value=${value} ?selected=${prefs.start_tab === value}>${t(value === "last" ? "pref_start_last" : value)}</option>`,
+          )}
+        </select>
       </div>
       <div class="row">
         <span>${t("pref_room_headings")}</span>

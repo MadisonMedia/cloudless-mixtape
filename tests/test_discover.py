@@ -238,6 +238,18 @@ async def test_following_artists(hass: HomeAssistant, playing, fake_ma: FakeMusi
     assert [entry["title"] for entry in row["items"]] == ["Sterben"]
     assert row["items"][0]["artists"] == ["Kraftklub"] and row["items"][0]["media_type"] == "album"
 
+    # Kinds of rows can be hidden, and come back at once
+    families = ["new_releases", "provider", "similar", "fresh_tracks", "recent"]
+    assert (await send(hass, client, "settings/discover"))["result"] == {"families": families, "hidden": []}
+    hidden = await send(hass, client, "settings/discover", hidden=["recent", "new_releases"])
+    assert hidden["result"] == {"families": families, "hidden": ["new_releases", "recent"]}
+    rows = (await send(hass, client, "discover"))["result"]["rows"]
+    assert not [row for row in rows if row["id"] in ("new_releases", "recent")]
+    assert (await send(hass, client, "settings/discover", hidden=["nonsense"]))["success"] is False
+    await send(hass, client, "settings/discover", hidden=[])
+    rows = (await send(hass, client, "discover"))["result"]["rows"]
+    assert [row["id"] for row in rows if row["id"] == "new_releases"] == ["new_releases"]
+
     # A new single turns up: the daily check tells about it
     albums["145"].append(
         {

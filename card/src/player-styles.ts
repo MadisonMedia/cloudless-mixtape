@@ -1311,6 +1311,31 @@ export const playerStyles = css`
   .device-group.other .block-song {
     font-size: 14.5px;
   }
+  .sheet-sep {
+    margin: 4px 8px;
+    border: 0;
+    border-top: 1px solid var(--mx-line);
+  }
+  .sheet-sep:first-child,
+  .sheet-sep + .sheet-sep,
+  .sheet-sep:last-child {
+    display: none;
+  }
+  .dev-section {
+    margin: 6px 4px 0;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--mx-sub);
+  }
+  .chip.where b {
+    font-weight: 700;
+    color: var(--mx-accent);
+  }
+  .chip.where.idle {
+    margin-top: 0;
+  }
   .room-head {
     margin: 10px 4px 0;
     font-size: 12px;
@@ -1988,6 +2013,11 @@ export const playerStyles = css`
     font-size: 13px;
     color: var(--mx-sub);
     font-variant-numeric: tabular-nums;
+    margin-left: auto;
+    max-width: 55%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .sheet-device {
     display: grid;
@@ -2043,6 +2073,10 @@ export const playerStyles = css`
   }
   .play .ic {
     animation: mx-pop calc(var(--mx-t) * 0.3s) var(--mx-ease);
+  }
+  /* The stage around them takes swipes; chips that are buttons take taps */
+  .chips-row > button.chip {
+    pointer-events: auto;
   }
   .chips-row .chip {
     animation: mx-chip-in calc(var(--mx-t) * 0.32s) var(--mx-ease) both;

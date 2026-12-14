@@ -271,6 +271,14 @@ async def test_a_library_of_its_own_in_the_card(
         hass, other, "library/open", media_type="artist", item_id=artists[1]["item_id"], provider="mixtape"
     )
     assert [item["title"] for item in bowie["result"]["albums"]] == ["Heroes"]
+    # From a song of hers to its album and artist, as her own library has them
+    related = (await send(hass, other, "library/related", uri="library://track/1"))["result"]
+    assert related["album"]["item_id"] == heroes["item_id"] and related["album"]["provider"] == "mixtape"
+    assert [artist["item_id"] for artist in related["artists"]] == [artists[1]["item_id"]]
+    assert (await send(hass, other, "library/related", uri="library://track/99"))["result"] == {
+        "album": None,
+        "artists": [],
+    }
     response = await send(hass, other, "queue/add", player_id=PLAYER, uris=[heroes["uri"]], mode="play")
     assert response["success"], response
     played = [item["media_item"]["uri"] for item in fake_ma.queue_items["kitchen"]]
@@ -382,9 +390,10 @@ async def test_the_history_and_taking_back(
     assert "2 " in note["message"]
 
     # How long the log keeps entries
-    assert (await send(hass, other, "changes/days"))["result"] == {"days": 365}
+    choices = [30, 90, 180, 365, 730, 1825]
+    assert (await send(hass, other, "changes/days"))["result"] == {"days": 365, "choices": choices}
     assert (await send(hass, other, "changes/days", days=30))["success"] is False
-    assert (await send(hass, admin, "changes/days", days=30))["result"] == {"days": 30}
+    assert (await send(hass, admin, "changes/days", days=30))["result"] == {"days": 30, "choices": choices}
 
 
 async def test_accounts_belong_to_profiles(

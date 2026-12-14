@@ -289,18 +289,19 @@ class MusicAssistantBackend:
 
     async def track_artists(self, uri: str) -> list[MediaEntry]:
         track = await self._command("music/item_by_uri", uri=uri)
+        return _track_artists(track)
+
+    async def track_links(self, uri: str) -> tuple[MediaEntry | None, list[MediaEntry]]:
+        track = await self._command("music/item_by_uri", uri=uri)
         if not isinstance(track, dict):
-            return []
-        found: list[MediaEntry] = []
-        for artist in track.get("artists") or []:
-            if not isinstance(artist, dict) or not artist.get("item_id") or not artist.get("provider"):
-                continue
-            # Artists of a track often come as short mappings without a URI of their own
-            uri_of = artist.get("uri") or f"{artist['provider']}://artist/{artist['item_id']}"
-            entry = parse_media({**artist, "media_type": "artist", "uri": uri_of})
-            if entry is not None:
-                found.append(entry)
-        return found
+            return None, []
+        album = track.get("album")
+        entry = None
+        if isinstance(album, dict) and album.get("item_id") and album.get("provider"):
+            # The album of a track is often a short mapping without a URI of its own
+            uri_of = album.get("uri") or f"{album['provider']}://album/{album['item_id']}"
+            entry = parse_media({**album, "media_type": "album", "uri": uri_of})
+        return entry, _track_artists(track)
 
     async def similar_artists(self, uri: str, limit: int) -> list[MediaEntry]:
         provider, media_type, item_id = split_uri(uri)
@@ -493,6 +494,22 @@ def parse_queue_item(data: Any) -> QueueEntry | None:
         duration=int(data.get("duration") or media.get("duration") or 0),
         image=_image(data.get("image")) or _image(media.get("image")) or _first_image(media) or _first_image(album),
     )
+
+
+def _track_artists(track: Any) -> list[MediaEntry]:
+    """The artists of a track as Music Assistant sends it, each with a URI to ask about them."""
+    if not isinstance(track, dict):
+        return []
+    found: list[MediaEntry] = []
+    for artist in track.get("artists") or []:
+        if not isinstance(artist, dict) or not artist.get("item_id") or not artist.get("provider"):
+            continue
+        # Artists of a track often come as short mappings without a URI of their own
+        uri_of = artist.get("uri") or f"{artist['provider']}://artist/{artist['item_id']}"
+        entry = parse_media({**artist, "media_type": "artist", "uri": uri_of})
+        if entry is not None:
+            found.append(entry)
+    return found
 
 
 def parse_media(data: Any) -> MediaEntry | None:

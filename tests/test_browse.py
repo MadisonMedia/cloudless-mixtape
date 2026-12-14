@@ -146,3 +146,37 @@ async def test_open_an_album_and_an_artist(
 
     response = await ws(hass, hass_ws_client, "library/open", media_type="track", item_id="1", provider="library")
     assert not response["success"]
+
+
+async def test_album_and_artists_of_a_song(
+    hass: HomeAssistant, manager, fake_ma: FakeMusicAssistant, hass_ws_client
+) -> None:
+    # Music Assistant sends album and artists of a track as short mappings: the URIs are made from them
+    fake_ma.answers["music/item_by_uri"] = {
+        **fake_ma.tracks["1"],
+        "album": {"item_id": "28", "provider": "library", "name": "Heroes", "media_type": "album"},
+        "artists": [
+            {"item_id": "7", "provider": "library", "name": "David Bowie"},
+            {"item_id": "9", "provider": "library", "name": "Brian Eno"},
+        ],
+    }
+    response = await ws(hass, hass_ws_client, "library/related", uri="library://track/1")
+    assert response["success"], response
+    album, artists = response["result"]["album"], response["result"]["artists"]
+    assert (album["media_type"], album["item_id"], album["provider"], album["uri"]) == (
+        "album",
+        "28",
+        "library",
+        "library://album/28",
+    )
+    assert [(artist["title"], artist["uri"]) for artist in artists] == [
+        ("David Bowie", "library://artist/7"),
+        ("Brian Eno", "library://artist/9"),
+    ]
+    # A track without an album, or one Music Assistant does not know, is no error
+    fake_ma.answers["music/item_by_uri"] = {**fake_ma.tracks["1"], "album": None}
+    response = await ws(hass, hass_ws_client, "library/related", uri="library://track/1")
+    assert response["result"]["album"] is None and len(response["result"]["artists"]) == 1
+    fake_ma.answers["music/item_by_uri"] = None
+    response = await ws(hass, hass_ws_client, "library/related", uri="apple_music://track/x")
+    assert response["result"] == {"album": None, "artists": []}

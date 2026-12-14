@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
 
 from custom_components.cloudless_mixtape.const import DOMAIN
 from custom_components.cloudless_mixtape.manager import stars_to_rating
@@ -250,6 +251,39 @@ async def test_rating_settings_belong_to_a_profile(
     assert response["success"] is False
 
 
+async def test_news_go_where_the_profile_wants(hass: HomeAssistant, playing, hass_ws_client) -> None:
+    calls = async_mock_service(hass, "notify", "mobile_app_pixel_10_pro")
+    MockConfigEntry(domain="mobile_app", data={"device_name": "Pixel 10 Pro"}).add_to_hass(hass)
+    response = await ws(hass, hass_ws_client, "settings/notify")
+    assert response["result"] == {
+        "releases": True,
+        "changes": True,
+        "target": "ha",
+        "targets": [{"service": "mobile_app_pixel_10_pro", "name": "Pixel 10 Pro"}],
+    }
+    assert (await ws(hass, hass_ws_client, "settings/notify", target="mobile_app_gone"))["success"] is False
+    response = await ws(hass, hass_ws_client, "settings/notify", target="mobile_app_pixel_10_pro", changes=False)
+    assert (response["result"]["target"], response["result"]["changes"]) == ("mobile_app_pixel_10_pro", False)
+
+    own = playing.main_profile
+    await playing._async_tell(own, "releases", "New", "Kraftklub", "cloudless_mixtape_releases_1")
+    assert len(calls) == 1
+    assert calls[0].data == {"title": "New", "message": "Kraftklub", "data": {"tag": "cloudless_mixtape_releases_1"}}
+    await playing._async_tell(own, "changes", "Changed", "Two changes", "cloudless_mixtape_someone_1")
+    assert len(calls) == 1  # turned off
+
+    # A phone that went away: Home Assistant shows it instead
+    hass.services.async_remove("notify", "mobile_app_pixel_10_pro")
+    with patch("custom_components.cloudless_mixtape.manager.persistent_notification.async_create") as shown:
+        await playing._async_tell(own, "releases", "New", "Kraftklub", "cloudless_mixtape_releases_1")
+    shown.assert_called_once()
+    # Nothing at all once releases are off too
+    await ws(hass, hass_ws_client, "settings/notify", releases=False, target="ha")
+    with patch("custom_components.cloudless_mixtape.manager.persistent_notification.async_create") as shown:
+        await playing._async_tell(own, "releases", "New", "Kraftklub", "cloudless_mixtape_releases_1")
+    shown.assert_not_called()
+
+
 async def test_card_preferences_belong_to_a_profile(hass: HomeAssistant, playing, hass_ws_client) -> None:
     own = playing.main_profile
     # Nothing stored yet: the card brings what it kept in the browser
@@ -266,6 +300,17 @@ async def test_card_preferences_belong_to_a_profile(hass: HomeAssistant, playing
     }
     assert playing.settings_of(own)["card"] == response["result"]
     assert (await ws(hass, hass_ws_client, "settings/card", library_swipe_right="left"))["success"] is False
+    # What a tap in the library does, asking before music is replaced, and the tab the player opens with
+    response = await ws(
+        hass, hass_ws_client, "settings/card", library_tap="next", confirm_replace=False, start_tab="mix"
+    )
+    assert {key: response["result"][key] for key in ("library_tap", "confirm_replace", "start_tab")} == {
+        "library_tap": "next",
+        "confirm_replace": False,
+        "start_tab": "mix",
+    }
+    assert (await ws(hass, hass_ws_client, "settings/card", start_tab="devices"))["success"] is False
+    assert (await ws(hass, hass_ws_client, "settings/card", library_tap="twice"))["success"] is False
     # Another profile keeps its own
     other = await hass.async_add_executor_job(playing.library.create_profile, "Lena")
     await playing._async_refresh_settings()

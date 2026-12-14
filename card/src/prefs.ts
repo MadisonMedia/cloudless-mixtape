@@ -19,10 +19,26 @@ export interface Prefs {
   device_player: string | null;
   /** Room names as small headings in the device list; the order by room stays either way. */
   room_headings: boolean;
+  /** What a tap on a song in the library does: show its actions, or play it right away, next or at the end. */
+  library_tap: "actions" | "play" | "next" | "end";
+  /** Ask before playing something at once replaces what plays. */
+  confirm_replace: boolean;
+  /** The tab the large player opens with; "last" is the one open before. */
+  start_tab: "queue" | "library" | "mix" | "last";
+  /** How this device shows the card, over the card's own options; unset keeps the card's. */
+  display: DisplayPrefs;
+}
+
+/** The card options a device can set for itself: in the app and the sidebar page there is no card editor. */
+export interface DisplayPrefs {
+  effects?: "full" | "lite";
+  accent_from_cover?: boolean;
+  lyrics_online?: boolean;
+  pause_view?: "overlay" | "none";
 }
 
 /** What the profile keeps; everything else stays on this device. */
-const PROFILE_KEYS = ["confirm_library_remove", "library_swipe_right", "room_headings", "radio_source"] as const;
+const PROFILE_KEYS = ["confirm_library_remove", "library_swipe_right", "room_headings", "radio_source", "library_tap", "confirm_replace", "start_tab"] as const;
 type ProfileKey = (typeof PROFILE_KEYS)[number];
 type ProfilePrefs = Partial<Pick<Prefs, ProfileKey>>;
 
@@ -40,6 +56,10 @@ const DEFAULTS: Prefs = {
   stage_folded: false,
   device_player: null,
   room_headings: false,
+  library_tap: "actions",
+  confirm_replace: true,
+  start_tab: "queue",
+  display: {},
 };
 
 export function getPrefs(): Prefs {
@@ -63,7 +83,23 @@ function clean(stored: any): Prefs {
   if (typeof stored?.stage_folded === "boolean") prefs.stage_folded = stored.stage_folded;
   if (typeof stored?.device_player === "string" && stored.device_player) prefs.device_player = stored.device_player;
   if (typeof stored?.room_headings === "boolean") prefs.room_headings = stored.room_headings;
+  if (["actions", "play", "next", "end"].includes(stored?.library_tap)) prefs.library_tap = stored.library_tap;
+  if (typeof stored?.confirm_replace === "boolean") prefs.confirm_replace = stored.confirm_replace;
+  if (["queue", "library", "mix", "last"].includes(stored?.start_tab)) prefs.start_tab = stored.start_tab;
+  const display = stored?.display;
+  if (display && typeof display === "object") {
+    prefs.display = {};
+    if (display.effects === "full" || display.effects === "lite") prefs.display.effects = display.effects;
+    if (typeof display.accent_from_cover === "boolean") prefs.display.accent_from_cover = display.accent_from_cover;
+    if (typeof display.lyrics_online === "boolean") prefs.display.lyrics_online = display.lyrics_online;
+    if (display.pause_view === "overlay" || display.pause_view === "none") prefs.display.pause_view = display.pause_view;
+  }
   return prefs;
+}
+
+/** The card's options as this device shows them: its own choices over the card's. */
+export function withDisplay<T extends object>(config: T): T {
+  return { ...config, ...getPrefs().display };
 }
 
 function pick(prefs: Prefs): ProfilePrefs {

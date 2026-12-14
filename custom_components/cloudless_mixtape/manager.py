@@ -24,12 +24,13 @@ from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_TOKEN, CONF_URL
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
+from homeassistant.util import slugify
 
 from .apps import AppAccess
 from .const import (
@@ -157,6 +158,7 @@ SETTING_PLAYER_PROFILES = "player_profiles"  # queue -> the profile that started
 SETTING_PLAYER_DEFAULTS = "player_default_profiles"  # queue -> the profile it plays for when nobody started it
 SETTING_CHANGE_DAYS = "change_log_days"
 DEFAULT_CHANGE_DAYS = 365
+CHANGE_DAY_CHOICES = (30, 90, 180, 365, 730, 1825)  # what the card offers; any number of days in range is taken
 TOKEN_WARN_DAYS = 30  # a repair issue this long before the Music Assistant token runs out
 TOKEN_URGENT_DAYS = 7  # from then on it is an error
 ISSUE_TOKEN = "token_expiring"
@@ -174,8 +176,17 @@ CARD_PREFS: dict[str, tuple[Any, ...]] = {
     "library_swipe_right": ("end", "next"),
     "room_headings": (True, False),
     "radio_source": (SOURCE_LIBRARY, SOURCE_CATALOG),
+    "library_tap": ("actions", "play", "next", "end"),  # what a tap on a song in the library does
+    "confirm_replace": (True, False),  # ask before something plays at once over running music
+    "start_tab": ("queue", "library", "mix", "last"),  # the tab the large player opens with
 }
+SETTING_NOTIFY = "notify"  # per profile: which news it gets, and where
+NOTIFY_HA = "ha"  # a notification in Home Assistant, as everybody there sees them
+NOTIFY_DEFAULTS: dict[str, Any] = {"releases": True, "changes": True, "target": NOTIFY_HA}
 DISCOVER_TTL = 6 * 3600  # seconds suggestions are kept per profile
+SETTING_DISCOVER_HIDDEN = "discover_hidden"  # per profile: kinds of rows it does not want to see
+# The kinds of rows in Discover, in the order they show; a row's id starts with its kind
+DISCOVER_FAMILIES = ("new_releases", "provider", "similar", "fresh_tracks", "recent")
 DISCOVER_CALL_TIMEOUT = 25  # lookups at the provider take a few seconds each
 
 
@@ -452,9 +463,83 @@ class MixtapeManager:
             else f"{who} made {count} change{'s' if count != 1 else ''} in the profile {self.profile_name(profile)} "
             "today. They are in the history of the Mixtape card and can be taken back there."
         )
-        persistent_notification.async_create(
-            self.hass, message, title, notification_id=f"cloudless_mixtape_{user_id}_{profile}"
+        # The profile that was changed decides whether and where it hears of it
+        await self._async_tell(profile, "changes", title, message, f"cloudless_mixtape_{user_id}_{profile}")
+
+    # -------------------------------------------------------------- notifications
+
+    def _notify_prefs(self, profile: int) -> dict[str, Any]:
+        """Which news a profile gets and where; what it never set stays as it always was."""
+        raw = self.library.get_profile_setting(profile, SETTING_NOTIFY, None)
+        prefs = dict(NOTIFY_DEFAULTS)
+        if isinstance(raw, dict):
+            for key in ("releases", "changes"):
+                if isinstance(raw.get(key), bool):
+                    prefs[key] = raw[key]
+            if isinstance(raw.get("target"), str) and raw["target"]:
+                prefs["target"] = raw["target"]
+        return prefs
+
+    def _notify_targets(self) -> list[dict[str, str]]:
+        """The phones Home Assistant can send a message to, by the names their apps gave them."""
+        names: dict[str, str] = {}
+        for entry in self.hass.config_entries.async_entries("mobile_app"):
+            device = entry.data.get("device_name") or entry.title
+            if device:
+                names[f"mobile_app_{slugify(str(device))}"] = str(device)
+        services = [
+            service
+            for service in self.hass.services.async_services_for_domain("notify")
+            if service.startswith("mobile_app_")
+        ]
+        return sorted(
+            (
+                {
+                    "service": service,
+                    "name": names.get(service) or service.removeprefix("mobile_app_").replace("_", " "),
+                }
+                for service in services
+            ),
+            key=lambda target: target["name"].casefold(),
         )
+
+    async def async_notify_settings(self, changes: dict[str, Any], actor: Actor | None = None) -> dict[str, Any]:
+        """How a profile is told about news, with the phones there are to choose from. Only the parts given change."""
+        actor = actor or Actor(self.main_profile)
+        pid = actor.profile_id or self.main_profile
+        target = changes.get("target")
+        if target is not None and target != NOTIFY_HA and not self.hass.services.has_service("notify", target):
+            raise MixtapeError("unknown_target")
+
+        def write() -> dict[str, Any]:
+            prefs = self._notify_prefs(pid)
+            if changes:
+                prefs.update(changes)
+                self.library.set_profile_setting(pid, SETTING_NOTIFY, prefs)
+            return prefs
+
+        prefs = await self.hass.async_add_executor_job(write)
+        return {**prefs, "targets": self._notify_targets()}
+
+    async def _async_tell(self, profile: int, kind: str, title: str, message: str, tag: str) -> None:
+        """Tell a profile something the way it chose: on its phone, in Home Assistant, or not at all.
+
+        A phone that is gone or does not answer falls back to Home Assistant, so nothing is lost.
+        """
+        prefs = await self.hass.async_add_executor_job(self._notify_prefs, profile)
+        if not prefs.get(kind, True):
+            return
+        target = prefs["target"]
+        if target != NOTIFY_HA and self.hass.services.has_service("notify", target):
+            try:
+                # The tag lets a newer message replace the older one on the phone
+                await self.hass.services.async_call(
+                    "notify", target, {"title": title, "message": message, "data": {"tag": tag}}, blocking=True
+                )
+                return
+            except HomeAssistantError as err:
+                _LOGGER.warning("Could not send to %s, so it shows in Home Assistant: %s", target, err)
+        persistent_notification.async_create(self.hass, message, title, notification_id=tag)
 
     async def async_change_days(self, days: int | None = None) -> int:
         """How many days the change log keeps; with a number, set it."""
@@ -1184,6 +1269,28 @@ class MixtapeManager:
 
     async def async_lookup(self, uris: list[str], profile: int | None = None) -> dict[str, dict[str, Any]]:
         return await self.hass.async_add_executor_job(self.library.lookup, uris, profile)
+
+    async def async_related(self, uri: str, song_id: int | None = None, profile: int | None = None) -> dict[str, Any]:
+        """The album and the artists of a song, as entries of the library to open. What is not found stays empty."""
+        nothing: dict[str, Any] = {"album": None, "artists": []}
+        if not self._backend_leads(profile):
+            if song_id is None:
+                song_id = (await self.async_lookup([uri], profile)).get(uri, {}).get("song_id")
+            if song_id is None:
+                return nothing
+            return await self.hass.async_add_executor_job(self.library.own_related, song_id, profile)
+        backend = self.backend
+        if backend is None:
+            return nothing
+        try:
+            album, artists = await backend.track_links(uri)
+        except BackendError as err:
+            _LOGGER.debug("No album or artists for %s: %s", uri, err)
+            return nothing
+        entries = await self._async_entries([entry for entry in (album, *artists) if entry is not None], profile)
+        if album is not None:
+            return {"album": entries[0], "artists": entries[1:]}
+        return {"album": None, "artists": entries}
 
     # -------------------------------------------------------------------- queue
 
@@ -2565,17 +2672,50 @@ class MixtapeManager:
             if german
             else "Find them in the Mixtape card under Library → Discover."
         )
-        persistent_notification.async_create(
-            self.hass, f"{lines}\n\n{hint}", title, notification_id=f"cloudless_mixtape_releases_{profile}"
+        # Told or not, these releases count as announced, so turning it on later brings no old news
+        await self._async_tell(
+            profile, "releases", title, f"{lines}\n\n{hint}", f"cloudless_mixtape_releases_{profile}"
         )
         newest = max(int(release["first_seen"]) for release in releases)
         await self.hass.async_add_executor_job(self.library.set_profile_setting, profile, SETTING_FOLLOW_TOLD, newest)
 
     # ------------------------------------------------------------------ discover
 
+    def _discover_hidden(self, profile: int) -> list[str]:
+        """The kinds of rows a profile chose not to see in Discover."""
+        raw = self.library.get_profile_setting(profile, SETTING_DISCOVER_HIDDEN, [])
+        return [family for family in DISCOVER_FAMILIES if isinstance(raw, list) and family in raw]
+
+    async def async_discover_settings(
+        self, hidden: list[str] | None = None, actor: Actor | None = None
+    ) -> dict[str, Any]:
+        """Which kinds of rows a profile sees in Discover; with a list, hide those. It shows at the next look."""
+        actor = actor or Actor(self.main_profile)
+        pid = actor.profile_id or self.main_profile
+        if hidden is not None:
+            chosen = [family for family in DISCOVER_FAMILIES if family in hidden]
+            await self.hass.async_add_executor_job(
+                self.library.set_profile_setting, pid, SETTING_DISCOVER_HIDDEN, chosen
+            )
+            # Rows left out before are built again when they come back
+            self._discover.pop(pid, None)
+        current = await self.hass.async_add_executor_job(self._discover_hidden, pid)
+        return {"families": list(DISCOVER_FAMILIES), "hidden": current}
+
     async def async_discover(self, profile: int | None = None, refresh: bool = False) -> dict[str, Any]:
-        """Suggestions for a profile: new releases of its artists, the provider's picks, similar artists, new songs."""
+        """Suggestions for a profile: new releases of its artists, the provider's picks, similar artists, new songs.
+
+        Kinds of rows the profile hid are neither asked for nor shown.
+        """
         pid = profile or self.main_profile
+        hidden = set(await self.hass.async_add_executor_job(self._discover_hidden, pid))
+        result = await self._async_build_discover(pid, refresh, hidden)
+        if not hidden:
+            return result
+        return {**result, "rows": [row for row in result["rows"] if row["id"].split(":", 1)[0] not in hidden]}
+
+    async def _async_build_discover(self, pid: int, refresh: bool, hidden: set[str]) -> dict[str, Any]:
+        """The rows of Discover, kept a while per profile."""
         cached = self._discover.get(pid)
         if cached and not refresh and time.time() - cached["built_at"] < DISCOVER_TTL:
             return cached
@@ -2585,7 +2725,7 @@ class MixtapeManager:
                 return cached
             rows: list[dict[str, Any]] = []
             releases = await self.hass.async_add_executor_job(self.library.new_releases, pid)
-            if releases:
+            if releases and "new_releases" not in hidden:
                 rows.append(
                     {
                         "id": "new_releases",
@@ -2595,11 +2735,13 @@ class MixtapeManager:
                         "items": [_release_entry(release) for release in releases[:40]],
                     }
                 )
-            if self._is_main_profile(pid):
+            if self._is_main_profile(pid) and "provider" not in hidden:
                 rows += await self._async_provider_rows(pid)
-            rows += await self._async_similar_rows(pid)
+            # The mix of new songs comes from the similar artists, so they are looked up for either
+            if not {"similar", "fresh_tracks"} <= hidden:
+                rows += await self._async_similar_rows(pid)
             with contextlib.suppress(MixtapeError):
-                recent = await self.async_recent(12, pid)
+                recent = await self.async_recent(12, pid) if "recent" not in hidden else []
                 if recent:
                     rows.append(
                         {"id": "recent", "kind": "mixed", "title": "", "source": "music_assistant", "items": recent}

@@ -4,12 +4,15 @@ import { LitElement, css, html } from "lit";
 import { property } from "lit/decorators.js";
 
 import "./player";
-import type { CardConfig, Hass, Tab } from "./types";
+import type { CardConfig, Hass, MediaItem, Tab } from "./types";
+import { withDisplay } from "./prefs";
 
 export class MixtapeDialog extends LitElement {
   @property({ attribute: false }) hass?: Hass;
   @property({ attribute: false }) config: CardConfig = {};
   @property() tab: Tab = "queue";
+  /** An album, artist or playlist the library shows at once. */
+  @property({ attribute: false }) item?: MediaItem;
 
   private _previousFocus: Element | null = null;
   private _onKey = (event: KeyboardEvent) => {
@@ -91,7 +94,7 @@ export class MixtapeDialog extends LitElement {
     this._previousFocus = document.activeElement;
     window.addEventListener("keydown", this._onKey);
     this.setAttribute("role", "dialog");
-    this.toggleAttribute("lite", this.config.effects === "lite");
+    this.toggleAttribute("lite", withDisplay(this.config).effects === "lite");
     this.setAttribute("aria-modal", "true");
   }
 
@@ -105,7 +108,7 @@ export class MixtapeDialog extends LitElement {
   /** Fade out, then leave the page. */
   close(): void {
     if (this.hasAttribute("closing")) return;
-    const still = this.config.effects === "lite" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const still = withDisplay(this.config).effects === "lite" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     if (still) {
       this.remove();
       return;
@@ -116,7 +119,7 @@ export class MixtapeDialog extends LitElement {
 
   override render() {
     return html`<div class="frame" @click=${(event: Event) => event.stopPropagation()} @mx-close=${this.close}>
-      <cloudless-mixtape-player dialog .hass=${this.hass} .config=${this.config} .tab=${this.tab}></cloudless-mixtape-player>
+      <cloudless-mixtape-player dialog .hass=${this.hass} .config=${this.config} .tab=${this.tab} .openItem=${this.item}></cloudless-mixtape-player>
     </div>`;
   }
 

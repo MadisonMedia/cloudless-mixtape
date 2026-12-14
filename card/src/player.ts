@@ -39,12 +39,13 @@ import type {
   SavedGroup,
   Sheet,
   Snapshot,
+  Song,
   Tab,
   Tier,
   TitleInfo,
 } from "./types";
 import { accentOf, ageWords, fmtTime, lsGet, lsSet } from "./util";
-import { getPrefs, setPref, useProfilePrefs } from "./prefs";
+import { getPrefs, onPrefs, setPref, useProfilePrefs, withDisplay } from "./prefs";
 import { waitingToAsk, type Upcoming } from "./waiting";
 
 const TOAST_MS = 5000;
@@ -60,12 +61,12 @@ const FEATURE_GROUPING = 524288;
 const FEATURE_SHUFFLE = 32768;
 const FEATURE_REPEAT = 262144;
 const STORE_LYRICS = "cloudless_mixtape_lyrics";
-const TABS: Tab[] = ["queue", "library", "mix", "devices", "settings"];
+const STORE_LAST_TAB = "cloudless_mixtape_last_tab";
+const TABS: Tab[] = ["queue", "library", "mix", "settings"];
 const TAB_ICONS: Record<Tab, IconName> = {
   queue: "queue",
   library: "music",
   mix: "tune",
-  devices: "speakers",
   settings: "settings",
 };
 /** From this width on, queue rows show their actions at once instead of opening on a tap. */
@@ -119,6 +120,8 @@ export class MixtapePlayer extends LitElement {
   @property({ attribute: false }) config: CardConfig = {};
   @property({ type: Boolean, reflect: true }) dialog = false;
   @property() tab: Tab = "queue";
+  /** An album, artist or playlist to show in the library once it is there, e.g. from the playback menu. */
+  @property({ attribute: false }) openItem?: MediaItem;
 
   @state() private _snapshot: Snapshot | null = null;
   @state() private _error: string | null = null;
@@ -240,7 +243,7 @@ export class MixtapePlayer extends LitElement {
     if (sensor && old.states[sensor] !== hass.states[sensor]) return true;
     const id = this._entityId;
     if (id && old.states[id] !== hass.states[id]) return true;
-    if (this._tier === "large" && this.tab === "devices") {
+    if (this._sheet?.kind === "devices") {
       return (this._snapshot?.players ?? []).some((player) => player.entity_id && old.states[player.entity_id] !== hass.states[player.entity_id]);
     }
     return false;
@@ -249,12 +252,17 @@ export class MixtapePlayer extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     this._connectStore();
+    // The large player on a page of its own opens with the tab the profile chose
+    if (!this.dialog && !this.openItem && !this._started) this.tab = this._startTab();
+    this._started = true;
+    this._stopPrefs = onPrefs(() => this.requestUpdate());
     this._observer = new ResizeObserver((entries) => this._measure(entries[0].contentRect.width));
     this._observer.observe(this);
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    this._stopPrefs?.();
     this._unsubscribe?.();
     this._unsubscribe = null;
     this._observer?.disconnect();
@@ -313,12 +321,28 @@ export class MixtapePlayer extends LitElement {
   private _announced = new Set<string>();
   /** Whether the profile follows the artist an item menu is open for; null while unknown. */
   @state() private _sheetFollow: { uri: string; id: number | null } | null = null;
+  private _stopPrefs?: () => void;
+  private _started = false;
+
+  /** The tab the large player opens with: the profile's choice, or the one open last on this device. */
+  private _startTab(): Tab {
+    const chosen = getPrefs().start_tab;
+    if (chosen !== "last") return chosen;
+    const last = lsGet(STORE_LAST_TAB) as Tab | null;
+    return last && TABS.includes(last) ? last : "queue";
+  }
+
+  /** The album and artists of the song the playback menu is about, to go to them. */
+  private _related: { uri: string; load: Promise<{ album: MediaItem | null; artists: MediaItem[] }> } | null = null;
+  /** The playback menu asks once more before it takes the song out of the library. */
+  @state() private _removeAsked = false;
 
   override willUpdate(changed: PropertyValues): void {
     if (this.tab === "library") this._libraryUsed = true;
     if (changed.has("config") || changed.has("dialog")) this._measure(this.getBoundingClientRect().width);
     if (changed.has("tab")) {
       if (this.tab !== "queue") this._endQueueSelect();
+      if (this._started) lsSet(STORE_LAST_TAB, this.tab);
       const old = changed.get("tab") as Tab | undefined;
       if (old) {
         // The new tab slides in from the side it lies on; each tab keeps its own scroll position
@@ -335,6 +359,12 @@ export class MixtapePlayer extends LitElement {
   }
 
   override updated(changed: PropertyValues): void {
+    // Something to show in the library, handed over when this large player opened for it
+    if (changed.has("openItem") && this.openItem) {
+      const item = this.openItem;
+      this.openItem = undefined;
+      this._showInLibrary(item);
+    }
     if (changed.has("tab") && changed.get("tab")) {
       const body = this.renderRoot.querySelector<HTMLElement>(".panel-body");
       if (body) body.scrollTop = this._scrollByTab[this.tab] ?? 0;
@@ -758,7 +788,7 @@ export class MixtapePlayer extends LitElement {
   }
 
   private async _loadAccent(entity: HassEntity | undefined): Promise<void> {
-    if (this.config.accent_from_cover === false) return;
+    if (withDisplay(this.config).accent_from_cover === false) return;
     const picture = this._url(entity?.attributes.entity_picture_local ?? entity?.attributes.entity_picture);
     if (picture === this._accentFor) return;
     this._accentFor = picture;
@@ -772,7 +802,7 @@ export class MixtapePlayer extends LitElement {
     const t = translator(this._hass);
     const tier = this._tier;
     if (tier === "icon") {
-      return html`<button class="icon-only" aria-label=${t("open_player")} @click=${() => this._open("queue")}>${icon("music")}</button>`;
+      return html`<button class="icon-only" aria-label=${t("open_player")} @click=${() => this._open(this._startTab())}>${icon("music")}</button>`;
     }
     const entity = this._entity;
     const player = this._player;
@@ -787,7 +817,7 @@ export class MixtapePlayer extends LitElement {
       playing ? "playing" : "paused",
       hasTrack ? "has-track" : "idle",
       picture ? "has-art" : "",
-      this.config.effects === "lite" ? "lite" : "",
+      withDisplay(this.config).effects === "lite" ? "lite" : "",
       this._lyricsOn && hasTrack && tier !== "mini" ? "lyrics-on" : "",
       this._suggesting(entity, hasTrack, playing) ? "overlay-on" : "",
       this._foldable ? "foldable" : "",
@@ -851,7 +881,7 @@ export class MixtapePlayer extends LitElement {
               ${icon("more")}
             </button>`
         : nothing}
-      ${expandable ? html`<button class="btn ghost" aria-label=${t("open_player")} @click=${() => this._open("queue")}>${icon("expand")}</button>` : nothing}
+      ${expandable ? html`<button class="btn ghost" aria-label=${t("open_player")} @click=${() => this._open(this._startTab())}>${icon("expand")}</button>` : nothing}
       ${this._foldable && !this._folded ? this._foldToggle(t) : nothing}
       ${this.dialog && !this.page
         ? html`<button class="btn ghost" aria-label=${t("close")} @click=${this._requestClose}>${icon("close")}</button>`
@@ -869,7 +899,7 @@ export class MixtapePlayer extends LitElement {
             ? t("not_connected")
             : t("nothing_playing");
       return html`
-        <div class="top"><div class="meta"><div class="artist">${this._nameOf(entity?.entity_id)}</div></div>${topActions}</div>
+        <div class="top"><div class="meta">${entity ? this._whereChip(t, entity, true) : nothing}</div>${topActions}</div>
         <div class="idle-box">
           ${icon("music", "idle-icon")}
           ${tier !== "mini" ? html`<div class="idle-text">${message}</div>` : nothing}
@@ -935,6 +965,7 @@ export class MixtapePlayer extends LitElement {
               <div class="artist mx-meta-in">${attributes.media_artist ?? ""}</div>`,
           )}
           <div class="chips-row">
+            ${tier !== "compact" ? this._whereChip(t, entity, false) : nothing}
             ${rotation
               ? html`<button class="chip" @click=${() => this._open("mix")}>
                   ${icon(rotation.settings.only_unrated ? "star" : "shuffle")}<span>${rotation.settings.only_unrated
@@ -974,7 +1005,7 @@ export class MixtapePlayer extends LitElement {
             .reportedAt=${reported}
             .duration=${duration}
             .playing=${entity.state === "playing"}
-            .online=${this.config.lyrics_online !== false}
+            .online=${withDisplay(this.config).lyrics_online !== false}
             .offset=${player.lyrics_offset ?? 0}
           ></cloudless-mixtape-lyrics>`
         : nothing}
@@ -1117,12 +1148,10 @@ export class MixtapePlayer extends LitElement {
             ${this.tab === "mix"
           ? html`<cloudless-mixtape-mix .hass=${this._hass} .snapshot=${this._snapshot} .player=${player}></cloudless-mixtape-mix>`
           : this.tab === "settings"
-            ? html`<cloudless-mixtape-settings .hass=${this._hass} .snapshot=${this._snapshot}></cloudless-mixtape-settings>`
+            ? html`<cloudless-mixtape-settings .hass=${this._hass} .snapshot=${this._snapshot} .config=${this.config}></cloudless-mixtape-settings>`
             : this.tab === "library"
               ? nothing
-              : this.tab === "devices"
-                ? this._renderDevices(t, player)
-                : this._renderQueue(t, player)}
+              : this._renderQueue(t, player)}
           </div>`,
         )}
         ${this._libraryUsed
@@ -1248,7 +1277,7 @@ export class MixtapePlayer extends LitElement {
   private _renderDevices(t: Translate, current: PlayerState | undefined): TemplateResult {
     const hass = this._hass!;
     const device = this._deviceEntity;
-    const lite = this.config.effects === "lite";
+    const lite = withDisplay(this.config).effects === "lite";
     const order = { playing: 0, paused: 1 } as Record<string, number>;
     const all = (this._snapshot?.players ?? []).filter((player) => player.entity_id && hass.states[player.entity_id]);
     if (!all.length) return html`<p class="sub">${t("no_devices")}</p>`;
@@ -1569,9 +1598,12 @@ export class MixtapePlayer extends LitElement {
     const allKept = this._snapshot?.saved_groups ?? [];
     const saved = allKept.filter((kept) => !isTogether(kept)).sort((a, b) => (b.last_used ?? 0) - (a.last_used ?? 0) || a.name.localeCompare(b.name));
 
-    return html`${saved.length ? this._renderSavedGroups(t, saved) : nothing}
+    // Where this playback is heard on top, then saved groups to start, then everything else
+    return html`${current?.entity_id ? html`<h4 class="dev-section">${t("dev_here")}</h4><div class="devices">${topBlock()}</div>` : nothing}
+      ${saved.length ? html`<h4 class="dev-section">${t("dev_saved")}</h4>${this._renderSavedGroups(t, saved)}` : nothing}
+      <h4 class="dev-section">${t("dev_others")}</h4>
       <div class="devices">
-        ${topBlock()} ${repeat(selfRow, (player) => player.entity_id!, (player) => row(player, index++, "free"))}
+        ${repeat(selfRow, (player) => player.entity_id!, (player) => row(player, index++, "free"))}
         ${repeat(otherGroups, (group) => group[0].entity_id!, (group) => groupBlock(group))}
         ${repeat(
           roomList,
@@ -1591,6 +1623,16 @@ export class MixtapePlayer extends LitElement {
               ></cloudless-mixtape-fold>`
           : nothing}
       </div>`;
+  }
+
+  /** Where the music plays: the player's name with a speaker, and how many play along. Opens the devices. */
+  private _whereChip(t: Translate, entity: HassEntity, idle: boolean): TemplateResult {
+    const members = entity.attributes.group_members;
+    const more = Array.isArray(members) ? new Set(members as string[]).size - 1 : 0;
+    const name = this._nameOf(entity.entity_id);
+    return html`<button class="chip where ${idle ? "idle" : ""}" aria-label=${t("where_label", { name })} @click=${() => this._openSheet({ kind: "devices" })}>
+      ${icon("speakers")}<span>${name}${more > 0 ? html` <b>+${more}</b>` : nothing}</span>
+    </button>`;
   }
 
   /** The kind of a device, for the small icon before its name: from the registry, the entity and its name. */
@@ -2194,7 +2236,7 @@ export class MixtapePlayer extends LitElement {
     if (Math.abs(dx) >= SWIPE_PX && Math.abs(dx) > Math.abs(dy) * 1.5) {
       if (this.config.swipe !== false) this._media(dx < 0 ? "media_next_track" : "media_previous_track");
     } else if (Math.abs(dx) < 8 && Math.abs(dy) < 8 && !this.dialog && this._tier !== "large") {
-      this._open("queue");
+      this._open(this._startTab());
     }
   }
 
@@ -2614,7 +2656,7 @@ export class MixtapePlayer extends LitElement {
   }
 
   private _suggesting(entity: HassEntity | undefined, hasTrack: boolean, playing: boolean): boolean {
-    if (!hasTrack || playing || !entity || this._suggestHidden || this.config.pause_view === "none") return false;
+    if (!hasTrack || playing || !entity || this._suggestHidden || withDisplay(this.config).pause_view === "none") return false;
     if (this._tier === "mini" || this._tier === "icon" || this._lyricsOn || this._pausedAt === null) return false;
     if (Date.now() - this._pausedAt < this._pauseDelay) return false;
     this._loadRecent();
@@ -2684,6 +2726,10 @@ export class MixtapePlayer extends LitElement {
         if (this._sheet === sheet) this._sheetData = Array.isArray(found) ? found : [];
       });
     }
+    if (sheet.kind === "menu") {
+      this._removeAsked = false;
+      void this._loadRelated(sheet);
+    }
     if (sheet.kind === "item" && sheet.item.media_type === "artist" && this._hass) {
       const uri = sheet.item.uri;
       this._sheetFollow = null;
@@ -2694,6 +2740,91 @@ export class MixtapePlayer extends LitElement {
         })
         .catch(() => undefined);
     }
+  }
+
+  /** Album and artists of the song playing, once per song; then whether the profile follows its first artist. */
+  private async _loadRelated(sheet: Sheet): Promise<void> {
+    const song = this._currentSong(this._player);
+    const hass = this._hass;
+    if (!song?.uri || !hass) return;
+    if (this._related?.uri !== song.uri) {
+      const load = hass
+        .callWS<{ album?: MediaItem | null; artists?: MediaItem[] }>({
+          type: "cloudless_mixtape/library/related",
+          uri: song.uri,
+          ...(song.song_id ? { song_id: song.song_id } : {}),
+        })
+        .then((found) => ({ album: found?.album ?? null, artists: found?.artists ?? [] }))
+        .catch(() => ({ album: null, artists: [] as MediaItem[] }));
+      this._related = { uri: song.uri, load };
+    }
+    this._sheetFollow = null;
+    const artist = (await this._related.load).artists[0];
+    if (!artist || this._sheet !== sheet) return;
+    try {
+      const state = await hass.callWS<{ following: boolean; follow_id?: number }>({ type: "cloudless_mixtape/follow/state", uri: artist.uri });
+      if (this._sheet === sheet) this._sheetFollow = { uri: artist.uri, id: state?.following ? (state.follow_id ?? null) : null };
+    } catch {
+      // Without an answer the menu offers no following
+    }
+  }
+
+  /** Go from the song playing to its album or one of its artists, in the library. */
+  private async _goRelated(kind: "album" | "artist", name: string, index = 0): Promise<void> {
+    const t = translator(this._hass);
+    const related = this._related;
+    const found = related ? await related.load : null;
+    const item =
+      kind === "album"
+        ? found?.album
+        : (found?.artists.find((artist) => artist.title.toLowerCase() === name.toLowerCase()) ?? found?.artists[index]);
+    if (!item) {
+      this._closeSheet();
+      this._showToast({ text: t("go_missing", { name }) });
+      return;
+    }
+    this._showInLibrary(item);
+  }
+
+  /** Show an album, artist or playlist in the library tab: here if there is room, else in the large player. */
+  private _showInLibrary(item: MediaItem): void {
+    this._closeSheet();
+    if (this.dialog || this._tier === "large") {
+      this._libraryUsed = true;
+      this.tab = "library";
+      void this.updateComplete.then(() => (this._library() as (HTMLElement & { show?(item: MediaItem): void }) | null)?.show?.(item));
+    } else this._open("library", item);
+  }
+
+  /** Take the song playing out of the library, after asking if the profile wants that. */
+  private async _removePlaying(song: Song, title: string): Promise<void> {
+    if (getPrefs().confirm_library_remove && !this._removeAsked) {
+      this._removeAsked = true;
+      return;
+    }
+    const t = translator(this._hass);
+    this._closeSheet();
+    const result = await this._ws<{ restore_uri?: string } | null>({ type: "cloudless_mixtape/library/remove", uri: song.uri });
+    if (!result) return;
+    const restore = result === true ? undefined : result.restore_uri;
+    this._showToast({
+      text: t("removed_library", { title }),
+      undo: restore ? () => void this._addToLibrary(restore, title) : undefined,
+    });
+  }
+
+  /** Never play this version again, and go on to the next song. */
+  private async _blockPlaying(song: Song, title: string): Promise<void> {
+    if (!song.song_id) return;
+    const t = translator(this._hass);
+    this._closeSheet();
+    const done = await this._ws({ type: "cloudless_mixtape/title/change", action: "block", song_id: song.song_id, blocked: true });
+    if (!done) return;
+    this._media("media_next_track");
+    this._showToast({
+      text: t("blocked_done", { title }),
+      undo: () => void this._ws({ type: "cloudless_mixtape/title/change", action: "block", song_id: song.song_id, blocked: false }),
+    });
   }
 
   private async _toggleSheetFollow(item: MediaItem): Promise<void> {
@@ -2737,6 +2868,9 @@ export class MixtapePlayer extends LitElement {
     if (sheet.kind === "menu") {
       title = this._entity?.attributes.media_title ?? t("more_actions");
       body = this._renderMenu(t, player);
+    } else if (sheet.kind === "devices") {
+      title = t("devices");
+      body = this._renderDevices(t, player);
     } else if (sheet.kind === "sleep") {
       title = t("sleep_timer");
       const left = player?.sleep_until ? Math.max(0, player.sleep_until - Date.now() / 1000) : 0;
@@ -2979,14 +3113,18 @@ export class MixtapePlayer extends LitElement {
     const repeat = String(entity?.attributes.repeat ?? "off");
     const left = player?.sleep_until ? Math.max(0, player.sleep_until - Date.now() / 1000) : 0;
     const title = entity?.attributes.media_title ?? "";
+    const artists = (song?.artists ?? []).filter(Boolean).slice(0, 3);
+    const follow = this._sheetFollow;
+    const artistName = artists[0] ?? "";
     return html`<div class="sheet-list">
       <button class="sheet-item ${this._lyricsOn ? "on" : ""}" @click=${() => (this._toggleLyrics(), this._closeSheet())}>
         ${icon("quote")}<span>${t("lyrics")}</span>
       </button>
       ${player
-        ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "sleep" })}>
-            ${icon("sleep")}<span>${t("sleep_timer")}</span>${left ? html`<em>${fmtTime(left)}</em>` : nothing}
-          </button>`
+        ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "devices" })}>${icon("speakers")}<span>${t("devices")}</span></button>
+            <button class="sheet-item" @click=${() => this._openSheet({ kind: "sleep" })}>
+              ${icon("sleep")}<span>${t("sleep_timer")}</span>${left ? html`<em>${fmtTime(left)}</em>` : nothing}
+            </button>`
         : nothing}
       ${player && song?.uri
         ? html`<button class="sheet-item" @click=${() => this._radio(song.uri, title)}>${icon("radio")}<span>${t("radio")}</span></button>`
@@ -2994,11 +3132,35 @@ export class MixtapePlayer extends LitElement {
       ${player?.rotation && song?.song_id
         ? html`<button class="sheet-item" @click=${() => this._why(song.song_id!, title)}>${icon("help")}<span>${t("why")}</span></button>`
         : nothing}
+      ${song?.uri && (song.album || artists.length)
+        ? html`<hr class="sheet-sep" />
+            ${song.album
+              ? html`<button class="sheet-item" @click=${() => this._goRelated("album", song.album)}>${icon("music")}<span>${t("go_album")}</span><em>${song.album}</em></button>`
+              : nothing}
+            ${artists.map(
+              (name, index) =>
+                html`<button class="sheet-item" @click=${() => this._goRelated("artist", name, index)}>${icon("person")}<span>${t("go_artist")}</span><em>${name}</em></button>`,
+            )}
+            ${follow
+              ? html`<button
+                  class="sheet-item ${follow.id !== null ? "on" : ""}"
+                  @click=${() => this._toggleSheetFollow({ uri: follow.uri, title: artistName } as MediaItem)}
+                >
+                  ${icon("bell")}<span>${t(follow.id !== null ? "unfollow" : "follow")}</span><em>${artistName}</em>
+                </button>`
+              : nothing}`
+        : nothing}
+      <hr class="sheet-sep" />
       ${song?.song_id
         ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "title", song_id: song.song_id!, title })}>${icon("info")}<span>${t("title_info")}</span></button>`
         : nothing}
       ${song && !song.in_library && song.uri
         ? html`<button class="sheet-item" @click=${() => this._addToLibrary(song.uri, title)}>${icon("libAdd")}<span>${t("add_library")}</span></button>`
+        : nothing}
+      ${song && song.in_library && song.uri
+        ? html`<button class="sheet-item ${this._removeAsked ? "on" : ""}" @click=${() => this._removePlaying(song, title)}>
+            ${icon("libRemove")}<span>${t(this._removeAsked ? "remove_library_sure" : "remove_library")}</span>
+          </button>`
         : nothing}
       ${song?.uri
         ? html`<button class="sheet-item" @click=${() => this._openSheet({ kind: "playlists", uris: [song.uri], title })}>
@@ -3011,6 +3173,10 @@ export class MixtapePlayer extends LitElement {
               ${icon("tag")}<span>${t("tags_menu")}</span>
             </button>`
         : nothing}
+      ${song?.song_id
+        ? html`<button class="sheet-item" @click=${() => this._blockPlaying(song, title)}>${icon("block")}<span>${t("block_song")}</span></button>`
+        : nothing}
+      <hr class="sheet-sep" />
       ${features & FEATURE_SHUFFLE && !player?.rotation
         ? html`<button
             class="sheet-item ${entity?.attributes.shuffle ? "on" : ""}"
@@ -3028,7 +3194,7 @@ export class MixtapePlayer extends LitElement {
           </button>`
         : nothing}
       ${!this.dialog && !this.page && this._tier !== "large"
-        ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), this._open("queue"))}>${icon("expand")}<span>${t("open_player")}</span></button>`
+        ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), this._open(this._startTab()))}>${icon("expand")}<span>${t("open_player")}</span></button>`
         : nothing}
     </div>`;
   }
@@ -3329,7 +3495,7 @@ export class MixtapePlayer extends LitElement {
   // ---------------------------------------------------------------- dialog
 
   /** Show a tab of the large player: here if there is room, otherwise over the whole screen. */
-  private _open(tab: Tab): void {
+  private _open(tab: Tab, item?: MediaItem): void {
     if (this.dialog || this._tier === "large") {
       this.tab = tab;
       return;
@@ -3339,10 +3505,12 @@ export class MixtapePlayer extends LitElement {
       hass?: Hass;
       config?: CardConfig;
       tab?: Tab;
+      item?: MediaItem;
     };
     dialog.hass = this._hass;
     dialog.config = { ...this.config, size: "large", entity: this._entityId ?? this.config.entity };
     dialog.tab = tab;
+    dialog.item = item;
     dialog.addEventListener("mx-closed", () => {
       if (this._dialogElement === dialog) this._dialogElement = null;
     });

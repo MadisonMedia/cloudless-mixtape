@@ -3475,6 +3475,48 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                 return [_own_artist(row) for row in rows]
         return []
 
+    def own_related(self, song_id: int, profile: int | None = None) -> dict[str, Any]:
+        """The album and the artists of a song in a profile's library, as entries to open like `own_items` gives them.
+
+        Albums and artists exist only through the songs of the library, so an artist shows when one of
+        its songs there has it first, and the album when it holds songs of the library.
+        """
+        pid = self._pid(profile)
+        found: dict[str, Any] = {"album": None, "artists": []}
+        select = f"""SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, MIN(s.album) AS album,
+            MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image, MIN(substr(s.released, 1, 4)) AS year
+            FROM profile_songs ps JOIN songs s ON s.id = ps.song_id WHERE ps.profile_id = ? AND ps.in_library = 1"""
+        with self.db.lock:
+            conn = self.db.conn
+            # The keys come from the database itself, so they match its own grouping
+            song = conn.execute(
+                f"SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, s.artists FROM songs s WHERE s.id = ?",
+                (song_id,),
+            ).fetchone()
+            if song is None:
+                return found
+            if song["album_key"] and song["artist_key"]:
+                row = conn.execute(
+                    f"{select} AND s.album_key = ? AND {_FIRST_ARTIST_KEY} = ? GROUP BY 1, 2",
+                    (pid, song["album_key"], song["artist_key"]),
+                ).fetchone()
+                if row is not None:
+                    found["album"] = _own_album(row)
+            try:
+                names = [name for name in json.loads(song["artists"] or "[]") if isinstance(name, str) and name]
+            except ValueError:
+                names = []
+            for name in dict.fromkeys(names):
+                row = conn.execute(
+                    f"""SELECT {_FIRST_ARTIST_KEY} AS artist_key, MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image
+                        FROM profile_songs ps JOIN songs s ON s.id = ps.song_id
+                        WHERE ps.profile_id = ? AND ps.in_library = 1 AND {_FIRST_ARTIST_KEY} = lower(?) GROUP BY 1""",
+                    (pid, name),
+                ).fetchone()
+                if row is not None:
+                    found["artists"].append(_own_artist(row))
+        return found
+
     def own_children(
         self, media_type: str, item_id: str, profile: int | None = None
     ) -> dict[str, list[dict[str, Any]]]:

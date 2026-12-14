@@ -70,6 +70,9 @@ class MusicBackend(Protocol):
     async def track_artists(self, uri: str) -> list[MediaEntry]:
         """The artists of a track, with URIs to ask about them."""
 
+    async def track_links(self, uri: str) -> tuple[MediaEntry | None, list[MediaEntry]]:
+        """The album and the artists of a track, to open them; None and an empty list where it knows none."""
+
     async def similar_artists(self, uri: str, limit: int) -> list[MediaEntry]:
         """Artists like this one, chosen by the backend or its providers."""
 

@@ -977,6 +977,13 @@ export class MixtapeLibrary extends LitElement {
     }
   }
 
+  /** Open an album, an artist or a playlist from elsewhere, from the top of the library. */
+  show(item: MediaItem): void {
+    this._stack = [];
+    this._scrolls = [];
+    void this._enter(item);
+  }
+
   private async _enter(item: MediaItem): Promise<void> {
     this._endSelect();
     const detail: Detail = { item, tracks: null, albums: [] };
@@ -1797,7 +1804,9 @@ export class MixtapeLibrary extends LitElement {
    * anyway, the tap brings up everything else that can be done with it.
    */
   private _tap(item: MediaItem, key: string): void {
+    const tap = this._prefs.library_tap;
     if (item.media_type !== "track") void this._enter(item);
+    else if (tap !== "actions") void this._add(item, tap);
     else if (this._wide) this._menu(item);
     else this._open = this._open === key ? null : key;
   }
@@ -1814,7 +1823,7 @@ export class MixtapeLibrary extends LitElement {
       this._open = null;
       return this._sheet({ kind: "versions", item, mode: "play" });
     }
-    if (mode === "play" && this.playing && !confirmed) {
+    if (mode === "play" && this.playing && !confirmed && this._prefs.confirm_replace) {
       this._confirm = item;
       this._confirmShuffle = shuffle;
       return;
