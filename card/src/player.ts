@@ -60,12 +60,12 @@ const FEATURE_GROUPING = 524288;
 const FEATURE_SHUFFLE = 32768;
 const FEATURE_REPEAT = 262144;
 const STORE_LYRICS = "cloudless_mixtape_lyrics";
-const TABS: Tab[] = ["queue", "library", "devices", "mix", "settings"];
+const TABS: Tab[] = ["queue", "library", "mix", "devices", "settings"];
 const TAB_ICONS: Record<Tab, IconName> = {
   queue: "queue",
   library: "music",
-  devices: "speakers",
   mix: "tune",
+  devices: "speakers",
   settings: "settings",
 };
 /** From this width on, queue rows show their actions at once instead of opening on a tap. */
