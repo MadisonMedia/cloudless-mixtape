@@ -15,6 +15,7 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from .models import Actor
+from .modes import MODE_MIXTAPE
 from .normalize import normalize_isrc, title_group
 from .readers import ImportBatch, ImportEntry
 
@@ -90,13 +91,16 @@ def preview(library: Library, batch: ImportBatch, name: str, actor: Actor, rules
     pid = library._pid(actor.profile_id)
     now = int(library._clock())
     threshold = library.threshold_for(pid)
-    plan: dict[str, Any] = {"values": [], "plays": [], "counts": [], "tags": [], "questions": []}
+    plan: dict[str, Any] = {"values": [], "plays": [], "counts": [], "tags": [], "questions": [], "library": []}
+    # A library Mixtape leads takes what the file holds; otherwise the services decide and Mixtape only asks
+    leads = library.library_mode(pid) == MODE_MIXTAPE
     stats = {
         "entries": len(batch.entries),
         "sure": 0,
         "unsure": 0,
         "missing": 0,
         "outside": 0,
+        "into_library": 0,
         "ratings": 0,
         "hearts": 0,
         "added": 0,
@@ -127,8 +131,12 @@ def preview(library: Library, batch: ImportBatch, name: str, actor: Actor, rules
             matched[entry.key] = song_id
             state = library._state(conn, pid, song_id)
             if entry.in_library and not state["in_library"]:
-                stats["outside"] += 1
-                plan["questions"].append({"kind": OPEN_ADD, "song_id": song_id, "data": _brief(entry)})
+                if leads:
+                    stats["into_library"] += 1
+                    plan["library"].append(song_id)
+                else:
+                    stats["outside"] += 1
+                    plan["questions"].append({"kind": OPEN_ADD, "song_id": song_id, "data": _brief(entry)})
             _plan_values(plan, stats, rules, batch, entry, song_id, state, threshold)
             if entry.plays or entry.skips:
                 stats["counts"] += 1
@@ -308,6 +316,13 @@ def apply(library: Library, job_id: int, actor: Actor) -> dict[str, Any]:
         )
         if plan["tags"]:
             _apply_tags(library, conn, pid, act, plan["tags"], now, group)
+        into: list[int] = []
+        for song_id in dict.fromkeys(plan.get("library", [])):
+            song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+            if song is not None and not library._state(conn, pid, song_id)["in_library"]:
+                library._put_in_library(conn, pid, song, True, now, act, group)
+                into.append(song_id)
+        undo["library"] = into
         for question in plan["questions"]:
             conn.execute(
                 """INSERT OR IGNORE INTO open_items (profile_id, kind, origin, song_id, other_id, data, created_at)
@@ -324,7 +339,14 @@ def apply(library: Library, job_id: int, actor: Actor) -> dict[str, Any]:
             for change in plan["values"]:
                 if "rating" in change:
                     pushes.extend(library._pushes(conn, change["song_id"]))
-        return {"job_id": job_id, "change_id": group, "questions": len(plan["questions"]), "pushes": pushes}
+        return {
+            "job_id": job_id,
+            "change_id": group,
+            "questions": len(plan["questions"]),
+            "pushes": pushes,
+            "profile": pid,
+            "library": into,
+        }
 
 
 def _apply_tags(
@@ -385,8 +407,17 @@ def undo(library: Library, job_id: int, actor: Actor) -> dict[str, Any]:
         conn.execute("DELETE FROM open_items WHERE origin = ? AND state != 'done'", (f"import:{job_id}",))
         entries = library.select_changes(ids=[job["change_id"]]) if job["change_id"] else []
         result = library.undo(entries, Actor(pid, actor.user_id, actor.origin), force=True) if entries else {}
+        # What the import put into a Mixtape-led library goes out again
+        out: list[int] = []
+        act = Actor(pid, actor.user_id, actor.origin)
+        now = int(library._clock())
+        for song_id in plan.get("undo", {}).get("library", []):
+            song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+            if song is not None and library._state(conn, pid, song_id)["in_library"]:
+                library._put_in_library(conn, pid, song, False, now, act, None)
+                out.append(song_id)
         conn.execute("UPDATE import_jobs SET state = 'undone' WHERE id = ?", (job_id,))
-        return {"job_id": job_id, "pushes": result.get("pushes", [])}
+        return {"job_id": job_id, "pushes": result.get("pushes", []), "profile": pid, "library": out}
 
 
 def jobs(library: Library, profile: int | None = None) -> list[dict[str, Any]]:

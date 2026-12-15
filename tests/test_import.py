@@ -248,3 +248,23 @@ def test_plays_are_not_counted_twice(library: Library, songs: list[int]) -> None
     importer.apply(library, result["job_id"], Actor())
     count = library.db.conn.execute("SELECT COUNT(*) FROM plays WHERE song_id = ?", (heroes,)).fetchone()[0]
     assert count == 2
+
+
+def test_a_library_mixtape_leads_takes_what_the_file_holds(library: Library, songs: list[int]) -> None:
+    heroes, low, _ashes = songs
+    library.set_profile_setting(None, "library_mode", "mixtape")
+    with library.db.transaction() as conn:
+        conn.execute("UPDATE profile_songs SET in_library = 0, removed_at = 1")
+    assert not state(library, heroes)["in_library"]
+    batch, _info = readers.read_csv("title,artist,duration\nHeroes,David Bowie,370\nLow,David Bowie,200\n")
+    result = importer.preview(library, batch, "lib.csv", Actor())
+    assert (result["stats"]["into_library"], result["stats"]["outside"]) == (2, 0)
+
+    applied = importer.apply(library, result["job_id"], Actor())
+    assert applied["questions"] == 0 and sorted(applied["library"]) == sorted([heroes, low])
+    assert state(library, heroes)["in_library"] and state(library, low)["in_library"]
+
+    # Taking it back takes them out again
+    undone = importer.undo(library, result["job_id"], Actor())
+    assert sorted(undone["library"]) == sorted([heroes, low])
+    assert not state(library, heroes)["in_library"]

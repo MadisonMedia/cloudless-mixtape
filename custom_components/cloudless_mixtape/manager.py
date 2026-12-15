@@ -3272,8 +3272,17 @@ class MixtapeManager:
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
         await self._async_push(result.pop("pushes", []))
+        await self._async_import_pushes(result, True)
         await self._async_after_import()
         return result
+
+    async def _async_import_pushes(self, result: dict[str, Any], in_library: bool) -> None:
+        """What an import put into a Mixtape-led library, or took out again, goes to its accounts."""
+        song_ids = result.pop("library", [])
+        pid = result.pop("profile", None)
+        if song_ids and await self.hass.async_add_executor_job(self.library.library_pushes, pid, song_ids, in_library):
+            self._background(self._async_flush_all_pushes())
+        result["into_library"] = len(song_ids)
 
     async def async_import_undo(self, job_id: int, actor: Actor) -> dict[str, Any]:
         try:
@@ -3283,6 +3292,7 @@ class MixtapeManager:
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
         await self._async_push(result.pop("pushes", []))
+        await self._async_import_pushes(result, False)
         await self._async_after_import()
         return result
 

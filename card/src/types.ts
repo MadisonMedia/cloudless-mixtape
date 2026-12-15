@@ -865,6 +865,8 @@ export interface ImportStats {
   unsure: number;
   missing: number;
   outside: number;
+  /** Songs that go straight into a library Mixtape leads. */
+  into_library?: number;
   ratings: number;
   hearts: number;
   added: number;

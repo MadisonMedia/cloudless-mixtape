@@ -1224,6 +1224,7 @@ function statLines(t: Translate, stats: ImportStats, settings: RatingSettings | 
     .filter(Boolean)
     .join(" · ");
   const changes: string[] = [];
+  if (stats.into_library) changes.push(t("imp_st_into_library", { n: n(stats.into_library) }));
   if (stats.outside) changes.push(t("imp_st_outside", { n: n(stats.outside) }));
   if (stats.ratings)
     changes.push(
