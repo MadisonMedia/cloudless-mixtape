@@ -427,6 +427,7 @@ export class MixtapeLibraryMode extends LitElement {
         </select>
       </div>
       <p class="sub">${t(`lm_dir_hint_${effective}` as Key)}</p>
+      ${account.can_remove === false && effective !== "read" ? html`<p class="sub">${t("lm_cannot_remove", { name: label })}</p>` : nothing}
       <div class="row">
         <span>${t("lm_on_removed")}</span>
         <select

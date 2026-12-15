@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -520,6 +520,17 @@ CREATE TABLE pending_pushes (
 );
 """
 
+# Songs a Mixtape-led library removed that the service keeps (Apple Music cannot delete through Music
+# Assistant): they stay out of the library when the service brings them back, and are listed to delete by hand.
+_SCHEMA_V12 = """
+CREATE TABLE left_at_service (
+    account TEXT NOT NULL,
+    song_id INTEGER NOT NULL REFERENCES songs (id) ON DELETE CASCADE,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (account, song_id)
+);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -532,6 +543,7 @@ _MIGRATIONS: dict[int, str] = {
     9: _SCHEMA_V9,
     10: _SCHEMA_V10,
     11: _SCHEMA_V11,
+    12: _SCHEMA_V12,
 }
 
 

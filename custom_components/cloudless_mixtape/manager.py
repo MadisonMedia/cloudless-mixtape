@@ -2119,6 +2119,9 @@ class MixtapeManager:
         async_dispatcher_send(self.hass, self.signal)
         return queued
 
+    async def async_left_at_services(self, profile: int | None = None) -> list[dict[str, Any]]:
+        return await self.hass.async_add_executor_job(self.library.left_at_services, profile)
+
     async def _async_flush_all_pushes(self) -> None:
         """Pass on every queued change, batch after batch, until nothing goes through any more."""
         while not self._stopping and await self._async_flush_pushes():

@@ -8,7 +8,7 @@ import { property, state } from "lit/decorators.js";
 import { serviceName, translator, type Translate } from "./i18n";
 import { icon } from "./icons";
 import { controls } from "./styles";
-import type { Hass, LibraryModeState, SyncAccount } from "./types";
+import type { Hass, LeftSong, LibraryModeState, SyncAccount } from "./types";
 
 /** Accounts Mixtape may change: read-only ones are left alone. */
 const changeable = (account: SyncAccount) => account.effective_direction !== "read";
@@ -23,6 +23,9 @@ export class MixtapeAlign extends LitElement {
   @state() private _own: LibraryModeState | null = null;
   @state() private _asking = false;
   @state() private _busy = false;
+  /** The songs still at a service, once asked for. */
+  @state() private _left: LeftSong[] | null = null;
+  @state() private _showLeft = false;
   private _loading = false;
 
   static override styles = [
@@ -53,6 +56,13 @@ export class MixtapeAlign extends LitElement {
         width: 18px;
         height: 18px;
         color: #ffcc80;
+      }
+      ul {
+        margin: 0;
+        padding-left: 18px;
+        font-size: 12.5px;
+        max-height: 320px;
+        overflow: auto;
       }
       .chips {
         display: flex;
@@ -85,7 +95,7 @@ export class MixtapeAlign extends LitElement {
 
   override willUpdate(): void {
     const state = this._state;
-    this.hidden = !state || state.mode !== "mixtape" || (!this._extra(state) && !this._removing(state) && !(this.warnings && this._warned(state).length));
+    this.hidden = !state || state.mode !== "mixtape" || (!this._extra(state) && !this._removing(state) && !this._leftCount(state) && !(this.warnings && this._warned(state).length));
   }
 
   private _extra(state: LibraryModeState): number {
@@ -94,6 +104,10 @@ export class MixtapeAlign extends LitElement {
 
   private _removing(state: LibraryModeState): number {
     return state.accounts.reduce((sum, account) => sum + (account.removing ?? 0), 0);
+  }
+
+  private _leftCount(state: LibraryModeState): number {
+    return state.accounts.reduce((sum, account) => sum + (account.left ?? 0), 0);
   }
 
   private _warned(state: LibraryModeState): SyncAccount[] {
@@ -125,8 +139,44 @@ export class MixtapeAlign extends LitElement {
                 </div>`}`
         : nothing}
       ${removing > 0 ? html`<p class="sub">${t("al_removing", { n: n(removing) })}</p>` : nothing}
+      ${this._renderLeft(t, state)}
     `;
   }
+
+  /** What the library removed but a service keeps: Music Assistant cannot delete there, so it is listed. */
+  private _renderLeft(t: Translate, state: LibraryModeState): TemplateResult | typeof nothing {
+    const left = this._leftCount(state);
+    if (!left) return nothing;
+    const n = (value: number) => value.toLocaleString(this.hass?.language);
+    const names = state.accounts
+      .filter((account) => (account.left ?? 0) > 0)
+      .map((account) => account.name || serviceName(t, account.provider))
+      .join(", ");
+    return html`<p>${left === 1 ? t("al_left_one", { where: names }) : t("al_left", { n: n(left), where: names })}</p>
+      <p class="sub">${t("al_left_hint", { where: names })}</p>
+      <div class="chips">
+        <button class="pill quiet" @click=${this._toggleLeft}>${t(this._showLeft ? "al_left_hide" : "al_left_show")}</button>
+      </div>
+      ${this._showLeft && this._left
+        ? html`<ul>
+            ${this._left.map((song) => html`<li>${song.title} – ${song.artists.join(", ")}${song.album ? html` <span class="sub">(${song.album})</span>` : nothing}</li>`)}
+          </ul>`
+        : nothing}`;
+  }
+
+  private _toggleLeft = async () => {
+    if (this._showLeft) {
+      this._showLeft = false;
+      return;
+    }
+    if (!this.hass) return;
+    try {
+      this._left = await this.hass.callWS<LeftSong[]>({ type: "cloudless_mixtape/library_mode/left" });
+      this._showLeft = true;
+    } catch (err: any) {
+      this._toast(translator(this.hass)("failed", { detail: err?.message ?? String(err) }));
+    }
+  };
 
   private _renderWarning(t: Translate, account: SyncAccount): TemplateResult {
     const name = account.name || serviceName(t, account.provider);

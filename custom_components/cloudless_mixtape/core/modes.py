@@ -61,6 +61,9 @@ PUSH_REMOVE = "remove"
 MAX_TRIES = 5
 
 OPEN_ACCOUNT_REMOVED = "account_removed"
+# Services Music Assistant cannot remove anything from: it only drops the song from its own library, and its
+# next sync brings it back. Apple's interface has no way to delete from a library.
+CANNOT_REMOVE = frozenset({"apple_music"})
 CHANGE_MODE = "library_mode"
 CHANGE_ACCOUNT_SYNC = "account_sync"
 SOURCE_ACCOUNT = "account"
@@ -99,6 +102,14 @@ class LibraryModes:
         with self.db.lock:
             rows = self._accounts_by_size(self.db.conn, pid)
             extra = self._extra_at_accounts(self.db.conn, pid)
+            left = {
+                row["account"]: row["songs"]
+                for row in self.db.conn.execute(
+                    """SELECT l.account, COUNT(*) AS songs FROM left_at_service l
+                       JOIN account_songs s ON s.account = l.account AND s.song_id = l.song_id
+                       GROUP BY l.account"""
+                )
+            }
             removing = {
                 row["account"]: row["songs"]
                 for row in self.db.conn.execute(
@@ -126,6 +137,9 @@ class LibraryModes:
                     # What the account holds beyond the library, and what is on its way out at Music Assistant
                     "extra": len(extra.get(row["id"], set())),
                     "removing": removing.get(row["id"], 0),
+                    # Removed in Mixtape, but the service keeps it and Music Assistant cannot delete there
+                    "left": left.get(row["id"], 0),
+                    "can_remove": row["provider"] not in CANNOT_REMOVE,
                 }
             )
         return result
@@ -140,7 +154,9 @@ class LibraryModes:
                JOIN accounts a ON a.id = ia.account
                WHERE b.present = 1 AND b.song_id IS NOT NULL AND COALESCE(a.profile_id, ?) = ?
                AND NOT EXISTS (SELECT 1 FROM pending_pushes p WHERE p.account = ia.account
-                               AND p.song_id = b.song_id AND p.action = ? AND p.tries < ?)""",
+                               AND p.song_id = b.song_id AND p.action = ? AND p.tries < ?)
+               AND NOT EXISTS (SELECT 1 FROM left_at_service l WHERE l.account = ia.account
+                               AND l.song_id = b.song_id)""",
             (self.main_profile, pid, PUSH_REMOVE, MAX_TRIES),
         ):
             if int(row["song_id"]) not in here:
@@ -452,7 +468,17 @@ class LibraryModes:
                 }
                 direction, on_removed = self._directions(conn, pid).get(account["id"], (DIRECTION_BOTH, REMOVED_REPORT))
                 here = self._in_library(conn, pid)
-                came = sorted((after - before) - here)
+                # What the profile once had and took out stays out when a service brings it back: Apple
+                # keeps what Mixtape removes, and Music Assistant's next sync returns it
+                gone = {
+                    int(row["song_id"])
+                    for row in conn.execute(
+                        """SELECT song_id FROM profile_songs WHERE profile_id = ? AND in_library = 0
+                           AND removed_at IS NOT NULL""",
+                        (pid,),
+                    )
+                }
+                came = sorted((after - before) - here - gone)
                 went = sorted((before - after) & here)
                 if direction in (DIRECTION_READ, DIRECTION_BOTH) and came:
                     self._account_brings(conn, pid, account, came, now)
@@ -642,8 +668,50 @@ class LibraryModes:
         return result
 
     def push_done(self: Library, account: str, song_id: int) -> None:
+        """A change reached the backend. A removal at a service that keeps everything is remembered there."""
         with self.db.transaction() as conn:
+            row = conn.execute(
+                """SELECT p.action, a.provider FROM pending_pushes p LEFT JOIN accounts a ON a.id = p.account
+                   WHERE p.account = ? AND p.song_id = ?""",
+                (account, song_id),
+            ).fetchone()
             conn.execute("DELETE FROM pending_pushes WHERE account = ? AND song_id = ?", (account, song_id))
+            if row is None:
+                return
+            if row["action"] == PUSH_REMOVE and row["provider"] in CANNOT_REMOVE:
+                conn.execute(
+                    "INSERT OR REPLACE INTO left_at_service (account, song_id, at) VALUES (?, ?, ?)",
+                    (account, song_id, int(self._clock())),
+                )
+            elif row["action"] == PUSH_ADD:
+                conn.execute("DELETE FROM left_at_service WHERE account = ? AND song_id = ?", (account, song_id))
+
+    def left_at_services(self: Library, profile: int | None = None) -> list[dict[str, Any]]:
+        """Songs a profile's library removed that its accounts still hold, to delete in the service's own app."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                """SELECT DISTINCT s.id, s.title, s.artists, s.album, a.id AS account, a.name, a.provider
+                   FROM left_at_service l
+                   JOIN account_songs x ON x.account = l.account AND x.song_id = l.song_id
+                   JOIN accounts a ON a.id = l.account
+                   JOIN songs s ON s.id = l.song_id
+                   WHERE COALESCE(a.profile_id, ?) = ?
+                   ORDER BY s.artist_key, s.title_key, s.id""",
+                (self.main_profile, pid),
+            ).fetchall()
+        return [
+            {
+                "song_id": row["id"],
+                "title": row["title"],
+                "artists": json.loads(row["artists"]),
+                "album": row["album"],
+                "account": row["account"],
+                "name": row["name"],
+                "provider": row["provider"],
+            }
+            for row in rows
+        ]
 
     def push_failed(self: Library, account: str, song_id: int, error: str, final: bool = False) -> None:
         """Note a failed push; a final failure (e.g. not in the service's catalog) is not tried again."""

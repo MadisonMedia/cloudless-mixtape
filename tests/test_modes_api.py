@@ -138,6 +138,39 @@ async def test_accounts_hold_no_more_than_a_library_mixtape_leads(
     assert (account["extra"], account["removing"]) == (0, 0)
 
 
+async def test_what_apple_keeps_stays_out_of_the_library(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    """Music Assistant cannot delete at Apple Music: its next sync brings a removed song back."""
+    fake_ma.answers["music/playlists/library_items"] = []
+    ws = await hass_ws_client(hass)
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="take"))["success"]
+    (account,) = (await send(hass, ws, "library_mode"))["result"]["accounts"]
+    assert account["can_remove"] is False
+
+    assert (await send(hass, ws, "library/remove", uri="library://track/2"))["success"]
+    await settle(hass)
+    assert "2" not in fake_ma.tracks
+
+    # Apple still has it, so Music Assistant takes it in again
+    fake_ma.add(owned(2, "Low"))
+    assert await manager.async_sync()
+    await settle(hass)
+    page = (await send(hass, ws, "library/list", media_type="track"))["result"]
+    assert {item["title"] for item in page["items"]} == {"Heroes"}
+    (account,) = (await send(hass, ws, "library_mode"))["result"]["accounts"]
+    assert (account["left"], account["extra"]) == (1, 0)
+    left = (await send(hass, ws, "library_mode/left"))["result"]
+    assert [song["title"] for song in left] == ["Low"]
+
+    # Put back in Mixtape, it is no longer left behind
+    song = await hass.async_add_executor_job(manager.library.song_for_uri, "library://track/2")
+    assert (await send(hass, ws, "former/restore", song_ids=[song]))["success"]
+    await settle(hass)
+    (account,) = (await send(hass, ws, "library_mode"))["result"]["accounts"]
+    assert account["left"] == 0
+
+
 async def test_sources_and_sharing(hass: HomeAssistant, manager, hass_ws_client) -> None:
     ws = await hass_ws_client(hass)
     sources = (await send(hass, ws, "sources"))["result"]

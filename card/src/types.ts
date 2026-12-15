@@ -112,8 +112,23 @@ export interface SyncAccount {
   extra?: number;
   /** Songs on their way out at Music Assistant. */
   removing?: number;
+  /** Removed in Mixtape, but the service keeps them: Music Assistant cannot delete there. */
+  left?: number;
+  /** Whether a removal reaches the service; Apple Music keeps everything. */
+  can_remove?: boolean;
   /** Whether Music Assistant takes whole albums or the tracks of playlists into the account; null if unknown. */
   imports?: { album_tracks: boolean; playlist_tracks: string[] } | null;
+}
+
+/** A song the library removed that an account still holds. */
+export interface LeftSong {
+  song_id: number;
+  title: string;
+  artists: string[];
+  album: string;
+  account: string;
+  name: string;
+  provider: string;
 }
 
 /** Who leads a profile's library, what switching would move, and its accounts. */

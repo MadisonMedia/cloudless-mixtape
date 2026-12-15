@@ -1015,6 +1015,14 @@ async def ws_library_mode_align(
     return {"queued": await manager.async_align_accounts(msg["_actor"])}
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/library_mode/left"})
+async def ws_library_mode_left(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Songs the profile removed that its accounts keep, to delete in the service's own app."""
+    return await manager.async_left_at_services(_pid(msg))
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/sources"})
 async def ws_sources(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """The order of services the profile plays from, the accounts it may use, and its own accounts' sharing."""
@@ -1520,6 +1528,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_library_mode,
         ws_library_mode_set,
         ws_library_mode_align,
+        ws_library_mode_left,
         ws_accounts_sync,
         ws_profiles,
         ws_profiles_assign,
