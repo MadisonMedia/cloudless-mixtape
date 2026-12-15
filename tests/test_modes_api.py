@@ -120,6 +120,19 @@ async def test_accounts_hold_no_more_than_a_library_mixtape_leads(
     # Only Music Assistant leads: nothing to align
     assert not (await send(hass, ws, "library_mode/align"))["success"]
 
+    def entry(kind: str, item_id: str, name: str, artists: list[str] | None = None) -> dict[str, Any]:
+        found = {"media_type": kind, "item_id": item_id, "provider": "library", "name": name,
+                 "uri": f"library://{kind}/{item_id}"}  # fmt: skip
+        return {**found, "artists": [{"name": artist} for artist in artists]} if artists is not None else found
+
+    # Heroes is on the first album; the second belongs to no song in the library
+    fake_ma.tracks["1"]["album"] = {"name": "Heroes", "item_id": "a1"}
+    fake_ma.albums.update(
+        {"a1": entry("album", "a1", "Heroes", ["David Bowie"]), "a2": entry("album", "a2", "Low", ["David Bowie"])}
+    )
+    fake_ma.artists.update({"r1": entry("artist", "r1", "David Bowie"), "r2": entry("artist", "r2", "Brian Eno")})
+    assert await manager.async_sync()
+
     assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="empty"))["success"]
     song = await hass.async_add_executor_job(manager.library.song_for_uri, "library://track/1")
     await hass.async_add_executor_job(manager.library.set_many_in_library, [song], True, Actor(manager.main_profile))
@@ -134,6 +147,8 @@ async def test_accounts_hold_no_more_than_a_library_mixtape_leads(
     assert (await send(hass, ws, "library_mode/align"))["result"] == {"queued": 1}
     await settle(hass)
     assert set(fake_ma.tracks) == {"1"}
+    # Albums and artists no song of the library belongs to go too; the album artist of a kept album stays
+    assert (set(fake_ma.albums), set(fake_ma.artists)) == ({"a1"}, {"r1"})
     (account,) = (await send(hass, ws, "library_mode"))["result"]["accounts"]
     assert (account["extra"], account["removing"]) == (0, 0)
 

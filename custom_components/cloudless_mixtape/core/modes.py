@@ -163,6 +163,39 @@ class LibraryModes:
                 found.setdefault(row["account"], set()).add(int(row["song_id"]))
         return found
 
+    def kept_names(self: Library, profile: int | None = None) -> tuple[set[str], set[str]]:
+        """The album and artist keys of a profile's library songs: what the backend's catalog should keep."""
+        pid = self._pid(profile)
+        with self.db.lock:
+            conn = self.db.conn
+            albums = {
+                row[0]
+                for row in conn.execute(
+                    """SELECT DISTINCT s.album_key FROM songs s JOIN profile_songs ps ON ps.song_id = s.id
+                       WHERE ps.profile_id = ? AND ps.in_library = 1 AND s.album_key != ''""",
+                    (pid,),
+                )
+            }
+            artists = {
+                row[0]
+                for row in conn.execute(
+                    """SELECT DISTINCT a.artist_key FROM artists a JOIN song_artists sa ON sa.artist_id = a.id
+                       JOIN profile_songs ps ON ps.song_id = sa.song_id WHERE ps.profile_id = ? AND ps.in_library = 1""",
+                    (pid,),
+                )
+            }
+        return albums, artists
+
+    def aligns_backend(self: Library, profile: int | None = None) -> bool:
+        """Whether aligning reaches Music Assistant's catalog: the main profile's Mixtape-led library, compared
+        with at least one account both ways or mirrored. Music Assistant's library is the main account's."""
+        pid = self._pid(profile)
+        if pid != self.main_profile or self.library_mode(pid) != MODE_MIXTAPE:
+            return False
+        with self.db.lock:
+            directions = self._directions(self.db.conn, pid)
+        return any(direction != DIRECTION_READ for direction, _removed in directions.values())
+
     def align_accounts(self: Library, profile: int | None = None) -> int:
         """Make the accounts of a Mixtape-led library hold no more than the library: queue the removal of the rest.
 

@@ -98,6 +98,7 @@ class FakeMusicAssistant:
         self.queue_items: dict[str, list[dict[str, Any]]] = {}
         self.answers: dict[str, Any] = {}  # canned results for other commands
         self.albums: dict[str, dict[str, Any]] = {}  # library albums by item id
+        self.artists: dict[str, dict[str, Any]] = {}  # library artists by item id
         self.tokens: list[dict[str, Any]] = []  # what auth/tokens answers
         self.users: list[dict[str, Any]] = [{"user_id": "admin1", "username": "matt", "role": "admin"}]
         self.sleep: dict[str, float] = {}
@@ -321,6 +322,13 @@ class FakeClient:
         if command == "player_queues/autoplay":
             server.queues[args["queue_id"]]["autoplay_enabled"] = args["autoplay_enabled"]
             return None
+        if command == "music/library/remove_item" and args.get("media_type") in ("album", "artist"):
+            catalog = server.albums if args["media_type"] == "album" else server.artists
+            catalog.pop(str(args["library_item_id"]), None)
+            return None
+        if command == "music/artists/library_items" and command not in server.answers:
+            items = list(server.artists.values())
+            return items[args["offset"] : args["offset"] + args["limit"]]
         if command == "music/library/remove_item":
             track = server.tracks.pop(str(args["library_item_id"]), None)
             if track is not None:

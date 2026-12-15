@@ -77,6 +77,7 @@ from .core.models import (
     QueueInfo,
 )
 from .core.modes import MODE_MA, MODE_MIXTAPE, PUSH_ADD
+from .core.normalize import album_key, artist_key
 from .core.plays import PlayTracker
 from .core.radio import (
     RADIO_LIMIT,
@@ -2116,8 +2117,55 @@ class MixtapeManager:
             raise MixtapeError("invalid", str(err)) from err
         if queued:
             self._background(self._async_flush_all_pushes())
+        if await self.hass.async_add_executor_job(self.library.aligns_backend, actor.profile_id):
+            self._background(self._async_align_catalog(actor.profile_id))
         async_dispatcher_send(self.hass, self.signal)
         return queued
+
+    async def _async_align_catalog(self, profile: int | None) -> None:
+        """Take out at Music Assistant the albums and artists no song of the library belongs to.
+
+        Album artists of kept albums stay: removing an artist takes its albums along at Music Assistant.
+        What the service really holds comes back with Music Assistant's next sync.
+        """
+        backend = self.backend
+        if backend is None:
+            return
+        albums_kept, artists_kept = await self.hass.async_add_executor_job(self.library.kept_names, profile)
+        drop_albums: list[str] = []
+        drop_artists: list[str] = []
+        try:
+            async for page in backend.library_albums():
+                for album in page:
+                    if album_key(album.title) in albums_kept:
+                        artists_kept.update(artist_key([name]) for name in album.artists)
+                    else:
+                        drop_albums.append(album.item_id)
+            offset = 0
+            while True:
+                page = await backend.browse("artist", search=None, favorite=None, limit=500, offset=offset)
+                drop_artists.extend(entry.item_id for entry in page if artist_key([entry.title]) not in artists_kept)
+                if len(page) < 500:
+                    break
+                offset += 500
+        except BackendError as err:
+            _LOGGER.warning("Could not read Music Assistant's albums and artists to align them: %s", err)
+            return
+        removed = 0
+        for media_type, items in (("album", drop_albums), ("artist", drop_artists)):
+            for item_id in items:
+                if self._stopping:
+                    return
+                try:
+                    await backend.remove_from_library(media_type, item_id)
+                    removed += 1
+                except BackendError as err:
+                    _LOGGER.debug("Music Assistant kept %s %s: %s", media_type, item_id, err)
+        _LOGGER.info(
+            "Aligned Music Assistant: %s of %s albums and artists without a song in the library removed",
+            removed,
+            len(drop_albums) + len(drop_artists),
+        )
 
     async def async_left_at_services(self, profile: int | None = None) -> list[dict[str, Any]]:
         return await self.hass.async_add_executor_job(self.library.left_at_services, profile)

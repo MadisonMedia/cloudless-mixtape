@@ -95,7 +95,7 @@ export class MixtapeAlign extends LitElement {
 
   override willUpdate(): void {
     const state = this._state;
-    this.hidden = !state || state.mode !== "mixtape" || (!this._extra(state) && !this._removing(state) && !this._leftCount(state) && !(this.warnings && this._warned(state).length));
+    this.hidden = !state || state.mode !== "mixtape" || (!this._extra(state) && !this._removing(state) && !this._leftCount(state) && !(this.warnings && state.accounts.some(changeable)));
   }
 
   private _extra(state: LibraryModeState): number {
@@ -125,11 +125,11 @@ export class MixtapeAlign extends LitElement {
     const where = accounts.map((account) => account.name || serviceName(t, account.provider)).join(", ");
     return html`
       ${this.warnings ? this._warned(state).map((account) => this._renderWarning(t, account)) : nothing}
-      ${extra > 0
-        ? html`<p>${extra === 1 ? t("al_extra_one", { where }) : t("al_extra", { n: n(extra), where })}</p>
+      ${extra > 0 || (this.warnings && state.accounts.some(changeable))
+        ? html`<p>${extra === 0 ? t("al_none") : extra === 1 ? t("al_extra_one", { where }) : t("al_extra", { n: n(extra), where })}</p>
             <p class="sub">${t("al_hint")}</p>
             ${this._asking
-              ? html`<p class="warn">${icon("alert")}<span>${t("al_confirm", { n: n(extra) })}</span></p>
+              ? html`<p class="warn">${icon("alert")}<span>${extra ? t("al_confirm", { n: n(extra) }) : t("al_confirm_catalog")}</span></p>
                   <div class="chips">
                     <button class="pill danger" ?disabled=${this._busy} @click=${this._align}>${icon("trash")}<span>${t("al_remove")}</span></button>
                     <button class="pill quiet" @click=${() => (this._asking = false)}>${t("cancel")}</button>
@@ -194,7 +194,7 @@ export class MixtapeAlign extends LitElement {
     try {
       const result = await this.hass.callWS<{ queued: number }>({ type: "cloudless_mixtape/library_mode/align" });
       this._asking = false;
-      this._toast(t("al_started", { n: result.queued.toLocaleString(this.hass.language) }));
+      this._toast(result.queued ? t("al_started", { n: result.queued.toLocaleString(this.hass.language) }) : t("al_started_catalog"));
       this.dispatchEvent(new CustomEvent("mx-aligned", { bubbles: true, composed: true }));
       if (!this.state) await this.reload();
     } catch (err: any) {
