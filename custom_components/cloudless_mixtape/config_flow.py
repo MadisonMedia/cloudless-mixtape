@@ -85,6 +85,24 @@ class MixtapeConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm", data_schema=vol.Schema({vol.Required(CONF_TOKEN): _TOKEN}), errors=errors
         )
 
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Point Mixtape at another address of the same Music Assistant, e.g. after a move to another app."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            url, token = user_input[CONF_URL].strip().rstrip("/"), user_input[CONF_TOKEN].strip()
+            info, error = await self._async_try(url, token)
+            if info is not None:
+                await self.async_set_unique_id(str(info["server_id"]))
+                self._abort_if_unique_id_mismatch(reason="wrong_server")
+                return self.async_update_reload_and_abort(entry, data_updates={CONF_URL: url, CONF_TOKEN: token})
+            errors["base"] = error or "cannot_connect"
+        schema = vol.Schema({vol.Required(CONF_URL): _URL, vol.Required(CONF_TOKEN): _TOKEN})
+        suggested = user_input or {CONF_URL: entry.data[CONF_URL], CONF_TOKEN: entry.data[CONF_TOKEN]}
+        return self.async_show_form(
+            step_id="reconfigure", data_schema=self.add_suggested_values_to_schema(schema, suggested), errors=errors
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:

@@ -70,6 +70,37 @@ async def test_reauth(hass: HomeAssistant, fake_ma: FakeMusicAssistant) -> None:
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def test_reconfigure(hass: HomeAssistant, fake_ma: FakeMusicAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="server-1", data={"url": "http://old:8094", "token": TOKEN})
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["step_id"] == "reconfigure"
+    fake_ma.reachable = False
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"url": "http://new:8094", "token": TOKEN}
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+    fake_ma.reachable = True
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"url": "http://new:8094/", "token": TOKEN}
+    )
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
+    assert entry.data == {"url": "http://new:8094", "token": TOKEN}
+    await settle(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_reconfigure_refuses_another_server(hass: HomeAssistant, fake_ma: FakeMusicAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="server-2", data={"url": "http://old:8094", "token": TOKEN})
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"url": "http://new:8094", "token": TOKEN}
+    )
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "wrong_server"
+    assert entry.data["url"] == "http://old:8094"
+
+
 async def test_options(hass: HomeAssistant, entry: MockConfigEntry, fake_ma: FakeMusicAssistant) -> None:
     assert await hass.config_entries.async_setup(entry.entry_id)
     await settle(hass)

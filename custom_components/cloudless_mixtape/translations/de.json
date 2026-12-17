@@ -19,6 +19,14 @@
         "data": {
           "token": "Token"
         }
+      },
+      "reconfigure": {
+        "title": "Adresse ändern",
+        "description": "Für den Fall, dass Music Assistant umgezogen ist, etwa in eine andere App. Es muss derselbe Music-Assistant-Server sein.",
+        "data": {
+          "url": "Adresse von Music Assistant",
+          "token": "Token"
+        }
       }
     },
     "error": {
@@ -27,7 +35,9 @@
     },
     "abort": {
       "already_configured": "Mixtape ist mit diesem Music Assistant schon verbunden.",
-      "reauth_successful": "Neu angemeldet."
+      "reauth_successful": "Neu angemeldet.",
+      "wrong_server": "Das ist ein anderer Music-Assistant-Server. Richte Mixtape dafür neu ein.",
+      "reconfigure_successful": "Adresse geändert."
     }
   },
   "options": {
