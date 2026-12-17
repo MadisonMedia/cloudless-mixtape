@@ -49,6 +49,12 @@ export interface MixtapeApp {
   pending?: number;
   /** Grows when data the phone kept turned out outdated: the open view loads anew. */
   fresh?: number;
+  /** Minutes of music the phone keeps ahead to play alone without a network (the Puffer). */
+  buffer_minutes?: number;
+  /** Minutes of music in the phone's Vorrat right now; only while it plays alone. */
+  stored_minutes?: number;
+  /** Change the Puffer; the app keeps it. Missing in app versions without local playback. */
+  set_buffer_minutes?(minutes: number): Promise<void>;
 }
 
 export interface Hass {

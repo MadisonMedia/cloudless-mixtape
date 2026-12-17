@@ -24,7 +24,7 @@ import "./stats";
 import "./tags";
 import "./unavailable";
 import type { UnavailableDetail } from "./unavailable";
-import type { AutoExport, CardConfig, Grouping, Hass, LibraryMode, LibraryModeState, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnavailablePage } from "./types";
+import type { AutoExport, CardConfig, Grouping, Hass, LibraryMode, LibraryModeState, MixtapeApp, ProfileInfo, ProfileUser, RatingSettings, Snapshot, UnavailablePage } from "./types";
 
 /** The pages of the settings, in the order of the overview. */
 const PAGES = [
@@ -118,6 +118,8 @@ export class MixtapeSettings extends LitElement {
   @state() private _copySource: number | null = null;
   @state() private _deleting: ProfileInfo | null = null;
   @state() private _signingOut = false;
+  /** The Puffer as typed, until it is saved. */
+  @state() private _buffer?: string;
   /** The grouping just chosen, shown until the snapshot reports it. */
   @state() private _grouping: Grouping | null = null;
   /** Which folding parts of a page are open. */
@@ -886,6 +888,7 @@ export class MixtapeSettings extends LitElement {
       <div class="row"><span>${t("app_signed_in")}</span><span>${app.user ?? "?"}</span></div>
       <div class="row"><span>${t("app_server")}</span><span>${app.ha_url.replace(/^https?:\/\//, "")}</span></div>
       <div class="row"><span>${t("app_device")}</span><span>${app.device_name}</span></div>
+      ${app.set_buffer_minutes ? this._renderBuffer(t, app) : nothing}
       <cloudless-mixtape-fold
         .open=${this._signingOut}
         .content=${() => html`<div class="group-inner">
@@ -898,6 +901,34 @@ export class MixtapeSettings extends LitElement {
       ></cloudless-mixtape-fold>
       ${this._signingOut ? nothing : html`<div class="chips"><button class="pill quiet" @click=${() => (this._signingOut = true)}>${t("app_sign_out")}</button></div>`}
     </div>`;
+  }
+
+  /** The Puffer: how many minutes of music the phone keeps ahead when it plays alone. */
+  private _renderBuffer(t: Translate, app: MixtapeApp) {
+    const save = () => {
+      const minutes = Math.round(Number(this._buffer));
+      this._buffer = undefined;
+      if (Number.isFinite(minutes) && minutes >= 1 && minutes !== app.buffer_minutes) {
+        void app.set_buffer_minutes?.(minutes);
+      }
+    };
+    const stored = app.stored_minutes;
+    return html`<div class="row">
+        <span>${t("app_buffer")}</span>
+        <input
+          type="number"
+          min="1"
+          inputmode="numeric"
+          aria-label=${t("app_buffer")}
+          .value=${String(this._buffer ?? app.buffer_minutes ?? 30)}
+          @input=${(event: Event) => (this._buffer = (event.target as HTMLInputElement).value)}
+          @change=${save}
+          @keydown=${(event: KeyboardEvent) => event.key === "Enter" && save()}
+        />
+      </div>
+      <p class="sub">
+        ${t("app_buffer_hint")}${stored ? html` ${t("app_buffer_stored", { n: Math.round(stored) })}` : nothing}
+      </p>`;
   }
 
   private _signOut = async () => {
