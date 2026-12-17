@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from homeassistant.config_entries import SOURCE_USER
+from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.cloudless_mixtape.const import CONF_SYNC_INTERVAL, DOMAIN
@@ -87,6 +88,23 @@ async def test_reconfigure(hass: HomeAssistant, fake_ma: FakeMusicAssistant) -> 
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
     assert entry.data == {"url": "http://new:8094", "token": TOKEN}
     await settle(hass)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_reconfigure_while_loaded_reloads_once(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_ma: FakeMusicAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"url": "http://new:8094", "token": TOKEN}
+    )
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
+    await settle(hass)
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data["url"] == "http://new:8094"
+    assert "update listener" not in caplog.text
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 

@@ -46,6 +46,12 @@ class MixtapeConfigFlow(ConfigFlow, domain=DOMAIN):
             await client.disconnect()
         return info, None
 
+    def _async_update_entry(self, entry: ConfigEntry, data_updates: dict[str, Any]) -> ConfigFlowResult:
+        # A loaded entry reloads itself through its update listener; one that failed to set up has none.
+        if entry.update_listeners:
+            return self.async_update_and_abort(entry, data_updates=data_updates)
+        return self.async_update_reload_and_abort(entry, data_updates=data_updates)
+
     def _suggested_url(self) -> str:
         """The address the official Music Assistant integration uses, if it is set up."""
         for entry in self.hass.config_entries.async_entries("music_assistant"):
@@ -79,7 +85,7 @@ class MixtapeConfigFlow(ConfigFlow, domain=DOMAIN):
             token = user_input[CONF_TOKEN].strip()
             info, error = await self._async_try(entry.data[CONF_URL], token)
             if info is not None:
-                return self.async_update_reload_and_abort(entry, data_updates={CONF_TOKEN: token})
+                return self._async_update_entry(entry, {CONF_TOKEN: token})
             errors["base"] = error or "cannot_connect"
         return self.async_show_form(
             step_id="reauth_confirm", data_schema=vol.Schema({vol.Required(CONF_TOKEN): _TOKEN}), errors=errors
@@ -95,7 +101,7 @@ class MixtapeConfigFlow(ConfigFlow, domain=DOMAIN):
             if info is not None:
                 await self.async_set_unique_id(str(info["server_id"]))
                 self._abort_if_unique_id_mismatch(reason="wrong_server")
-                return self.async_update_reload_and_abort(entry, data_updates={CONF_URL: url, CONF_TOKEN: token})
+                return self._async_update_entry(entry, {CONF_URL: url, CONF_TOKEN: token})
             errors["base"] = error or "cannot_connect"
         schema = vol.Schema({vol.Required(CONF_URL): _URL, vol.Required(CONF_TOKEN): _TOKEN})
         suggested = user_input or {CONF_URL: entry.data[CONF_URL], CONF_TOKEN: entry.data[CONF_TOKEN]}
