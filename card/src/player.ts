@@ -422,7 +422,11 @@ export class MixtapePlayer extends LitElement {
       sendspin_id: app.sendspin_id,
     }).then(
       (found) => (this._appEntity = found?.entity_id ?? null),
-      (err) => console.warn("Mixtape: the phone's player is not known", err),
+      (err) => {
+        // e.g. without a connection: ask again with the next look
+        this._appKey = "";
+        console.warn("Mixtape: the phone's player is not known", err);
+      },
     );
   }
 
