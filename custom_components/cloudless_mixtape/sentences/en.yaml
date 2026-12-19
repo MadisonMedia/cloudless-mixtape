@@ -18,6 +18,14 @@ intents:
           - "play my mix {preset} [<where>]"
           - "(start|play) [the] rotation [<where>]"
           - "(start|play) my mix [<where>]"
+  CloudlessMixtapePlayTag:
+    data:
+      - sentences:
+          - "play [the] tag {tag} in order [<where>]"
+        slots:
+          order: "list"
+      - sentences:
+          - "play [the] tag {tag} [<where>]"
   CloudlessMixtapeAdjustRotation:
     data:
       - sentences:
@@ -39,6 +47,8 @@ lists:
       from: 0
       to: 5
   preset:
+    wildcard: true
+  tag:
     wildcard: true
 expansion_rules:
   where: "in [the] {area}"

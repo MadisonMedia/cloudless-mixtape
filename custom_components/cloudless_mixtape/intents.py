@@ -25,6 +25,7 @@ INTENT_FAVORITE = "CloudlessMixtapeFavorite"
 INTENT_START = "CloudlessMixtapeStartRotation"
 INTENT_ADJUST = "CloudlessMixtapeAdjustRotation"
 INTENT_STOP = "CloudlessMixtapeStopRotation"
+INTENT_PLAY_TAG = "CloudlessMixtapePlayTag"
 
 SENTENCES = Path(__file__).parent / "sentences"
 SENTENCE_FILE = "cloudless_mixtape.yaml"
@@ -43,6 +44,8 @@ _TEXTS = {
         "started": "Rotation läuft.",
         "started_preset": "Dein Mix {preset} läuft.",
         "unknown_preset": "Diesen Mix kenne ich nicht.",
+        "tag_playing": "Der Tag {tag} läuft.",
+        "unknown_tag": "Diesen Tag kenne ich nicht.",
         "not_running": "Rotation läuft dort gerade nicht.",
         "newer": "Es kommen mehr neue Songs.",
         "older": "Es kommen mehr ältere Songs.",
@@ -60,6 +63,8 @@ _TEXTS = {
         "started": "Rotation is running.",
         "started_preset": "Your mix {preset} is playing.",
         "unknown_preset": "I do not know this mix.",
+        "tag_playing": "The tag {tag} is playing.",
+        "unknown_tag": "I do not know this tag.",
         "not_running": "Rotation is not running there right now.",
         "newer": "More new songs are coming up.",
         "older": "More older songs are coming up.",
@@ -91,7 +96,7 @@ class _MixtapeIntent(intent.IntentHandler):
             actor = await _actor(intent_obj, manager, queue_id)
             speech = await self.async_act(intent_obj, manager, queue_id, slots, actor)
         except MixtapeError as err:
-            known = err.key if err.key in ("no_song", "unknown_preset") else "failed"
+            known = err.key if err.key in ("no_song", "unknown_preset", "unknown_tag") else "failed"
             raise intent.IntentHandleError(_text(intent_obj, known)) from err
         response = intent_obj.create_response()
         response.async_set_speech(speech)
@@ -145,6 +150,22 @@ class StartRotationIntent(_MixtapeIntent):
             raise MixtapeError("unknown_preset")
         await manager.async_start_rotation(queue_id, preset["id"], profile=actor.profile_id)
         return _text(intent_obj, "started_preset", preset=preset["name"])
+
+
+class PlayTagIntent(_MixtapeIntent):
+    intent_type = INTENT_PLAY_TAG
+    description = "Play the songs of a tag, shuffled or in the order of its list"
+    slot_schema: ClassVar[dict[Any, Any]] = {
+        vol.Required("tag"): cv.string,
+        vol.Optional("order"): cv.string,
+        vol.Optional("area"): cv.string,
+    }
+
+    async def async_act(self, intent_obj, manager, queue_id, slots, actor) -> str:
+        wanted = (slots.get("tag", {}).get("value") or "").strip()
+        shuffle = slots.get("order", {}).get("value") != "list"
+        tag = await manager.async_play_tag(queue_id, wanted, shuffle, profile=actor.profile_id)
+        return _text(intent_obj, "tag_playing", tag=tag["name"])
 
 
 class AdjustRotationIntent(_MixtapeIntent):
@@ -242,6 +263,7 @@ def async_register_intents(hass: HomeAssistant) -> None:
         RateIntent(),
         FavoriteIntent(),
         StartRotationIntent(),
+        PlayTagIntent(),
         AdjustRotationIntent(),
         StopRotationIntent(),
     ):

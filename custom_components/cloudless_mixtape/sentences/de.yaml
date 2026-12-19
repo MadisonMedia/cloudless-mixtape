@@ -19,6 +19,15 @@ intents:
           - "(spiel|spiele) [meinen] mix {preset} [<wo>]"
           - "(starte|spiel|spiele) [die] rotation [<wo>]"
           - "(starte|spiel|spiele) meinen mix [<wo>]"
+  CloudlessMixtapePlayTag:
+    data:
+      - sentences:
+          - "(spiel|spiele) [den] tag {tag} der reihe nach [<wo>]"
+          - "(spiel|spiele) [den] tag {tag} in der reihenfolge der liste [<wo>]"
+        slots:
+          order: "list"
+      - sentences:
+          - "(spiel|spiele) [den] tag {tag} [<wo>]"
   CloudlessMixtapeAdjustRotation:
     data:
       - sentences:
@@ -40,6 +49,8 @@ lists:
       from: 0
       to: 5
   preset:
+    wildcard: true
+  tag:
     wildcard: true
 expansion_rules:
   wo: "(im|in der|in dem|auf dem|auf der) {area}"

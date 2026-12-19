@@ -179,6 +179,24 @@
           "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
         }
       }
+    },
+    "play_tag": {
+      "name": "Tag abspielen",
+      "description": "Spielt die Songs eines Tags sofort ab, zufällig oder in der Reihenfolge seiner Liste. Gewichtet nach Bewertung geht es über einen Mix mit diesem Tag.",
+      "fields": {
+        "tag": {
+          "name": "Tag",
+          "description": "Name oder ID des Tags, zum Beispiel Party."
+        },
+        "shuffle": {
+          "name": "Zufällig",
+          "description": "An: zufällige Reihenfolge. Aus: in der Reihenfolge der Liste des Tags."
+        },
+        "profile": {
+          "name": "Profil",
+          "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
+        }
+      }
     }
   },
   "selector": {

@@ -32,7 +32,10 @@ SERVICE_SET_ROTATION = "set_rotation"
 SERVICE_ADJUST_ROTATION = "adjust_rotation"
 SERVICE_SYNC = "sync"
 SERVICE_EXPORT = "export"
+SERVICE_PLAY_TAG = "play_tag"
 ATTR_FORMAT = "format"
+ATTR_TAG = "tag"
+ATTR_SHUFFLE = "shuffle"
 
 ADJUST_STEP = 0.5
 
@@ -187,6 +190,17 @@ def async_register_services(hass: HomeAssistant) -> None:
         for queue_id in _require_queues(manager, call):
             await manager.async_stop_rotation(queue_id)
 
+    async def play_tag(call: ServiceCall) -> None:
+        manager = _manager(hass)
+        try:
+            for queue_id in _require_queues(manager, call):
+                actor = await _actor(hass, manager, call, queue_id)
+                await manager.async_play_tag(
+                    queue_id, call.data[ATTR_TAG], call.data[ATTR_SHUFFLE], profile=actor.profile_id
+                )
+        except MixtapeError as err:
+            raise _error(err) from err
+
     async def sync(call: ServiceCall) -> None:
         await _manager(hass).async_sync()
 
@@ -239,6 +253,18 @@ def async_register_services(hass: HomeAssistant) -> None:
         entity_schema({vol.Required(ATTR_DIRECTION): vol.In(["newer", "older"])}),
     )
     hass.services.async_register(DOMAIN, SERVICE_STOP_ROTATION, stop_rotation, entity_schema({}))
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PLAY_TAG,
+        play_tag,
+        entity_schema(
+            {
+                vol.Required(ATTR_TAG): vol.Any(cv.positive_int, cv.string),
+                vol.Optional(ATTR_SHUFFLE, default=True): cv.boolean,
+                **_PROFILE,
+            }
+        ),
+    )
     hass.services.async_register(DOMAIN, SERVICE_SYNC, sync, vol.Schema({}))
     hass.services.async_register(
         DOMAIN,

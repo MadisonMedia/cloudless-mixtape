@@ -133,3 +133,24 @@ export:
       example: "Matt"
       selector:
         text:
+
+play_tag:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+  fields:
+    tag:
+      required: true
+      example: "Party"
+      selector:
+        text:
+    shuffle:
+      default: true
+      selector:
+        boolean:
+    profile:
+      advanced: true
+      example: "Matt"
+      selector:
+        text:

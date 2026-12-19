@@ -61,6 +61,14 @@ async def say(hass: HomeAssistant, intent_type: str, language: str = "de", **slo
         ("de", "dieses lied gefällt mir", "CloudlessMixtapeFavorite", {}),
         ("de", "spiel meinen mix neu und gut", "CloudlessMixtapeStartRotation", {"preset": "neu und gut"}),
         ("de", "starte die rotation im bad", "CloudlessMixtapeStartRotation", {"area": "bath"}),
+        ("de", "spiel den tag party", "CloudlessMixtapePlayTag", {"tag": "party"}),
+        (
+            "de",
+            "spiele tag gute laune der reihe nach in der küche",
+            "CloudlessMixtapePlayTag",
+            {"tag": "gute laune", "order": "list", "area": "kitchen"},
+        ),
+        ("en", "play the tag party in order", "CloudlessMixtapePlayTag", {"tag": "party", "order": "list"}),
         ("de", "mehr neue songs", "CloudlessMixtapeAdjustRotation", {"direction": "newer"}),
         ("de", "mehr ältere lieder", "CloudlessMixtapeAdjustRotation", {"direction": "older"}),
         ("de", "beende die rotation", "CloudlessMixtapeStopRotation", {}),
@@ -120,6 +128,29 @@ async def test_rotation_by_voice(hass: HomeAssistant, manager) -> None:
     bath = ar.async_get(hass).async_get_area_by_name("Bath").id
     assert await say(hass, "CloudlessMixtapeStartRotation", area=bath) == "Rotation läuft."
     assert manager.engine.session("bath") is not None
+
+
+async def test_a_tag_by_voice_and_by_action(hass: HomeAssistant, manager, fake_ma: FakeMusicAssistant) -> None:
+    tag = await manager.async_save_tag("Gute Laune", "pink")
+    songs = ["library://track/5", "library://track/3", "library://track/4"]
+    await manager.async_set_tags(songs, [], [tag["id"]], [])
+    await settle(hass)
+
+    # In the order of the tag's list (by title), at once
+    assert await say(hass, "CloudlessMixtapePlayTag", tag="gute laune", order="list") == "Der Tag Gute Laune läuft."
+    in_order = [item["media_item"]["uri"] for item in fake_ma.queue_items["kitchen"]]
+    assert in_order == ["library://track/3", "library://track/4", "library://track/5"]
+
+    # As an action, shuffled by default: the same songs
+    await hass.services.async_call(
+        DOMAIN, "play_tag", {"entity_id": "media_player.bath", "tag": "GUTE LAUNE"}, blocking=True
+    )
+    await settle(hass)
+    assert sorted(item["media_item"]["uri"] for item in fake_ma.queue_items["bath"]) == sorted(songs)
+
+    with pytest.raises(intent.IntentHandleError, match="Tag kenne ich nicht"):
+        kitchen = ar.async_get(hass).async_get_area_by_name("Kitchen").id
+        await say(hass, "CloudlessMixtapePlayTag", tag="gibt es nicht", area=kitchen)
 
 
 async def test_two_players_playing_need_a_room(hass: HomeAssistant, manager, fake_ma: FakeMusicAssistant) -> None:

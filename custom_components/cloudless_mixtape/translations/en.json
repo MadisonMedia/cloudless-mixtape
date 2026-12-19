@@ -179,6 +179,24 @@
           "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
         }
       }
+    },
+    "play_tag": {
+      "name": "Play tag",
+      "description": "Plays the songs of a tag at once, shuffled or in the order of its list. For a mix weighted by rating, use a mix with this tag.",
+      "fields": {
+        "tag": {
+          "name": "Tag",
+          "description": "Name or ID of the tag, for example Party."
+        },
+        "shuffle": {
+          "name": "Shuffle",
+          "description": "On: random order. Off: in the order of the tag's list."
+        },
+        "profile": {
+          "name": "Profile",
+          "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
+        }
+      }
     }
   },
   "selector": {

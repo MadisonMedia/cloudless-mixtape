@@ -3559,6 +3559,24 @@ class MixtapeManager:
     def tags_of(self, profile: int) -> list[dict[str, Any]]:
         return self.profile_tags.get(profile, [])
 
+    def find_tag(self, wanted: str | int, profile: int | None = None) -> dict[str, Any] | None:
+        """A tag a profile can use, by id or by name; case and punctuation do not matter."""
+        tags = self.tags_of(profile or self.main_profile)
+        if isinstance(wanted, int) or str(wanted).strip().isdigit():
+            return next((tag for tag in tags if tag["id"] == int(wanted)), None)
+        spoken = _plain_name(str(wanted))
+        return next((tag for tag in tags if _plain_name(tag["name"]) == spoken), None)
+
+    async def async_play_tag(
+        self, queue_id: str, wanted: str | int, shuffle: bool = True, profile: int | None = None
+    ) -> dict[str, Any]:
+        """Play the songs of a tag at once: in random order, or in the order of its list."""
+        tag = self.find_tag(wanted, profile)
+        if tag is None:
+            raise MixtapeError("unknown_tag", str(wanted))
+        await self.async_queue_add(queue_id, [own_uri("tag", str(tag["id"]))], "play", profile=profile, shuffle=shuffle)
+        return tag
+
     async def async_rating_mode_changes(self, mode: str, threshold: int, profile: int | None = None) -> int:
         return await self.hass.async_add_executor_job(self.library.rating_mode_changes, mode, threshold, profile)
 
@@ -3803,6 +3821,11 @@ async def _soft[T](action: Coroutine[Any, Any, T], fallback: T) -> T:
     except (BackendError, TimeoutError) as err:
         _LOGGER.debug("No answer for More like this: %s", err)
         return fallback
+
+
+def _plain_name(text: str) -> str:
+    """A name as it may be spoken or typed: lower case, words only."""
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in text.casefold()).split())
 
 
 def stars_to_rating(stars: float) -> int | None:

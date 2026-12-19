@@ -4073,10 +4073,13 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         once, for reports that may come again. Returns whether it was noted.
         """
         with self.db.transaction() as conn:
-            if once and conn.execute(
-                "SELECT 1 FROM plays WHERE song_id = ? AND played_at = ? AND player = ?",
-                (song_id, int(played_at), player),
-            ).fetchone():
+            if (
+                once
+                and conn.execute(
+                    "SELECT 1 FROM plays WHERE song_id = ? AND played_at = ? AND player = ?",
+                    (song_id, int(played_at), player),
+                ).fetchone()
+            ):
                 return False
             conn.execute(
                 """INSERT INTO plays (song_id, played_at, player, seconds, completed, origin, profile_id, uri)
