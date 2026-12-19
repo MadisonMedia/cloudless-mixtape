@@ -5,13 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import CONF_URL
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.cloudless_mixtape import backup
 from custom_components.cloudless_mixtape.const import DOMAIN
 
-from .conftest import FakeMusicAssistant, ma_track, settle
+from .conftest import SERVER_ID, FakeMusicAssistant, ma_track, settle
 
 SENSOR = "sensor.cloudless_mixtape_library"
 
@@ -157,3 +158,28 @@ async def test_backup_writes_the_database_out(
     wal = db_path.with_name(db_path.name + "-wal")
     assert await hass.async_add_executor_job(lambda: not wal.exists() or wal.stat().st_size == 0)
     await backup.async_post_backup(hass)
+
+
+async def test_follows_the_address_of_home_assistants_music_assistant(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_ma: FakeMusicAssistant
+) -> None:
+    # The official integration already knows a newer address of the same server: taken at setup
+    official = MockConfigEntry(domain="music_assistant", unique_id=SERVER_ID, data={CONF_URL: "http://ma-new:8095"})
+    official.add_to_hass(hass)
+    other = MockConfigEntry(domain="music_assistant", unique_id="another-server", data={CONF_URL: "http://elsewhere"})
+    other.add_to_hass(hass)
+    await start(hass, entry)
+    assert entry.data[CONF_URL] == "http://ma-new:8095"
+    assert entry.state is ConfigEntryState.LOADED
+
+    # It moves while Mixtape runs: Mixtape follows and reloads
+    hass.config_entries.async_update_entry(official, data={CONF_URL: "http://ma-moved:8094/"})
+    await settle(hass)
+    assert entry.data[CONF_URL] == "http://ma-moved:8094"
+    assert entry.state is ConfigEntryState.LOADED
+    assert hass.states.get(SENSOR).attributes["connected"] is True
+
+    # Another server's address changes nothing
+    hass.config_entries.async_update_entry(other, data={CONF_URL: "http://elsewhere-2"})
+    await settle(hass)
+    assert entry.data[CONF_URL] == "http://ma-moved:8094"

@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+import logging
+
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    SOURCE_IGNORE,
+    ConfigEntry,
+    ConfigEntryChange,
+)
+from homeassistant.const import CONF_URL, Platform
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.typing import ConfigType
 
 from .const import CONF_SIDEBAR, CONF_VOICE_COMMANDS, DOMAIN
@@ -15,7 +23,10 @@ from .manager import MixtapeManager
 from .services import async_register_services
 from .websocket_api import async_register_websocket
 
+_LOGGER = logging.getLogger(__name__)
+
 PLATFORMS = [Platform.SENSOR]
+MA_DOMAIN = "music_assistant"
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type MixtapeConfigEntry = ConfigEntry[MixtapeManager]
@@ -32,6 +43,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: MixtapeConfigEntry) -> bool:
     """Open the database and start talking to Music Assistant."""
+    for ma_entry in hass.config_entries.async_entries(MA_DOMAIN):
+        _follow_music_assistant(hass, entry, ma_entry)
+
+    @callback
+    def _ma_entry_changed(change: ConfigEntryChange, ma_entry: ConfigEntry) -> None:
+        if change in (ConfigEntryChange.ADDED, ConfigEntryChange.UPDATED):
+            _follow_music_assistant(hass, entry, ma_entry)
+
+    entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _ma_entry_changed))
     manager = MixtapeManager(hass, entry)
     await manager.async_start()
     entry.runtime_data = manager
@@ -58,3 +78,26 @@ async def async_remove_entry(hass: HomeAssistant, entry: MixtapeConfigEntry) -> 
 
 async def _async_options_updated(hass: HomeAssistant, entry: MixtapeConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+@callback
+def _follow_music_assistant(hass: HomeAssistant, entry: MixtapeConfigEntry, ma_entry: ConfigEntry) -> None:
+    """Take the address of Home Assistant's own Music Assistant integration when it means the same server.
+
+    Both name the server by its id. When Music Assistant moves, for example between the official
+    app and another one, Mixtape follows without being set up again. A changed address reloads
+    Mixtape through its update listener.
+    """
+    if (
+        ma_entry.domain != MA_DOMAIN
+        or ma_entry.source == SOURCE_IGNORE
+        or ma_entry.disabled_by is not None
+        or not entry.unique_id
+        or ma_entry.unique_id != entry.unique_id
+    ):
+        return
+    url = str(ma_entry.data.get(CONF_URL) or "").strip().rstrip("/")
+    if not url or url == entry.data.get(CONF_URL):
+        return
+    _LOGGER.info("Music Assistant moved to %s; Mixtape follows", url)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_URL: url})
