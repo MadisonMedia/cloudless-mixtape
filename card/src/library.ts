@@ -41,6 +41,46 @@ const SEARCH_ORDER: SearchType[] = ["track", "album", "artist", "playlist"];
 const PAGE = 60;
 const SEARCH_DELAY = 350;
 const STORE_CATEGORY = "cloudless_mixtape_library_category";
+const STORE_SORT = "cloudless_mixtape_library_sort";
+
+/** How a list is sorted: by name A to Z, or the newest added, the newest released, the best rated first; `reverse` turns it round. */
+type SortKey = "name" | "added" | "released" | "rating";
+interface ListSort {
+  sort: SortKey;
+  reverse: boolean;
+}
+const SORT_KEYS: SortKey[] = ["name", "added", "released", "rating"];
+const PLAIN_SORT: ListSort = { sort: "name", reverse: false };
+/** The lists that can be sorted, and the songs of an opened tag. */
+const SORTABLE = new Set<string>(["track", "album", "artist", "tag-songs"]);
+
+function storedSorts(): Record<string, ListSort> {
+  try {
+    const stored = JSON.parse(lsGet(STORE_SORT) ?? "{}") as Record<string, Partial<ListSort>>;
+    const sorts: Record<string, ListSort> = {};
+    for (const [key, value] of Object.entries(stored ?? {})) {
+      if (SORTABLE.has(key) && SORT_KEYS.includes(value?.sort as SortKey)) sorts[key] = { sort: value.sort as SortKey, reverse: !!value.reverse };
+    }
+    return sorts;
+  } catch {
+    return {};
+  }
+}
+
+/** Songs of an opened tag in a chosen order; what has no date or rating comes last either way. */
+function sortSongs(items: MediaItem[], how: ListSort): MediaItem[] {
+  if (how.sort === "name") return how.reverse ? [...items].reverse() : items;
+  const value = (item: MediaItem): number | string | null =>
+    how.sort === "added" ? (item.added ?? null) : how.sort === "rating" ? (item.rating ?? null) : (item.released ?? (item.year ? String(item.year) : null));
+  const known = items.filter((item) => value(item) !== null);
+  const unknown = items.filter((item) => value(item) === null);
+  known.sort((a, b) => {
+    const [x, y] = [value(a)!, value(b)!];
+    const order = x < y ? 1 : x > y ? -1 : 0; // the newest or best first
+    return how.reverse ? -order : order;
+  });
+  return [...known, ...unknown];
+}
 /** From this width on, rows show their actions at once instead of opening on a tap. */
 const WIDE_PX = 520;
 /** How long a removed row stays in place, marked, with its undo. */
@@ -90,6 +130,7 @@ export class MixtapeLibrary extends LitElement {
     ? (lsGet(STORE_CATEGORY) as Category)
     : "recent";
   @state() private _favorites = false;
+  @state() private _sorts: Record<string, ListSort> = storedSorts();
   @state() private _query = "";
   @state() private _items: MediaItem[] | null = null;
   @state() private _more = false;
@@ -207,6 +248,27 @@ export class MixtapeLibrary extends LitElement {
       }
       .chips .pill {
         flex: none;
+      }
+      .sortbar {
+        display: flex;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .sort-pick {
+        position: relative;
+        padding-right: 10px;
+      }
+      .sort-pick select {
+        appearance: none;
+        background: none;
+        border: 0;
+        color: inherit;
+        font: inherit;
+        padding: 0 4px;
+        cursor: pointer;
+      }
+      .sort-pick select option {
+        color: #111;
       }
       .list {
         display: grid;
@@ -871,6 +933,7 @@ export class MixtapeLibrary extends LitElement {
               type: "cloudless_mixtape/library/list",
               media_type: this._category,
               favorite: this._category !== "tag" && this._favorites,
+              ...this._sortArgs(),
               limit: PAGE,
               offset: index * PAGE,
             }),
@@ -885,6 +948,47 @@ export class MixtapeLibrary extends LitElement {
     }
   }
 
+  private _sortOf(list: string): ListSort {
+    return SORTABLE.has(list) ? (this._sorts[list] ?? PLAIN_SORT) : PLAIN_SORT;
+  }
+
+  /** What the list asks the server for; the plain order sends nothing, for older servers. */
+  private _sortArgs(): Partial<ListSort> {
+    const sorted = this._sortOf(this._category);
+    return sorted.sort === "name" && !sorted.reverse ? {} : sorted;
+  }
+
+  private _setSort(list: string, sorted: ListSort): void {
+    this._sorts = { ...this._sorts, [list]: sorted };
+    lsSet(STORE_SORT, JSON.stringify(this._sorts));
+    this._endSelect();
+    if (this.hass && !this._stack.length) this._load();
+  }
+
+  /** The order of a list: which value, and the direction. */
+  private _renderSort(t: Translate, list: string): TemplateResult | typeof nothing {
+    if (!SORTABLE.has(list)) return nothing;
+    const sorted = this._sortOf(list);
+    const up = sorted.sort === "name" ? !sorted.reverse : sorted.reverse;
+    return html`<div class="sortbar">
+      <label class="pill quiet sort-pick">
+        ${icon("sort")}
+        <select aria-label=${t("sort_by")} @change=${(event: Event) => this._setSort(list, { sort: (event.target as HTMLSelectElement).value as SortKey, reverse: false })}>
+          ${SORT_KEYS.map((key) => html`<option value=${key} ?selected=${sorted.sort === key}>${t(`sort_${key}`)}</option>`)}
+        </select>
+      </label>
+      <button
+        class="pill quiet"
+        aria-label=${t("sort_reverse")}
+        title=${t("sort_reverse")}
+        aria-pressed=${sorted.reverse ? "true" : "false"}
+        @click=${() => this._setSort(list, { ...sorted, reverse: !sorted.reverse })}
+      >
+        ${icon(up ? "arrowUp" : "arrowDown")}
+      </button>
+    </div>`;
+  }
+
   private get _searching(): boolean {
     return this._query.trim().length >= 2;
   }
@@ -892,7 +996,8 @@ export class MixtapeLibrary extends LitElement {
   /** Fetch what the bar asks for, once per combination. */
   private _load(): void {
     const query = this._query.trim();
-    const key = this._searching ? `search|${query}` : `${this._category}|${this._favorites}`;
+    const sorted = this._sortOf(this._category);
+    const key = this._searching ? `search|${query}` : `${this._category}|${this._favorites}|${sorted.sort}|${sorted.reverse}`;
     if (key === this._listKey) return;
     this._listKey = key;
     window.clearTimeout(this._searchTimer);
@@ -963,6 +1068,7 @@ export class MixtapeLibrary extends LitElement {
         type: "cloudless_mixtape/library/list",
         media_type: this._category,
         favorite: this._category !== "tag" && this._favorites,
+        ...this._sortArgs(),
         limit: PAGE,
         offset,
       });
@@ -1106,6 +1212,7 @@ export class MixtapeLibrary extends LitElement {
               </button>
             </div>`}
       </div>
+      ${this._searching || this._category === "recent" ? nothing : this._renderSort(t, this._category)}
       ${this._searching ? this._renderFound(t) : this._category === "recent" ? this._renderDiscover(t) : this._renderList(t)}
     `;
   }
@@ -1277,7 +1384,15 @@ export class MixtapeLibrary extends LitElement {
   }
 
   private _renderDetail(t: Translate, detail: Detail): TemplateResult {
-    const { item, tracks, albums } = detail;
+    const { item, albums } = detail;
+    const isTag = item.media_type === "tag";
+    // The songs of a tag show, and play, in the order chosen for tags
+    const tagSort = this._sortOf("tag-songs");
+    const tracks = isTag && detail.tracks ? sortSongs(detail.tracks, tagSort) : detail.tracks;
+    const plainTag = tagSort.sort === "name" && !tagSort.reverse;
+    const playItem = isTag && !plainTag && tracks?.length
+      ? { ...item, uri: `mixtape://songs/${tracks.map((entry) => entry.song_id ?? entry.item_id).join(",")}` }
+      : item;
     const round = item.media_type === "artist";
     const songs = (tracks ?? []).filter((entry) => entry.media_type === "track");
     const own = isOwnPlaylist(item);
@@ -1295,7 +1410,7 @@ export class MixtapeLibrary extends LitElement {
             </div>`}
       </div>
       <div class="head-actions">
-        <button class="pill primary" ?disabled=${!this.player} @click=${() => this._add(item, "play")}>${icon("play")}<span>${t("play_all")}</span></button>
+        <button class="pill primary" ?disabled=${!this.player} @click=${() => this._add(playItem, "play")}>${icon("play")}<span>${t("play_all")}</span></button>
         <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "play", false, null, true)}>${icon("shuffle")}<span>${t("shuffle_play")}</span></button>
         <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "next")}>${icon("playNext")}<span>${t("play_next")}</span></button>
         <button class="pill" ?disabled=${!this.player} @click=${() => this._add(item, "end")}>${icon("addEnd")}<span>${t("add_end")}</span></button>
@@ -1316,6 +1431,7 @@ export class MixtapeLibrary extends LitElement {
         <button class="pill" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._menu(item)}>${icon("more")}</button>
       </div>
       ${own ? this._renderOwnTools(t, item) : nothing}
+      ${isTag ? this._renderSort(t, "tag-songs") : nothing}
       ${!tracks
         ? this._renderSkeleton()
         : own

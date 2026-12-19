@@ -96,6 +96,13 @@ CHANGE_PROFILE = "profile"
 CHANGE_PLAYLIST = "playlist"
 CHANGE_UNDO = "undo"  # a taking back, with what it did as its parts
 CHANGE_TAG = "tag"
+
+# How lists of a library can be sorted
+SORT_NAME = "name"
+SORT_ADDED = "added"
+SORT_RELEASED = "released"
+SORT_RATING = "rating"
+SORTS = (SORT_NAME, SORT_ADDED, SORT_RELEASED, SORT_RATING)
 CHANGE_PURGE = "purge"  # songs forgotten for good; cannot be taken back
 CHANGE_CORRECTION = "correction"  # a person's own value for a field of a song
 CORRECTABLE = ("title", "artists", "album", "genres", "released", "version_kind")
@@ -3445,11 +3452,17 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         favorite: bool = False,
         limit: int = 50,
         offset: int = 0,
+        sort: str = SORT_NAME,
+        reverse: bool = False,
     ) -> list[dict[str, Any]]:
         """A page of tracks, albums or artists of a profile's library, as lists show them.
 
         Albums and artists are made from the songs: an album is its title with its first artist.
+        `sort` orders by name (A to Z), when added, when released or by rating (each the newest or best
+        first); `reverse` turns that round. What has no date or rating comes last either way.
         """
+        if sort not in SORTS:
+            sort = SORT_NAME
         pid = self._pid(profile)
         where = ["ps.profile_id = ?", "ps.in_library = 1"]
         args: list[Any] = [pid]
@@ -3461,8 +3474,11 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
             conn = self.db.conn
             if media_type == "track":
                 rows = conn.execute(
-                    f"""SELECT s.*, ps.rating AS p_rating, ps.favorite AS p_favorite, {_PLAY_URI} AS play_uri {joined}
-                        {"AND ps.favorite = 1" if favorite else ""} ORDER BY s.title_key, s.artist_key LIMIT ? OFFSET ?""",
+                    f"""SELECT s.*, ps.rating AS p_rating, ps.favorite AS p_favorite, ps.added_at AS p_added,
+                        {_PLAY_URI} AS play_uri {joined}
+                        {"AND ps.favorite = 1" if favorite else ""}
+                        ORDER BY {_order(sort, reverse, "s.title_key, s.artist_key", "ps.added_at", "NULLIF(s.released, '')", "ps.rating")}
+                        LIMIT ? OFFSET ?""",
                     (self.backend, *args, limit, offset),
                 ).fetchall()
                 return self._with_tags(conn, pid, [_own_track(row) for row in rows if row["play_uri"]])
@@ -3471,7 +3487,8 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                     f"""SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, MIN(s.album) AS album,
                         MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image, MIN(substr(s.released, 1, 4)) AS year
                         {joined} AND s.album_key != '' GROUP BY 1, 2 {"HAVING MAX(ps.favorite) = 1" if favorite else ""}
-                        ORDER BY 1, 2 LIMIT ? OFFSET ?""",
+                        ORDER BY {_order(sort, reverse, "1, 2", "MAX(ps.added_at)", "MIN(NULLIF(s.released, ''))", "AVG(ps.rating)")}
+                        LIMIT ? OFFSET ?""",
                     (*args, limit, offset),
                 ).fetchall()
                 return [_own_album(row) for row in rows]
@@ -3479,7 +3496,9 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                 rows = conn.execute(
                     f"""SELECT {_FIRST_ARTIST_KEY} AS artist_key, MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image
                         {joined} AND {_FIRST_ARTIST} != '' GROUP BY 1
-                        {"HAVING MAX(ps.favorite) = 1" if favorite else ""} ORDER BY 1 LIMIT ? OFFSET ?""",
+                        {"HAVING MAX(ps.favorite) = 1" if favorite else ""}
+                        ORDER BY {_order(sort, reverse, "1", "MAX(ps.added_at)", "MAX(NULLIF(s.released, ''))", "AVG(ps.rating)")}
+                        LIMIT ? OFFSET ?""",
                     (*args, limit, offset),
                 ).fetchall()
                 return [_own_artist(row) for row in rows]
@@ -3577,7 +3596,7 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
             if tag is None:
                 return []
             rows = conn.execute(
-                f"""SELECT s.*, ps.rating AS p_rating, COALESCE(ps.favorite, 0) AS p_favorite,
+                f"""SELECT s.*, ps.rating AS p_rating, COALESCE(ps.favorite, 0) AS p_favorite, ps.added_at AS p_added,
                     COALESCE(ps.in_library, 0) AS p_library, {_PLAY_URI} AS play_uri
                     FROM song_tags st JOIN songs s ON s.id = st.song_id
                     LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
@@ -4102,6 +4121,7 @@ _FIRST_ARTIST_KEY = f"lower({_FIRST_ARTIST})"
 
 OWN_PROVIDER = "mixtape"  # albums and artists of a library that lives in Mixtape
 
+
 # Where an added date comes from, the better first
 _SOURCE_RANK = {SOURCE_IMPORT: 3, SOURCE_BACKEND: 2, SOURCE_SEEN: 1}
 
@@ -4169,6 +4189,15 @@ def own_uri(media_type: str, item_id: str) -> str:
     return f"{OWN_PROVIDER}://{media_type}/{quote(item_id, safe='')}"
 
 
+def _order(sort: str, reverse: bool, names: str, added: str, released: str, rating: str) -> str:
+    """The ORDER BY terms for a sort of `own_items`. The expressions come from the code, never from a caller."""
+    keys = [name.strip() for name in names.split(",")]
+    if sort == SORT_NAME:
+        return ", ".join(f"{key} {'DESC' if reverse else 'ASC'}" for key in keys)
+    value = {SORT_ADDED: added, SORT_RELEASED: released, SORT_RATING: rating}[sort]
+    return f"{value} IS NULL, {value} {'ASC' if reverse else 'DESC'}, " + ", ".join(keys)
+
+
 def _own_track(row: sqlite3.Row) -> dict[str, Any]:
     released = row["released"] or ""
     return {
@@ -4188,6 +4217,8 @@ def _own_track(row: sqlite3.Row) -> dict[str, Any]:
         "in_library": True,
         "song_id": row["id"],
         "rating": row["p_rating"],
+        "released": released or None,
+        "added": row["p_added"] if "p_added" in row.keys() else None,  # noqa: SIM118 (a Row has no __contains__ for names)
     }
 
 

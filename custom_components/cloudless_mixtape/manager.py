@@ -59,6 +59,7 @@ from .core.library import (
     FORMER_SORT_REMOVED,
     OWN_PROVIDER,
     SETTING_PRESETS_SEEDED,
+    SORT_NAME,
     Library,
     follow_key,
     own_uri,
@@ -1598,8 +1599,14 @@ class MixtapeManager:
         limit: int,
         offset: int,
         profile: int | None = None,
+        sort: str = SORT_NAME,
+        reverse: bool = False,
     ) -> dict[str, Any]:
-        """A page of a profile's library. A library that lives in Mixtape is read from there; playlists are shared."""
+        """A page of a profile's library. A library that lives in Mixtape is read from there; playlists are shared.
+
+        Sorted other than by name, tracks, albums and artists always come from Mixtape: only it knows
+        when a profile added a song and how it rated it. While Music Assistant leads, that is the same library.
+        """
         if media_type == "tag":
             tags = await self.hass.async_add_executor_job(self.library.tag_items, profile)
             words = (search or "").casefold().split()
@@ -1609,9 +1616,10 @@ class MixtapeManager:
             raise MixtapeError("unknown_media_type")
         if media_type == "playlist" and self._own_playlists_lead(profile):
             return await self._async_own_playlist_page(search, limit, offset, profile)
-        if not self._backend_leads(profile) and media_type != "playlist":
+        sorted_own = (sort != SORT_NAME or reverse) and media_type != "playlist"
+        if (sorted_own or not self._backend_leads(profile)) and media_type != "playlist":
             items = await self.hass.async_add_executor_job(
-                lambda: self.library.own_items(media_type, profile, search, favorite, limit, offset)
+                lambda: self.library.own_items(media_type, profile, search, favorite, limit, offset, sort, reverse)
             )
             return {"items": items, "offset": offset, "more": len(items) >= limit}
         accounts = await self.hass.async_add_executor_job(self._main_accounts_if_shared)

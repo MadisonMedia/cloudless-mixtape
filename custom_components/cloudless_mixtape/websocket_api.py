@@ -28,6 +28,8 @@ from .core.library import (
     FORMER_REMOVED,
     FORMER_SORT_REMOVED,
     FORMER_SORTS,
+    SORT_NAME,
+    SORTS,
 )
 from .core.models import ORIGIN_APP_OFFLINE, ORIGIN_CARD, Actor
 from .core.modes import (
@@ -644,12 +646,21 @@ _MEDIA_TYPE = vol.In(["track", "album", "artist", "playlist", "tag"])
         vol.Optional("favorite", default=False): bool,
         vol.Optional("limit", default=50): vol.All(int, vol.Range(min=1, max=200)),
         vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
+        vol.Optional("sort", default=SORT_NAME): vol.In(SORTS),
+        vol.Optional("reverse", default=False): bool,
     }
 )
 async def ws_library_list(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    """A page of the library by name."""
+    """A page of the library: by name, when added, when released or by rating."""
     return await manager.async_browse(
-        msg["media_type"], msg.get("search"), msg["favorite"], msg["limit"], msg["offset"], _pid(msg)
+        msg["media_type"],
+        msg.get("search"),
+        msg["favorite"],
+        msg["limit"],
+        msg["offset"],
+        _pid(msg),
+        msg["sort"],
+        msg["reverse"],
     )
 
 

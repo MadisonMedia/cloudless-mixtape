@@ -531,6 +531,9 @@ export interface MediaItem extends VersionFields {
   in_library: boolean;
   song_id?: number | null;
   rating?: number | null;
+  /** Songs of a library in Mixtape: when released (YYYY, YYYY-MM or YYYY-MM-DD) and when the profile added them (unix seconds). */
+  released?: string | null;
+  added?: number | null;
   tags?: number[];
   /** A tag's colour and how many songs carry it, whether it is shared and whose it is. */
   color?: string;

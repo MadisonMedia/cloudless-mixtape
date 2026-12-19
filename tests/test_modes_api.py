@@ -296,3 +296,49 @@ async def test_search_elsewhere_shows_what_cannot_play(
     assert aioclient_mock.mock_calls[0][3]["User-Agent"].startswith("CloudlessMixtape/")
     assert (await send(hass, ws, "library/search_elsewhere", query="bo"))["result"] == []
     await session.close()
+
+
+async def test_lists_sort_by_added_released_and_rating(hass: HomeAssistant, manager, hass_ws_client) -> None:
+    ws = await hass_ws_client(hass)
+    main = manager.main_profile
+    heroes = await hass.async_add_executor_job(manager.library.song_for_uri, "library://track/1")
+    low = await hass.async_add_executor_job(manager.library.song_for_uri, "library://track/2")
+
+    def fill() -> None:
+        with manager.library.db.transaction() as conn:
+            conn.execute(
+                "UPDATE songs SET released = ?, album = 'Heroes', album_key = 'heroes' WHERE id = ?",
+                ("1977-10-14", heroes),
+            )
+            conn.execute(
+                "UPDATE songs SET released = ?, album = 'Low', album_key = 'low' WHERE id = ?", ("1977-01-14", low)
+            )
+            conn.execute(
+                "UPDATE profile_songs SET added_at = ?, rating = ? WHERE song_id = ? AND profile_id = ?",
+                (2000, 60, heroes, main),
+            )
+            conn.execute(
+                "UPDATE profile_songs SET added_at = ?, rating = NULL WHERE song_id = ? AND profile_id = ?",
+                (1000, low, main),
+            )
+
+    await hass.async_add_executor_job(fill)
+
+    async def titles(media_type: str = "track", **sort) -> list[str]:
+        page = (await send(hass, ws, "library/list", media_type=media_type, **sort))["result"]
+        return [item["title"] for item in page["items"]]
+
+    # While Music Assistant leads, by name as it gives them; sorted otherwise from Mixtape's own knowledge
+    assert await titles() == ["Heroes", "Low"]
+    assert await titles(sort="name", reverse=True) == ["Low", "Heroes"]
+    assert await titles(sort="added") == ["Heroes", "Low"]
+    assert await titles(sort="added", reverse=True) == ["Low", "Heroes"]
+    assert await titles(sort="released") == ["Heroes", "Low"]
+    assert await titles(sort="released", reverse=True) == ["Low", "Heroes"]
+    # Without a rating last, either way
+    assert await titles(sort="rating") == ["Heroes", "Low"]
+    assert await titles(sort="rating", reverse=True) == ["Heroes", "Low"]
+    assert await titles("album", sort="released", reverse=True) == ["Low", "Heroes"]
+
+    response = await send(hass, ws, "library/list", media_type="track", sort="loudness")
+    assert response["success"] is False
