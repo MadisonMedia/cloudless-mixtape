@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from functools import wraps
 import time
@@ -11,6 +12,7 @@ from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.json import json_bytes
 import voluptuous as vol
 
 from .apps import AppError
@@ -161,16 +163,42 @@ async def ws_subscribe(hass: HomeAssistant, connection: websocket_api.ActiveConn
         return
     fixed = "profile" in msg
     user_id = connection.user.id
+    prefix = b'{"id":%d,"type":"event","event":' % msg["id"]
+    last_sent: bytes | None = None
+    pending: asyncio.Handle | None = None
 
     @callback
     def forward() -> None:
         # The manager is looked up anew: after a reload of the integration it is another one.
         # A person given to another profile meanwhile sees that one.
-        if (current := _manager(hass)) is not None:
-            shown = profile if fixed else (current.cached_profile_for_user(user_id) or profile)
-            connection.send_message(websocket_api.event_message(msg["id"], current.snapshot(shown)))
+        nonlocal last_sent, pending
+        pending = None
+        if (current := _manager(hass)) is None:
+            return
+        shown = profile if fixed else (current.cached_profile_for_user(user_id) or profile)
+        # Compared as sent, not as objects: the snapshot hands out the manager's own dicts,
+        # which change in place.
+        state = json_bytes(current.snapshot(shown))
+        if state != last_sent:
+            last_sent = state
+            connection.send_message(prefix + state + b"}")
 
-    connection.subscriptions[msg["id"]] = async_dispatcher_connect(hass, manager.signal, forward)
+    @callback
+    def changed() -> None:
+        # Several changes in one turn of the loop become one message.
+        nonlocal pending
+        if pending is None:
+            pending = hass.loop.call_soon(forward)
+
+    unsubscribe = async_dispatcher_connect(hass, manager.signal, changed)
+
+    @callback
+    def stop() -> None:
+        unsubscribe()
+        if pending is not None:
+            pending.cancel()
+
+    connection.subscriptions[msg["id"]] = stop
     connection.send_result(msg["id"])
     forward()
 

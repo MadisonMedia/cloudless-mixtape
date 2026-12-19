@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import time
 from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_mock_service
 
@@ -481,6 +483,36 @@ async def test_export_writes_oml_csv_and_playlists(
     await ws.send_json_auto_id({"type": f"{DOMAIN}/export", "format": "oml", "packed": True, "everyone": True})
     response = await ws.receive_json()
     assert response["result"]["name"].endswith("_all.oml.json.gz")
+
+
+async def test_subscription_sends_only_what_changed(hass: HomeAssistant, playing, hass_ws_client) -> None:
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe"})
+    assert (await client.receive_json())["success"]
+    assert (await client.receive_json())["event"]["connected"] is True
+    await settle(hass)
+    while True:  # whatever the setup still had to say
+        try:
+            await asyncio.wait_for(client.receive_json(), 0.1)
+        except TimeoutError:
+            break
+
+    # Signals without a change send nothing
+    for _ in range(3):
+        async_dispatcher_send(hass, playing.signal)
+    await settle(hass)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(client.receive_json(), 0.2)
+
+    # A change sends one message, however many signals came in the same turn
+    playing.sleep_until["kitchen"] = time.time() + 600
+    for _ in range(3):
+        async_dispatcher_send(hass, playing.signal)
+    await settle(hass)
+    event = (await client.receive_json())["event"]
+    assert event["players"][0]["sleep_until"] is not None
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(client.receive_json(), 0.2)
 
 
 async def test_subscription_survives_a_reload(hass: HomeAssistant, playing, entry, hass_ws_client) -> None:
