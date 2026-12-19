@@ -889,6 +889,7 @@ export class MixtapeSettings extends LitElement {
       <div class="row"><span>${t("app_server")}</span><span>${app.ha_url.replace(/^https?:\/\//, "")}</span></div>
       <div class="row"><span>${t("app_device")}</span><span>${app.device_name}</span></div>
       ${app.set_buffer_minutes ? this._renderBuffer(t, app) : nothing}
+      ${app.set_pause_minutes ? this._renderPauseConnection(t, app) : nothing}
       <cloudless-mixtape-fold
         .open=${this._signingOut}
         .content=${() => html`<div class="group-inner">
@@ -929,6 +930,26 @@ export class MixtapeSettings extends LitElement {
       <p class="sub">
         ${t("app_buffer_hint")}${stored ? html` ${t("app_buffer_stored", { n: Math.round(stored) })}` : nothing}
       </p>`;
+  }
+
+  /** How long the app keeps its connection while the music is paused: shorter saves battery. */
+  private _renderPauseConnection(t: Translate, app: MixtapeApp) {
+    const current = app.pause_minutes ?? 30;
+    return html`<div class="row">
+        <span>${t("app_pause_connection")}</span>
+        <select
+          aria-label=${t("app_pause_connection")}
+          @change=${(event: Event) => void app.set_pause_minutes?.(Number((event.target as HTMLSelectElement).value))}
+        >
+          ${[5, 15, 30, 60, 0].map(
+            (minutes) =>
+              html`<option value=${minutes} ?selected=${current === minutes}>
+                ${minutes ? t("app_pause_minutes", { n: minutes }) : t("app_pause_always")}
+              </option>`,
+          )}
+        </select>
+      </div>
+      <p class="sub">${t("app_pause_connection_hint")}</p>`;
   }
 
   private _signOut = async () => {

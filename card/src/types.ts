@@ -55,6 +55,12 @@ export interface MixtapeApp {
   stored_minutes?: number;
   /** Change the Puffer; the app keeps it. Missing in app versions without local playback. */
   set_buffer_minutes?(minutes: number): Promise<void>;
+  /** Minutes the app stays connected while paused; 0: always. */
+  pause_minutes?: number;
+  /** Change how long the app stays connected while paused. Missing in older app versions. */
+  set_pause_minutes?(minutes: number): Promise<void>;
+  /** A picture of Home Assistant as an address the page may read (for the accent colour). Missing in older app versions. */
+  image_src?(url: string): Promise<string>;
 }
 
 export interface Hass {

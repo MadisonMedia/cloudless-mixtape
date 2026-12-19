@@ -796,7 +796,10 @@ export class MixtapePlayer extends LitElement {
     const picture = this._url(entity?.attributes.entity_picture_local ?? entity?.attributes.entity_picture);
     if (picture === this._accentFor) return;
     this._accentFor = picture;
-    const accent = picture ? await accentOf(picture) : null;
+    // In the app, pictures of Home Assistant are not readable across origins; the app hands them over itself.
+    const imageSrc = this._hass?.mixtape_app?.image_src;
+    const readable = picture && imageSrc ? await imageSrc(picture).catch(() => picture) : picture;
+    const accent = readable ? await accentOf(readable) : null;
     if (picture === this._accentFor) this._accent = accent;
   }
 
