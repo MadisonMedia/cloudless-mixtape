@@ -440,3 +440,27 @@ async def test_accounts_belong_to_profiles(
         "code"
     ] == "unknown_account"
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_recently_played_is_a_profiles_own(
+    hass: HomeAssistant, playing, hass_ws_client, hass_read_only_user, hass_read_only_access_token
+) -> None:
+    other = await hass_ws_client(hass, hass_read_only_access_token)
+    await send(hass, other, "lookup", uris=[])  # gets a profile of its own
+    own = playing.cached_profile_for_user(hass_read_only_user.id)
+    song = await hass.async_add_executor_job(playing.library.song_for_uri, "library://track/1")
+
+    def listen() -> None:
+        with playing.library.db.transaction() as conn:
+            conn.execute("UPDATE songs SET album = 'Heroes', album_key = 'heroes' WHERE id = ?", (song,))
+            conn.execute(
+                """INSERT INTO profile_songs (profile_id, song_id, in_library) VALUES (?, ?, 1)
+                   ON CONFLICT (profile_id, song_id) DO UPDATE SET in_library = 1""",
+                (own, song),
+            )
+        playing.library.add_play(song, 1_765_000_000, "kitchen", 200, True, profile=own)
+
+    await hass.async_add_executor_job(listen)
+    recent = (await send(hass, other, "library/recent"))["result"]
+    assert [item["title"] for item in recent] == ["Heroes"]
+    assert recent[0]["provider"] == "mixtape" and recent[0]["media_type"] == "album"

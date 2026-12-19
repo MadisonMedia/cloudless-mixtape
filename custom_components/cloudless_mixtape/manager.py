@@ -2001,7 +2001,13 @@ class MixtapeManager:
         return await self._async_after_rating(target, pushes, actor.profile_id)
 
     async def async_recent(self, limit: int, profile: int | None = None) -> list[dict[str, Any]]:
-        """Playlists and albums that were played lately, for a start view."""
+        """Playlists and albums that were played lately, for a start view.
+
+        Music Assistant keeps one list for everybody. The main profile gets it, with playlists and
+        radio; every other profile its own albums, from what it played itself.
+        """
+        if not self._is_main_profile(profile):
+            return await self.hass.async_add_executor_job(self.library.recent_albums, profile, limit)
         try:
             return await self._async_entries(await self._browse_backend().recently_played(limit), profile)
         except BackendError as err:

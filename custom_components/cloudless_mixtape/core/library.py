@@ -3515,6 +3515,25 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                 return [_own_artist(row) for row in rows]
         return []
 
+    def recent_albums(self, profile: int | None = None, limit: int = 8) -> list[dict[str, Any]]:
+        """The albums a profile listened to lately, newest first, from its own plays.
+
+        Only albums with songs in its library, so they open like the others of `own_items`.
+        """
+        pid = self._pid(profile)
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                f"""SELECT s.album_key AS album_key, {_FIRST_ARTIST_KEY} AS artist_key, MIN(s.album) AS album,
+                    MIN({_FIRST_ARTIST}) AS artist, MAX(s.image) AS image, MIN(substr(s.released, 1, 4)) AS year,
+                    MAX(p.played_at) AS last
+                    FROM plays p JOIN songs s ON s.id = p.song_id
+                    JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = p.profile_id AND ps.in_library = 1
+                    WHERE p.profile_id = ? AND p.origin = 'live' AND s.album_key != ''
+                    GROUP BY 1, 2 ORDER BY last DESC LIMIT ?""",
+                (pid, limit),
+            ).fetchall()
+        return [_own_album(row) for row in rows]
+
     def own_related(self, song_id: int, profile: int | None = None) -> dict[str, Any]:
         """The album and the artists of a song in a profile's library, as entries to open like `own_items` gives them.
 
