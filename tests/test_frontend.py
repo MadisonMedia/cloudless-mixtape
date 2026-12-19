@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 from unittest.mock import patch
 
 from homeassistant.core import HomeAssistant
@@ -23,6 +24,15 @@ async def test_card_is_served(hass: HomeAssistant, hass_client) -> None:
     response = await client.get(url)
     assert response.status == 200
     assert "cloudless-mixtape-card" in await response.text()
+
+    # Browsers that accept it get the compressed copy, which holds exactly the card
+    card = (frontend.FILES / frontend.CARD_FILE).read_bytes()
+    assert gzip.decompress((frontend.FILES / f"{frontend.CARD_FILE}.gz").read_bytes()) == card
+    response = await client.get(url, headers={"Accept-Encoding": "gzip"})
+    assert response.status == 200
+    assert response.headers["Content-Encoding"] == "gzip"
+    assert response.headers["Content-Type"].startswith("text/javascript")
+    assert await response.read() == card
 
 
 async def test_pictures_of_music_assistant_are_passed_on(

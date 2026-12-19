@@ -36,9 +36,12 @@ jobs:
           node-version: "24"
       - run: npm ci
       - run: npm run check
-      - run: npm run build
+      - run: npm run bundle
       - name: The built card is the one in the repository
         run: git diff --exit-code -- ../custom_components/cloudless_mixtape/frontend
+      # Compressed bytes differ between zlib and Brotli versions, so only their content is compared
+      - name: The compressed cards hold the built card
+        run: node compress.mjs --check
 
   tests:
     runs-on: ubuntu-latest
