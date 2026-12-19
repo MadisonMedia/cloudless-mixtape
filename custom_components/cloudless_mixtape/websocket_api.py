@@ -1389,6 +1389,7 @@ async def ws_change_parts(hass: HomeAssistant, connection: Any, msg: dict[str, A
         vol.Optional("ids"): vol.All([int], vol.Length(min=1, max=500)),
         vol.Optional("all", default=False): bool,
         vol.Optional("force", default=False): bool,
+        vol.Optional("force_ids"): vol.All([int], vol.Length(max=5000)),
         vol.Optional("preview", default=False): bool,
         **_FILTERS,
     }
@@ -1404,6 +1405,7 @@ async def ws_changes_undo(hass: HomeAssistant, connection: Any, msg: dict[str, A
         profile=_scope(connection, msg),
         force=msg["force"],
         preview=msg["preview"],
+        force_ids=msg.get("force_ids"),
     )
 
 

@@ -651,16 +651,23 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         ]
 
     def undo(
-        self, entries: list[dict[str, Any]], actor: Actor, force: bool = False, preview: bool = False
+        self,
+        entries: list[dict[str, Any]],
+        actor: Actor,
+        force: bool = False,
+        preview: bool = False,
+        force_ids: Iterable[int] = (),
     ) -> dict[str, Any]:
         """Take changes back, newest first, as one entry in the change log that can be taken back too.
 
-        A value that changed again since is a conflict: it stays, unless `force`. Changes that cannot be
+        A value that changed again since is a conflict: it stays, unless `force`, or unless its change
+        is one of `force_ids` (the conflicts a person chose one by one). Changes that cannot be
         taken back (a link, a deleted profile) are named. What has to happen outside Mixtape, at the backend,
         comes back under "outside"; hearts for the backend under "pushes". With `preview` nothing changes.
         """
         actor = Actor(actor.profile_id, actor.user_id, ORIGIN_UNDO)
         now = int(self._clock())
+        chosen = {int(change_id) for change_id in force_ids}
         result: dict[str, Any] = {
             "entries": len(entries),
             "steps": 0,
@@ -689,7 +696,8 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                     continue
                 applied = 0
                 for step in steps:
-                    outcome = self._undo_step(conn, step, state, actor, group, now, force, preview, result)
+                    forced = force or step["id"] in chosen
+                    outcome = self._undo_step(conn, step, state, actor, group, now, forced, preview, result)
                     if outcome == "applied":
                         applied += 1
                         if step["kind"] == CHANGE_RATING and step["profile_id"] == self.main_profile:

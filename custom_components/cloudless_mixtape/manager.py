@@ -407,6 +407,7 @@ class MixtapeManager:
         profile: int | None = None,
         force: bool = False,
         preview: bool = False,
+        force_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Take changes back: some by id, or everything a filter finds, of one profile or of all.
 
@@ -420,7 +421,9 @@ class MixtapeManager:
         )
         if profile is not None and any(entry["profile_id"] != profile for entry in entries):
             raise MixtapeError("unauthorized", "Only admins take back changes of other profiles")
-        result = await self.hass.async_add_executor_job(self.library.undo, entries, actor, force, preview)
+        result = await self.hass.async_add_executor_job(
+            self.library.undo, entries, actor, force, preview, force_ids or []
+        )
         failed: list[dict[str, Any]] = []
         if not preview:
             await self._async_push(result["pushes"])

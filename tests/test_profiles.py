@@ -267,6 +267,28 @@ def test_taking_a_rating_back_and_conflicts(library: Library) -> None:
     assert len(library.changes(kind="undo")) == 1
 
 
+def test_conflicts_chosen_one_by_one(library: Library) -> None:
+    ids = [result.song_id for result in sync(library, [track("1"), track("2", "Low")])]
+    moment = library.clock["now"]
+    library.set_rating(ids[0], 40, Actor(None, "matt"))
+    library.set_rating(ids[1], 40, Actor(None, "matt"))
+    library.clock["now"] += 10
+    library.set_rating(ids[0], 100, Actor(None, "kim"))
+    library.set_rating(ids[1], 100, Actor(None, "kim"))
+
+    # Matt's changes since the moment: both changed again since, both are conflicts
+    mine = library.select_changes(since=moment, user_id="matt")
+    preview = library.undo(mine, Actor(None, "matt"), preview=True)
+    assert len(preview["conflicts"]) == 2
+    first = next(conflict for conflict in preview["conflicts"] if "Heroes" in conflict["label"])
+
+    # Only the chosen one goes back anyway; the other stays as it is
+    result = library.undo(mine, Actor(None, "matt"), force_ids=[first["id"]])
+    assert result["steps"] == 1 and len(result["conflicts"]) == 1
+    assert library.get_song(ids[0])["rating"] is None
+    assert library.get_song(ids[1])["rating"] == 100
+
+
 def test_back_to_a_moment_and_taking_back_a_taking_back(library: Library) -> None:
     ids = [result.song_id for result in sync(library, [track("1"), track("2", "Low")])]
     library.set_rating(ids[0], 40)

@@ -38,6 +38,8 @@ interface Pending {
   anchor: number | "shown";
   ids?: number[];
   filter?: Record<string, unknown>;
+  /** For one entry: when it happened, to take back everything from then on instead. */
+  at?: number;
   preview: UndoResult | null;
 }
 
@@ -49,6 +51,14 @@ export class MixtapeHistory extends LitElement {
   @state() private _kind = "";
   @state() private _origin = "";
   @state() private _everybody = false;
+  /** Only the changes of one person, by Home Assistant user id. */
+  @state() private _user = "";
+  /** Who appeared in the history so far, to filter by. */
+  @state() private _people = new Map<string, string>();
+  /** Conflicts chosen one by one to take back all the same, by change id. */
+  @state() private _forced = new Set<number>();
+  /** A moment chosen freely, as the date input gives it. */
+  @state() private _moment = "";
   @state() private _entries: Change[] | null = null;
   @state() private _more = false;
   @state() private _loading = false;
@@ -88,6 +98,39 @@ export class MixtapeHistory extends LitElement {
       .selects select {
         flex: 1;
         min-width: 130px;
+      }
+      .moment {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      .moment input {
+        flex: 1;
+        min-width: 180px;
+        min-height: 36px;
+        padding: 0 10px;
+        border-radius: 10px;
+        border: 1px solid var(--mx-line);
+        background: rgba(255, 255, 255, 0.06);
+        color: inherit;
+        font: inherit;
+        color-scheme: dark;
+      }
+      .conflicts {
+        display: grid;
+        gap: 4px;
+        max-height: 220px;
+        overflow-y: auto;
+      }
+      .conflict {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        font-size: 13.5px;
+      }
+      .warn {
+        color: #ffb74d;
       }
       h4 {
         margin: 0;
@@ -203,8 +246,14 @@ export class MixtapeHistory extends LitElement {
     if (since !== null) query.since = since;
     if (this._kind) query.kind = this._kind;
     if (this._origin) query.origin = this._origin;
+    if (this._user) query.user_id = this._user;
     if (this._everybody) query.all = true;
     return query;
+  }
+
+  /** Everything from a moment on, as a way back to the state before it; of one person when filtered so. */
+  private _sinceFilter(at: number): Record<string, unknown> {
+    return { since: at, ...(this._user ? { user_id: this._user } : {}), ...(this._everybody ? { all: true } : {}) };
   }
 
   /** The start of the chosen time range, in Unix seconds; none for everything. */
@@ -238,6 +287,9 @@ export class MixtapeHistory extends LitElement {
       });
       if (key !== this._key) return;
       this._entries = before ? [...(this._entries ?? []), ...page] : page;
+      const people = new Map(this._people);
+      for (const entry of page) if (entry.user_id && entry.user_name) people.set(entry.user_id, entry.user_name);
+      if (people.size !== this._people.size) this._people = people;
       this._more = page.length >= PAGE;
     } catch (err) {
       if (key === this._key) this._entries = this._entries ?? [];
@@ -274,7 +326,7 @@ export class MixtapeHistory extends LitElement {
     const t = translator(this.hass);
     const admin = !!this.hass?.user?.is_admin;
     const entries = this._entries;
-    const bulk = this._range !== "all" || !!this._kind || !!this._origin;
+    const bulk = this._range !== "all" || !!this._kind || !!this._origin || !!this._user;
     return html`
       <div class="filters">
         <div class="chips">
@@ -294,6 +346,12 @@ export class MixtapeHistory extends LitElement {
             <option value="" ?selected=${!this._origin}>${t("all_origins")}</option>
             ${ORIGINS.map((origin) => html`<option value=${origin} ?selected=${this._origin === origin}>${t(`origin_${origin}` as Key)}</option>`)}
           </select>
+          ${this._people.size > 1 || this._user
+            ? html`<select aria-label=${t("filter_person")} @change=${(event: Event) => (this._user = (event.target as HTMLSelectElement).value)}>
+                <option value="" ?selected=${!this._user}>${t("all_people")}</option>
+                ${[...this._people].map(([id, name]) => html`<option value=${id} ?selected=${this._user === id}>${name}</option>`)}
+              </select>`
+            : nothing}
         </div>
         ${admin
           ? html`<div class="row">
@@ -314,6 +372,17 @@ export class MixtapeHistory extends LitElement {
               </button>
             </div>`
           : nothing}
+        <div class="moment">
+          <input
+            type="datetime-local"
+            aria-label=${t("undo_moment_pick")}
+            .value=${this._moment}
+            @change=${(event: Event) => (this._moment = (event.target as HTMLInputElement).value)}
+          />
+          <button class="pill quiet" ?disabled=${this._busy || !this._moment} @click=${this._askMoment}>
+            ${icon("clock")}<span>${t("undo_moment")}</span>
+          </button>
+        </div>
         ${this._question(t, "shown")}
       </div>
       ${!entries
@@ -398,7 +467,7 @@ export class MixtapeHistory extends LitElement {
               </button>`
             : nothing}
           ${undoable
-            ? html`<button class="icon-btn" aria-label=${t("undo_change")} title=${t("undo_change")} @click=${() => this._ask({ title: this._what(t, entry), anchor: entry.id, ids: [entry.id] })}>
+            ? html`<button class="icon-btn" aria-label=${t("undo_change")} title=${t("undo_change")} @click=${() => this._ask({ title: this._what(t, entry), anchor: entry.id, ids: [entry.id], at: entry.at })}>
                 ${icon("undo")}
               </button>`
             : nothing}
@@ -515,33 +584,78 @@ export class MixtapeHistory extends LitElement {
     if (!pending) return nothing;
     const preview = pending.preview;
     if (!preview) return html`<div class="confirm"><span>${t("loading")}</span></div>`;
-    const conflicts = preview.conflicts.length;
+    const conflicts = preview.conflicts;
     const impossible = preview.impossible.length;
+    const chosen = conflicts.filter((conflict) => this._forced.has(conflict.id)).length;
+    const everyone = !!pending.filter?.all || (!!pending.ids && this._everybody);
     return html`<div class="confirm" role="alertdialog">
       <strong>${pending.title}</strong>
       <span>${preview.steps ? t("undo_will", { n: preview.steps }) : t("undo_nothing")}</span>
-      ${conflicts ? html`<span class="sub">${t("undo_conflicts", { n: conflicts })}</span>` : nothing}
+      ${everyone ? html`<span class="sub warn">${t("undo_all_profiles")}</span>` : nothing}
+      ${conflicts.length
+        ? html`<span class="sub">${t("undo_conflicts_pick", { n: conflicts.length })}</span>
+            <div class="conflicts">
+              ${conflicts.map(
+                (conflict) => html`<label class="conflict">
+                  <input
+                    type="checkbox"
+                    .checked=${this._forced.has(conflict.id)}
+                    @change=${(event: Event) => this._force(conflict.id, (event.target as HTMLInputElement).checked)}
+                  />
+                  <span>${conflict.label || t("undo_conflict_unnamed")}</span>
+                </label>`,
+              )}
+            </div>`
+        : nothing}
       ${impossible ? html`<span class="sub">${t("undo_impossible", { n: impossible })}</span>` : nothing}
       ${preview.outside ? html`<span class="sub">${t("undo_outside")}</span>` : nothing}
       <div class="chips">
-        ${preview.steps
+        ${preview.steps || chosen
           ? html`<button class="pill primary" ?disabled=${this._busy} @click=${() => this._undo(false)}>
-              ${icon("undo")}<span>${t(conflicts ? "undo_without_changed" : "undo_change")}</span>
+              ${icon("undo")}<span>${t(conflicts.length && chosen < conflicts.length ? "undo_without_changed" : "undo_change")}</span>
             </button>`
           : nothing}
-        ${conflicts
+        ${conflicts.length && chosen < conflicts.length
           ? html`<button class="pill danger" ?disabled=${this._busy} @click=${() => this._undo(true)}><span>${t("undo_anyway")}</span></button>`
+          : nothing}
+        ${pending.ids && pending.at
+          ? html`<button
+              class="pill quiet"
+              ?disabled=${this._busy}
+              @click=${() => this._ask({ title: t("undo_from_here_title", { time: this._when(pending.at!) }), anchor: pending.anchor, filter: this._sinceFilter(pending.at!) }, true)}
+            >
+              ${icon("clock")}<span>${t("undo_from_here")}</span>
+            </button>`
           : nothing}
         <button class="pill quiet" @click=${() => (this._pending = null)}>${t("cancel")}</button>
       </div>
     </div>`;
   }
 
-  private async _ask(pending: Omit<Pending, "preview">): Promise<void> {
-    if (this._pending?.anchor === pending.anchor) {
+  private _force(id: number, on: boolean): void {
+    const forced = new Set(this._forced);
+    if (on) forced.add(id);
+    else forced.delete(id);
+    this._forced = forced;
+  }
+
+  private _when(at: number): string {
+    return new Date(at * 1000).toLocaleString(this.hass?.language, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  }
+
+  private _askMoment = (): void => {
+    const at = Math.floor(new Date(this._moment).getTime() / 1000);
+    if (!Number.isFinite(at)) return;
+    const t = translator(this.hass);
+    void this._ask({ title: t("undo_from_here_title", { time: this._when(at) }), anchor: "shown", filter: this._sinceFilter(at) }, true);
+  };
+
+  private async _ask(pending: Omit<Pending, "preview">, replace = false): Promise<void> {
+    if (this._pending?.anchor === pending.anchor && !replace) {
       this._pending = null; // a second tap closes the question again
       return;
     }
+    this._forced = new Set();
     this._pending = { ...pending, preview: null };
     this._shown = this._pending;
     void this.updateComplete.then(() =>
@@ -568,6 +682,7 @@ export class MixtapeHistory extends LitElement {
       ...(pending.ids ? { ids: pending.ids } : (pending.filter ?? {})),
       ...(this._everybody && pending.ids ? { all: true } : {}),
       force,
+      ...(!force && !preview && this._forced.size ? { force_ids: [...this._forced] } : {}),
       preview,
     };
   }
