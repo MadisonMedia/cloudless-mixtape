@@ -59,6 +59,26 @@ class PlayTracker:
             if listen.completed and not is_playing:
                 self._finish(player)
 
+    def record(self, player: str, uri: str, started: int, seconds: int, completed: bool) -> bool:
+        """A listen that ended elsewhere, e.g. on a phone without a network, with its real start.
+
+        It counts like any other. The same listen reported again counts once.
+        """
+        with self._lock:
+            song_id = self._library.song_for_uri(uri)
+            if song_id is None:
+                return False
+            return self._library.add_play(
+                song_id,
+                int(started),
+                player,
+                int(seconds),
+                bool(completed),
+                profile=self._profile_for(player),
+                uri=uri,
+                once=True,
+            )
+
     def flush(self) -> None:
         """Write every open listen, e.g. before shutting down."""
         with self._lock:

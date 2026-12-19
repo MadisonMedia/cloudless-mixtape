@@ -4065,14 +4065,25 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         origin: str = "live",
         profile: int | None = None,
         uri: str | None = None,
-    ) -> None:
-        """Note a listen; `uri` is the entry it played through, so a recording split later keeps its plays apart."""
+        once: bool = False,
+    ) -> bool:
+        """Note a listen; `uri` is the entry it played through, so a recording split later keeps its plays apart.
+
+        With `once`, a listen of the song on the same player starting at the same second is noted only
+        once, for reports that may come again. Returns whether it was noted.
+        """
         with self.db.transaction() as conn:
+            if once and conn.execute(
+                "SELECT 1 FROM plays WHERE song_id = ? AND played_at = ? AND player = ?",
+                (song_id, int(played_at), player),
+            ).fetchone():
+                return False
             conn.execute(
                 """INSERT INTO plays (song_id, played_at, player, seconds, completed, origin, profile_id, uri)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (song_id, int(played_at), player, int(seconds), int(completed), origin, self._pid(profile), uri),
             )
+            return True
 
 
 # Where a song plays from: the backend's library, else a provider's catalog. Takes the backend as a parameter.

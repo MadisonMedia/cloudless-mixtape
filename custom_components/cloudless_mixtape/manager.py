@@ -922,15 +922,13 @@ class MixtapeManager:
                 async_dispatcher_send(self.hass, self.signal)
                 self._process_rotation(str(object_id))
         elif event == EVENT_PLAYED and isinstance(data, dict) and data.get("media_type") == "track":
-            self._background(
-                self._async_played(
-                    str(data.get("player_id") or ""),
-                    str(data.get("uri") or object_id or ""),
-                    int(data.get("seconds_played") or 0),
-                    bool(data.get("fully_played")),
-                    bool(data.get("is_playing")),
-                )
-            )
+            player, uri = str(data.get("player_id") or ""), str(data.get("uri") or object_id or "")
+            seconds, fully_played = int(data.get("seconds_played") or 0), bool(data.get("fully_played"))
+            if isinstance(played_at := data.get("played_at"), (int, float)) and played_at > 0:
+                # A listen the phone had while Music Assistant did not hear from it, with its real start
+                self._background(self._async_played_earlier(player, uri, int(played_at), seconds, fully_played))
+            else:
+                self._background(self._async_played(player, uri, seconds, fully_played, bool(data.get("is_playing"))))
 
     @callback
     def _start_sync(self) -> None:
@@ -947,6 +945,18 @@ class MixtapeManager:
             if self._stopping:
                 return
             await self.hass.async_add_executor_job(self.tracker.report, player, uri, seconds, fully_played, is_playing)
+
+    async def _async_played_earlier(
+        self, player: str, uri: str, started: int, seconds: int, fully_played: bool
+    ) -> None:
+        async with self._sync_lock:
+            if self._stopping:
+                return
+            noted = await self.hass.async_add_executor_job(
+                self.tracker.record, player, uri, started, seconds, fully_played
+            )
+        if noted:
+            await self._async_refresh_stats()
 
     async def _async_track_changed(self, track: Any) -> None:
         async with self._sync_lock:

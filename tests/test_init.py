@@ -109,6 +109,31 @@ async def test_plays_are_logged(hass: HomeAssistant, entry: MockConfigEntry, fak
     assert hass.states.get(SENSOR).attributes["plays"] == 1
 
 
+async def test_plays_from_a_time_without_network_count_once_with_their_start(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_ma: FakeMusicAssistant
+) -> None:
+    fake_ma.add(ma_track(1, "Heroes", ["David Bowie"]))
+    await start(hass, entry)
+    report = {
+        "uri": "library://track/1",
+        "media_type": "track",
+        "seconds_played": 198,
+        "fully_played": True,
+        "is_playing": False,
+        "player_id": "pixel",
+        "played_at": 1_765_000_000,
+    }
+    for _ in range(2):  # the phone sends again after a lost connection
+        fake_ma.emit("media_item_played", report["uri"], report)
+        await settle(hass)
+    manager = entry.runtime_data
+    rows = await hass.async_add_executor_job(
+        lambda: manager.library.db.conn.execute("SELECT played_at, player, seconds, completed FROM plays").fetchall()
+    )
+    assert [tuple(row) for row in rows] == [(1_765_000_000, "pixel", 198, 1)]
+    assert hass.states.get(SENSOR).attributes["plays"] == 1
+
+
 async def test_reconnects_after_a_lost_connection(
     hass: HomeAssistant, entry: MockConfigEntry, fake_ma: FakeMusicAssistant
 ) -> None:
