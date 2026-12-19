@@ -1634,7 +1634,16 @@ class MixtapeManager:
             )
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
-        return {"items": await self._async_entries(entries, profile), "offset": offset, "more": len(entries) >= limit}
+        items = await self._async_entries(entries, profile)
+        if media_type == "playlist" and offset == 0:
+            # Playlists other profiles share live in Mixtape; they come first
+            words = (search or "").casefold().split()
+            shared = await self.hass.async_add_executor_job(self.library.playlist_items, profile)
+            items = [
+                *(i for i in shared if not i["own"] and all(word in i["title"].casefold() for word in words)),
+                *items,
+            ]
+        return {"items": items, "offset": offset, "more": len(entries) >= limit}
 
     async def _async_own_playlist_page(
         self, search: str | None, limit: int, offset: int, profile: int | None
@@ -1662,6 +1671,8 @@ class MixtapeManager:
             )
         except KeyError as err:
             raise MixtapeError("unknown_playlist") from err
+        except PermissionError as err:
+            raise MixtapeError("not_allowed") from err
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
         if result["changed"]:
@@ -1673,6 +1684,8 @@ class MixtapeManager:
             await self.hass.async_add_executor_job(self.library.delete_own_playlist, playlist_id, actor)
         except KeyError as err:
             raise MixtapeError("unknown_playlist") from err
+        except PermissionError as err:
+            raise MixtapeError("not_allowed") from err
 
     async def _async_playlist_round(self) -> int:
         """Compare the main profile's own playlists with Music Assistant's, once Mixtape leads its library.
@@ -1794,7 +1807,9 @@ class MixtapeManager:
     async def async_playlists(self, profile: int | None = None) -> list[dict[str, Any]]:
         """Playlists of the library that tracks can be added to: Mixtape's own once Mixtape leads the library."""
         if self._own_playlists_lead(profile):
-            return await self.hass.async_add_executor_job(self.library.playlist_items, profile)
+            # Shared playlists of others only when they may be changed
+            items = await self.hass.async_add_executor_job(self.library.playlist_items, profile)
+            return [item for item in items if item["editable"]]
         try:
             found = await self._browse_backend().browse("playlist", search=None, favorite=None, limit=500, offset=0)
         except BackendError as err:

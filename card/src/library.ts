@@ -1395,7 +1395,9 @@ export class MixtapeLibrary extends LitElement {
       : item;
     const round = item.media_type === "artist";
     const songs = (tracks ?? []).filter((entry) => entry.media_type === "track");
-    const own = isOwnPlaylist(item);
+    // A playlist someone shares only to play shows like any other list
+    const own = isOwnPlaylist(item) && item.editable !== false;
+    const sharedBy = isOwnPlaylist(item) && item.own === false ? item.owner_name : "";
     const renaming = own && this._renaming !== null;
     return html`
       <button class="back" @click=${this._back}>${icon("back")}${t("back")}</button>
@@ -1405,7 +1407,13 @@ export class MixtapeLibrary extends LitElement {
           ? this._renderRename(t, item)
           : html`<div class="text">
               <span class="name">${title(item)}</span>
-              <span class="by">${item.media_type === "tag" ? tagLine(t, item) : own ? (item.mirror ? t("pl_mirrored") : "") : subtitle(item)}</span>
+              <span class="by">${item.media_type === "tag"
+                ? tagLine(t, item)
+                : sharedBy
+                  ? t("pl_shared_by", { name: sharedBy })
+                  : own
+                    ? [item.mirror ? t("pl_mirrored") : "", item.shared ? t("pl_shared_all") : ""].filter(Boolean).join(" · ")
+                    : subtitle(item)}</span>
               ${tracks ? html`<span class="by">${t("count_tracks", { n: tracks.length })}</span>` : nothing}
             </div>`}
       </div>
@@ -1451,10 +1459,34 @@ export class MixtapeLibrary extends LitElement {
   /** What only an own playlist can do: be renamed, mirrored to Music Assistant or not, and deleted. */
   private _renderOwnTools(t: Translate, item: MediaItem): TemplateResult {
     const busy = this._plBusy;
+    const rename = html`<button class="pill quiet" ?disabled=${busy || this._renaming !== null} @click=${() => this._startRename(item)}>
+      ${icon("pencil")}<span>${t("rename")}</span>
+    </button>`;
+    // Someone else's playlist they may change: songs and name, nothing more
+    if (item.own === false) return html`<div class="own-tools">${rename}</div>`;
     return html`<div class="own-tools">
-        <button class="pill quiet" ?disabled=${busy || this._renaming !== null} @click=${() => this._startRename(item)}>
-          ${icon("pencil")}<span>${t("rename")}</span>
+        ${rename}
+        <button
+          class="pill ${item.shared ? "on" : "quiet"}"
+          role="switch"
+          aria-checked=${item.shared ? "true" : "false"}
+          title=${t("pl_share_hint")}
+          ?disabled=${busy}
+          @click=${() => this._setShared(item, { shared: !item.shared })}
+        >
+          ${icon("people")}<span>${t("pl_share")}</span>
         </button>
+        ${item.shared
+          ? html`<button
+              class="pill ${item.others_edit ? "on" : "quiet"}"
+              role="switch"
+              aria-checked=${item.others_edit ? "true" : "false"}
+              ?disabled=${busy}
+              @click=${() => this._setShared(item, { editable: !item.others_edit })}
+            >
+              ${icon("pencil")}<span>${t("pl_others_edit")}</span>
+            </button>`
+          : nothing}
         <button
           class="pill ${item.mirror ? "on" : "quiet"}"
           role="switch"
@@ -1597,7 +1629,9 @@ export class MixtapeLibrary extends LitElement {
               : html`<span class="by">${item.media_type === "tag"
                   ? [tagLine(t, item), t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })].filter(Boolean).join(" · ")
                   : isOwnPlaylist(item)
-                    ? t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })
+                    ? [item.own === false ? item.owner_name : "", t("n_songs", { n: (item.songs ?? 0).toLocaleString(this.hass?.language) })]
+                        .filter(Boolean)
+                        .join(" · ")
                     : subtitle(item)}</span>`}
           </span>
           ${showLibrary && item.in_library ? html`<span class="mark lib" title=${t("in_library")} aria-label=${t("in_library")}>${icon("check")}</span>` : nothing}
@@ -2160,6 +2194,20 @@ export class MixtapeLibrary extends LitElement {
   private _setMirror(item: MediaItem, mirror: boolean): void {
     const t = translator(this.hass);
     void this._changePlaylist(item, { mirror }, { mirror }, t(mirror ? "pl_mirror_on" : "pl_mirror_off", { name: item.title }));
+  }
+
+  /** Share a playlist with all profiles or not, and let them change it or not. */
+  private _setShared(item: MediaItem, change: { shared?: boolean; editable?: boolean }): void {
+    const t = translator(this.hass);
+    const local: Partial<MediaItem> = {
+      ...(change.shared !== undefined ? { shared: change.shared } : {}),
+      ...(change.editable !== undefined ? { others_edit: change.editable } : {}),
+    };
+    const done =
+      change.shared !== undefined
+        ? t(change.shared ? "pl_share_on" : "pl_share_off", { name: item.title })
+        : t(change.editable ? "pl_others_edit_on" : "pl_others_edit_off", { name: item.title });
+    void this._changePlaylist(item, change, local, done);
   }
 
   /** Take one song out of the open playlist, at its place. */

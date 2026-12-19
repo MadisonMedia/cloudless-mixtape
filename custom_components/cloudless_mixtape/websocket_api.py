@@ -1115,6 +1115,8 @@ async def ws_unavailable(hass: HomeAssistant, connection: Any, msg: dict[str, An
         vol.Required("playlist_id"): int,
         vol.Optional("name"): vol.All(str, vol.Length(min=1, max=200)),
         vol.Optional("mirror"): bool,
+        vol.Optional("shared"): bool,
+        vol.Optional("editable"): bool,
         vol.Optional("remove_positions"): [vol.All(int, vol.Range(min=0))],
         vol.Optional("order"): [int],
     }
@@ -1122,12 +1124,14 @@ async def ws_unavailable(hass: HomeAssistant, connection: Any, msg: dict[str, An
 async def ws_playlists_change(
     hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
 ) -> Any:
-    """Change one of the profile's own playlists: name, mirroring, songs taken out, or a new order."""
+    """Change a playlist: name, songs taken out or a new order; for its owner also mirroring and sharing."""
     return await manager.async_change_own_playlist(
         msg["playlist_id"],
         msg["_actor"],
         name=msg.get("name"),
         mirror=msg.get("mirror"),
+        shared=msg.get("shared"),
+        editable=msg.get("editable"),
         remove_positions=msg.get("remove_positions", []),
         order=msg.get("order"),
     )

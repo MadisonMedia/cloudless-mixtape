@@ -123,10 +123,17 @@ async def test_plays_from_a_time_without_network_count_once_with_their_start(
         "player_id": "pixel",
         "played_at": 1_765_000_000,
     }
-    for _ in range(2):  # the phone sends again after a lost connection
+    # Music Assistant saw the start before the phone went quiet, in part
+    partial = {**report, "seconds_played": 40, "fully_played": False, "is_playing": False}
+    del partial["played_at"]
+    manager = entry.runtime_data
+    manager.tracker._clock = lambda: 1_765_000_045
+    fake_ma.emit("media_item_played", partial["uri"], partial)
+    await settle(hass)
+    for _ in range(2):  # the phone sends the whole listen, again after a lost connection
         fake_ma.emit("media_item_played", report["uri"], report)
         await settle(hass)
-    manager = entry.runtime_data
+    manager.tracker.flush()
     rows = await hass.async_add_executor_job(
         lambda: manager.library.db.conn.execute("SELECT played_at, player, seconds, completed FROM plays").fetchall()
     )

@@ -544,6 +544,8 @@ export interface MediaItem extends VersionFields {
   /** One of the profile's own playlists: whether Mixtape mirrors it back to Music Assistant, and that it can be changed. */
   mirror?: boolean;
   editable?: boolean;
+  /** A shared playlist: whether profiles other than its owner may change it. */
+  others_edit?: boolean;
   /** A playlist a service keeps by itself: only shown, not taken over. */
   automatic?: boolean;
   /** A song of an own playlist: its place (from 0), and whether any service can play it. */

@@ -97,6 +97,9 @@ CHANGE_PLAYLIST = "playlist"
 CHANGE_UNDO = "undo"  # a taking back, with what it did as its parts
 CHANGE_TAG = "tag"
 
+# Two reports of a song on one player that started this close together are one listen
+SAME_LISTEN = 60
+
 # How lists of a library can be sorted
 SORT_NAME = "name"
 SORT_ADDED = "added"
@@ -3618,7 +3621,9 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         with self.db.lock:
             conn = self.db.conn
             if (
-                conn.execute("SELECT 1 FROM playlists WHERE id = ? AND profile_id = ?", (playlist_id, pid)).fetchone()
+                conn.execute(
+                    "SELECT 1 FROM playlists WHERE id = ? AND (profile_id = ? OR shared = 1)", (playlist_id, pid)
+                ).fetchone()
                 is None
             ):
                 return []
@@ -3659,7 +3664,11 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                 "image": entry["image"],
                 "favorite": False,
                 "in_library": True,
-                "editable": True,
+                "editable": entry["can_edit"],
+                "own": entry["own"],
+                "shared": entry["shared"],
+                "others_edit": entry["editable"],
+                "owner_name": "" if entry["own"] else entry["owner_name"],
             }
             for entry in self.own_playlists(profile)
         ]
@@ -4088,18 +4097,29 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
     ) -> bool:
         """Note a listen; `uri` is the entry it played through, so a recording split later keeps its plays apart.
 
-        With `once`, a listen of the song on the same player starting at the same second is noted only
-        once, for reports that may come again. Returns whether it was noted.
+        With `once`, a listen of the song on the same player that started within `SAME_LISTEN`
+        seconds is the same listen: reported again, or once in part by the backend and then whole by
+        the phone. It keeps the longer report and is not noted twice. Returns whether a new one was noted.
         """
         with self.db.transaction() as conn:
-            if (
-                once
-                and conn.execute(
-                    "SELECT 1 FROM plays WHERE song_id = ? AND played_at = ? AND player = ?",
-                    (song_id, int(played_at), player),
+            if once:
+                known = conn.execute(
+                    """SELECT id, seconds, completed FROM plays
+                       WHERE song_id = ? AND player = ? AND ABS(played_at - ?) <= ?
+                       ORDER BY ABS(played_at - ?) LIMIT 1""",
+                    (song_id, player, int(played_at), SAME_LISTEN, int(played_at)),
                 ).fetchone()
-            ):
-                return False
+                if known is not None:
+                    conn.execute(
+                        "UPDATE plays SET played_at = ?, seconds = ?, completed = ? WHERE id = ?",
+                        (
+                            int(played_at),
+                            max(int(known["seconds"]), int(seconds)),
+                            int(bool(known["completed"]) or bool(completed)),
+                            known["id"],
+                        ),
+                    )
+                    return False
             conn.execute(
                 """INSERT INTO plays (song_id, played_at, player, seconds, completed, origin, profile_id, uri)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",

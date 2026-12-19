@@ -29,15 +29,18 @@ class LibraryPlaylists:
     # ---------------------------------------------------------------- reading
 
     def own_playlists(self: Library, profile: int | None = None) -> list[dict[str, Any]]:
-        """A profile's playlists, with how many songs they hold and whether they are mirrored."""
+        """A profile's playlists and those others share, with how many songs they hold and who may change them."""
         pid = self._pid(profile)
         with self.db.lock:
             rows = self.db.conn.execute(
-                """SELECT p.*, (SELECT COUNT(*) FROM playlist_songs s WHERE s.playlist_id = p.id) AS songs,
+                """SELECT p.*, pr.name AS owner_name,
+                   (SELECT COUNT(*) FROM playlist_songs s WHERE s.playlist_id = p.id) AS songs,
                    (SELECT so.image FROM playlist_songs s JOIN songs so ON so.id = s.song_id
                     WHERE s.playlist_id = p.id AND so.image IS NOT NULL ORDER BY s.position LIMIT 1) AS image
-                   FROM playlists p WHERE p.profile_id = ? ORDER BY p.name COLLATE NOCASE, p.id""",
-                (pid,),
+                   FROM playlists p LEFT JOIN profiles pr ON pr.id = p.profile_id
+                   WHERE p.profile_id = ? OR p.shared = 1
+                   ORDER BY p.profile_id != ?, p.name COLLATE NOCASE, p.id""",
+                (pid, pid),
             ).fetchall()
         return [
             {
@@ -49,6 +52,12 @@ class LibraryPlaylists:
                 "linked": row["backend_item"] is not None,
                 "changed_at": row["changed_at"],
                 "synced_at": row["synced_at"],
+                "own": row["profile_id"] == pid,
+                "owner": row["profile_id"],
+                "owner_name": row["owner_name"] or "",
+                "shared": bool(row["shared"]),
+                "editable": bool(row["editable"]),
+                "can_edit": row["profile_id"] == pid or bool(row["shared"] and row["editable"]),
             }
             for row in rows
         ]
@@ -65,11 +74,21 @@ class LibraryPlaylists:
                 )
             ]
 
-    def _own_playlist(self: Library, conn: sqlite3.Connection, playlist_id: int, pid: int) -> sqlite3.Row:
-        row = conn.execute("SELECT * FROM playlists WHERE id = ? AND profile_id = ?", (playlist_id, pid)).fetchone()
-        if row is None:
+    def _own_playlist(
+        self: Library, conn: sqlite3.Connection, playlist_id: int, pid: int, need: str = "read"
+    ) -> sqlite3.Row:
+        """A playlist a profile may use: its own, or one shared with all.
+
+        `need` is "read", "edit" (songs and name: shared ones only when others may change them)
+        or "owner" (mirroring, sharing, deleting). KeyError if the profile cannot see it,
+        PermissionError if it may not do that.
+        """
+        row = conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        if row is None or (row["profile_id"] != pid and not row["shared"]):
             raise KeyError(playlist_id)
-        return row
+        if row["profile_id"] == pid or need == "read" or (need == "edit" and row["editable"]):
+            return row
+        raise PermissionError(playlist_id)
 
     # ---------------------------------------------------------------- editing
 
@@ -104,13 +123,23 @@ class LibraryPlaylists:
         add: Iterable[int] = (),
         remove_positions: Iterable[int] = (),
         order: list[int] | None = None,
+        shared: bool | None = None,
+        editable: bool | None = None,
     ) -> dict[str, Any]:
-        """Rename, mirror or not, add songs at the end, take positions out (counted from 0), or set a new order."""
+        """Rename, mirror or not, add songs at the end, take positions out (counted from 0), or set a new order.
+
+        The owner also shares it with all profiles or not, and lets others change it or not. Others
+        change a shared one only when allowed; the change log keeps it under the owner's profile.
+        """
         actor = actor or Actor()
         pid = self._pid(actor.profile_id)
         now = int(self._clock())
+        remove_positions = list(remove_positions)
+        add = list(add)
         with self.db.transaction() as conn:
-            row = self._own_playlist(conn, playlist_id, pid)
+            owner_only = mirror is not None or shared is not None or editable is not None
+            row = self._own_playlist(conn, playlist_id, pid, "owner" if owner_only else "edit")
+            pid = row["profile_id"]
             songs = [
                 int(r["song_id"])
                 for r in conn.execute(
@@ -130,6 +159,10 @@ class LibraryPlaylists:
                 fields["name"] = _clean_name(name)
             if mirror is not None and bool(mirror) != bool(row["mirror"]):
                 fields["mirror"] = int(mirror)
+            if shared is not None and bool(shared) != bool(row["shared"]):
+                fields["shared"] = int(shared)
+            if editable is not None and bool(editable) != bool(row["editable"]):
+                fields["editable"] = int(editable)
             if songs != before:
                 self._put_songs(conn, playlist_id, songs)
             if songs != before or "name" in fields:
@@ -146,7 +179,13 @@ class LibraryPlaylists:
                     CHANGE_OWN_PLAYLIST,
                     f"playlist:{playlist_id}",
                     fields.get("name", row["name"]),
-                    {"songs": before, "name": row["name"], "mirror": bool(row["mirror"])},
+                    {
+                        "songs": before,
+                        "name": row["name"],
+                        "mirror": bool(row["mirror"]),
+                        "shared": bool(row["shared"]),
+                        "editable": bool(row["editable"]),
+                    },
                     {"songs": songs, **{k: v for k, v in fields.items() if k not in ("changed_at", "dirty")}},
                     pid=pid,
                 )
@@ -157,7 +196,7 @@ class LibraryPlaylists:
         actor = actor or Actor()
         pid = self._pid(actor.profile_id)
         with self.db.transaction() as conn:
-            row = self._own_playlist(conn, playlist_id, pid)
+            row = self._own_playlist(conn, playlist_id, pid, "owner")
             songs = [
                 int(r["song_id"])
                 for r in conn.execute(

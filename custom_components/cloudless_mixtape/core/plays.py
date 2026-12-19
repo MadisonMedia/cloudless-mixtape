@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import threading
 import time
 
-from .library import Library
+from .library import SAME_LISTEN, Library
 
 STALE_AFTER = 30 * 60  # a listen without news for this long is over
 RESTART_DROP = 30  # the position fell back this far after the end: the song started again
@@ -65,6 +65,10 @@ class PlayTracker:
         It counts like any other. The same listen reported again counts once.
         """
         with self._lock:
+            # The backend may still hold the same listen open, from the moment the phone went quiet
+            listen = self._listens.get(player)
+            if listen is not None and listen.uri == uri and abs(listen.started - int(started)) <= SAME_LISTEN:
+                self._listens.pop(player)
             song_id = self._library.song_for_uri(uri)
             if song_id is None:
                 return False

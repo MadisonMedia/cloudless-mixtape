@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -531,6 +531,12 @@ CREATE TABLE left_at_service (
 );
 """
 
+# Playlists shared with every profile, like tags: to play, or also to change
+_SCHEMA_V13 = """
+ALTER TABLE playlists ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE playlists ADD COLUMN editable INTEGER NOT NULL DEFAULT 0;
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -544,6 +550,7 @@ _MIGRATIONS: dict[int, str] = {
     10: _SCHEMA_V10,
     11: _SCHEMA_V11,
     12: _SCHEMA_V12,
+    13: _SCHEMA_V13,
 }
 
 

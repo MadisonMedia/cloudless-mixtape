@@ -71,3 +71,45 @@ def test_editing(library: Library, songs: list[int]) -> None:
         library.playlist_song_ids(pid, anna)
     library.delete_own_playlist(pid, Actor())
     assert library.own_playlists() == []
+
+
+def test_sharing_with_all_profiles(library: Library, songs: list[int]) -> None:
+    one, two, three, _ = songs
+    main = library.main_profile
+    other = library.create_profile("Kim")
+    main_name = next(entry["name"] for entry in library.profiles() if entry["id"] == main)
+    pid = library.create_own_playlist("Party", [one, two])
+
+    # Not shared: the other profile does not see it
+    assert library.own_playlists(other) == []
+    with pytest.raises(KeyError):
+        library.playlist_song_ids(pid, other)
+
+    # Shared to play: seen with its owner, played, but not changed
+    library.change_own_playlist(pid, Actor(main), shared=True)
+    (seen,) = library.own_playlists(other)
+    assert (seen["own"], seen["owner_name"], seen["can_edit"]) == (False, main_name, False)
+    assert library.playlist_song_ids(pid, other) == [one, two]
+    (item,) = library.playlist_items(other)
+    assert item["editable"] is False and item["owner_name"] == main_name
+    with pytest.raises(PermissionError):
+        library.change_own_playlist(pid, Actor(other), add=[three])
+    with pytest.raises(PermissionError):
+        library.change_own_playlist(pid, Actor(other), shared=False)
+    with pytest.raises(PermissionError):
+        library.delete_own_playlist(pid, Actor(other))
+
+    # Others may change it: songs and name, not sharing, mirroring or deleting
+    library.change_own_playlist(pid, Actor(main), editable=True)
+    library.change_own_playlist(pid, Actor(other), add=[three], name="Party!")
+    assert library.playlist_song_ids(pid) == [one, two, three]
+    (mine,) = library.own_playlists(main)
+    assert mine["name"] == "Party!" and mine["own"] is True
+    with pytest.raises(PermissionError):
+        library.change_own_playlist(pid, Actor(other), mirror=False)
+    with pytest.raises(PermissionError):
+        library.delete_own_playlist(pid, Actor(other))
+
+    # The owner takes it back
+    library.change_own_playlist(pid, Actor(main), shared=False)
+    assert library.own_playlists(other) == []
