@@ -801,6 +801,8 @@ export interface OpenItemData {
   version?: string;
   duration?: number;
   values?: { rating?: number; loved?: boolean; plays?: number; skips?: number; added_at?: number; tags?: string[] };
+  /** When Mixtape last looked for a song an import did not find at the services (unix seconds). */
+  searched_at?: number;
   /** A search result at a service that may be the song (catalog_match): where, why it was looked for, and its link. */
   provider?: string;
   reason?: "mirror" | "unavailable" | string;
@@ -909,6 +911,8 @@ export interface ImportStats {
   plays_known: number;
   conflicts: number;
   playlists: number;
+  /** Songs the file had that were found after the import: in the library later, or at a service. */
+  found_later?: number;
 }
 
 /** What reading a file found: its format, and for a table its columns. */

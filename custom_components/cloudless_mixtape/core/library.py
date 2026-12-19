@@ -3000,6 +3000,9 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                     ),
                 )
                 song_id = int(cursor.lastrowid)
+                # A version of its title right away, with its artists, as a song from the library would be
+                self._place_in_title(conn, song_id, track.title, track.version, track.artists, track.album, now)
+                self._take_artists(conn, song_id, track)
             else:
                 song_id = int(song["id"])
             if create:

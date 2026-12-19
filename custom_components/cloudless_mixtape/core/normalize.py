@@ -66,6 +66,40 @@ def artists_compatible(key_a: str, key_b: str) -> bool:
     return tokens_a <= tokens_b or tokens_b <= tokens_a
 
 
+# "$" and "!" inside a name stand for letters: "Ke$ha" is "Kesha", "P!nk" is "Pink"
+_INNER_SYMBOL = re.compile(r"(?<=\w)[$!](?=\w)")
+# "01 - ", "06_", "3. " before a title, from file names of own files
+_TRACK_NUMBER = re.compile(r"^\s*\d{1,3}\s*(?:[-–._]\s*|\)\s*)(?=\S)")
+
+
+def loose_artist_tokens(artists: str | list[str] | tuple[str, ...]) -> frozenset[str]:
+    """The words of all artist names, written as plain letters: for comparing names written another way.
+
+    Unlike the keys this is only used to compare, so the stored keys stay as they are.
+    """
+    names = [artists] if isinstance(artists, str) else list(artists)
+    plain = [_INNER_SYMBOL.sub(lambda match: "s" if match.group(0) == "$" else "i", name) for name in names]
+    return artist_tokens(plain)
+
+
+def artists_alike(first: str | list[str] | tuple[str, ...], second: str | list[str] | tuple[str, ...]) -> bool:
+    """Whether two lists of artists can mean the same song, however they are written or split.
+
+    "Zedd, Maren Morris & Grey" in one cell and ["Zedd", "Maren Morris", "Grey"] are alike, as are
+    "Ke$ha" and "Kesha". One side may name more artists than the other.
+    """
+    tokens_a, tokens_b = loose_artist_tokens(first), loose_artist_tokens(second)
+    if not tokens_a or not tokens_b:
+        return False
+    return tokens_a <= tokens_b or tokens_b <= tokens_a
+
+
+def without_track_number(title: str) -> str:
+    """A title without the track number a file name put in front of it; the title itself if that is all."""
+    stripped = _TRACK_NUMBER.sub("", title or "")
+    return stripped if stripped.strip() else title
+
+
 def search_words(query: str) -> list[str]:
     """The words of a search, folded like the keys, so "Beyoncé" finds "beyonce"."""
     return _fold(query or "").split()
@@ -211,6 +245,10 @@ def parse_version(title: str, version: str = "") -> tuple[str, str, str]:
             base = base[: dash.start()]
     base = _FEAT.sub("", base)
     return (_fold(base) or _fold(title), kind or VERSION_ORIGINAL, label if kind else "")
+
+
+# Kinds that keep the performance: a file that names no version may mean any of them
+SAME_PERFORMANCE = frozenset({VERSION_ORIGINAL, VERSION_REMASTER, VERSION_EDIT, VERSION_OTHER})
 
 
 def groups_at(kind: str, level: str) -> bool:

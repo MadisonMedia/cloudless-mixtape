@@ -342,3 +342,25 @@ async def test_lists_sort_by_added_released_and_rating(hass: HomeAssistant, mana
 
     response = await send(hass, ws, "library/list", media_type="track", sort="loudness")
     assert response["success"] is False
+
+
+async def test_an_uploaded_file_is_at_its_account_already(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    ws = await hass_ws_client(hass)
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="take"))["success"]
+    # An own file uploaded to Apple Music: its id lives only in that account's library
+    upload = BackendTrack(
+        item_id="",
+        uri="apple_music://track/i.up3",
+        title="Own Song",
+        artists=["Me"],
+        provider_ids=[("apple_music", "i.up3")],
+    )
+    library = manager.library
+    song = await hass.async_add_executor_job(library.song_for_track, upload, True)
+    await hass.async_add_executor_job(library.set_many_in_library, [song], True, Actor(manager.main_profile))
+    assert await hass.async_add_executor_job(library.library_pushes, manager.main_profile, [song], True)
+    assert await manager._async_flush_pushes() == 1
+    assert fake_ma.added == []
+    assert await hass.async_add_executor_job(library.pending_pushes) == []

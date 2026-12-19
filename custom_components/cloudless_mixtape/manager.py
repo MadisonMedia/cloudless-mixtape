@@ -116,6 +116,8 @@ _LOGGER = logging.getLogger(__name__)
 
 UNAVAILABLE_SHOWN = 6 * 3600  # how long the queue shows a song Rotation passed over
 CATALOG_RESULTS = 10  # results looked at per catalog search
+IMPORT_SEARCHES = 30  # songs an import did not find, looked for again per comparison
+IMPORT_PAUSE = 0.3  # seconds between catalog searches for an import, to go easy on the service
 SEARCH_ELSEWHERE_MIN = 3  # characters before MusicBrainz is asked
 
 RECONNECT_MIN = 5
@@ -200,6 +202,14 @@ def _card_pref_valid(key: str, value: Any) -> bool:
     return choices is not None and any(type(value) is type(choice) and value == choice for choice in choices)
 
 
+def _upload(provider: str | None, item_id: str) -> bool:
+    """Whether an id at a service names an own file uploaded there, not a song of its catalog.
+
+    Apple Music gives uploads (iCloud Music Library) ids of the form "i.…" that only that account knows.
+    """
+    return provider == "apple_music" and item_id.startswith("i.")
+
+
 class MixtapeManager:
     """One Mixtape: a database and a connection to Music Assistant."""
 
@@ -256,6 +266,7 @@ class MixtapeManager:
         self._discover: dict[int, dict[str, Any]] = {}  # profile -> suggestions and when they were built
         self._discover_locks: dict[int, asyncio.Lock] = {}
         self._playlist_lock = asyncio.Lock()
+        self._import_lock = asyncio.Lock()
         self._stopping = False
         self.groups = GroupKeeper(self)
 
@@ -583,6 +594,9 @@ class MixtapeManager:
                 await self.hass.async_add_executor_job(self.library.process_account_changes)
                 await self._async_flush_pushes()
                 await self._async_catalog_round()
+                if not self._import_lock.locked():
+                    async with self._import_lock:
+                        await self._async_import_round(IMPORT_SEARCHES)
                 await self._async_playlist_round()
                 await self._async_refresh_open_items()
                 await self._async_sync_albums(backend)
@@ -676,13 +690,19 @@ class MixtapeManager:
                 account, song_id = push["account"], push["song_id"]
                 try:
                     if push["action"] == PUSH_ADD:
-                        if not push["provider_ids"]:
+                        catalog = [value for value in push["provider_ids"] if not _upload(push["provider"], value)]
+                        if push["provider_ids"] and not catalog:
+                            # An own file uploaded to the service lives only in that account's library: it is there
+                            await self.hass.async_add_executor_job(self.library.push_done, account, song_id)
+                            done += 1
+                            continue
+                        if not catalog:
                             # Not in this service's catalog as far as Mixtape knows
                             await self.hass.async_add_executor_job(
                                 self.library.push_failed, account, song_id, "not_in_catalog", True
                             )
                             continue
-                        await backend.add_to_library(f"{account}://track/{push['provider_ids'][0]}")
+                        await backend.add_to_library(f"{account}://track/{catalog[0]}")
                     else:
                         for item_id in push["library_items"]:
                             await backend.remove_from_library("track", item_id)
@@ -3403,7 +3423,66 @@ class MixtapeManager:
         await self._async_push(result.pop("pushes", []))
         await self._async_import_pushes(result, True)
         await self._async_after_import()
+        if result["questions"]:
+            # What the file had that the library does not know is looked for at the services
+            self._background(self._async_import_search())
         return result
+
+    async def _async_import_search(self) -> None:
+        async with self._import_lock:
+            found = await self._async_import_round()
+        if found:
+            await self._async_after_import()
+
+    async def _async_import_round(self, limit: int | None = None) -> int:
+        """Songs imports did not find: matched again with what the library knows now, then looked for in catalogs.
+
+        Without `limit` it goes on until every such song was looked for once, as after an import; after a
+        comparison only `limit` searches. Returns how many songs were found.
+        """
+        found = queued = 0
+        try:
+            settled = await self.hass.async_add_executor_job(importer.rematch, self.library)
+            found += await self._async_settled(settled)
+            queued += settled.get("queued", 0)
+            backend = self.backend
+            while backend is not None and not self._stopping:
+                work = await self.hass.async_add_executor_job(
+                    importer.search_work, self.library, limit or IMPORT_SEARCHES
+                )
+                for task in work:
+                    if self._stopping:
+                        return found
+                    try:
+                        tracks = await backend.catalog_search(task["query"], task["provider"], CATALOG_RESULTS)
+                    except (BackendError, MAConnectionError, MAAuthError, MAError) as err:
+                        _LOGGER.debug("Catalog search for %s stopped: %s", task["query"], err)
+                        return found
+                    track, sure = best_match(task, tracks, task["provider"], unnamed_version=True)
+                    settled = await self.hass.async_add_executor_job(
+                        importer.search_found, self.library, task, track, sure
+                    )
+                    found += await self._async_settled(settled)
+                    queued += settled.get("queued", 0)
+                    if limit is None:
+                        await asyncio.sleep(IMPORT_PAUSE)
+                if limit is not None or not work:
+                    break
+        except Exception:
+            _LOGGER.exception("Unexpected error while looking for the songs of an import")
+        finally:
+            if queued:
+                # Songs that went into a Mixtape-led library go on to its accounts
+                self._background(self._async_flush_all_pushes())
+        return found
+
+    async def _async_settled(self, settled: dict[str, Any]) -> int:
+        """Hearts of songs found for an import go to the backend; the card hears of new answers and questions."""
+        await self._async_push(settled.get("pushes", []))
+        if settled.get("found") or settled.get("asked"):
+            await self._async_refresh_open_items()
+            async_dispatcher_send(self.hass, self.signal)
+        return int(settled.get("found") or 0)
 
     async def _async_import_pushes(self, result: dict[str, Any], in_library: bool) -> None:
         """What an import put into a Mixtape-led library, or took out again, goes to its accounts."""

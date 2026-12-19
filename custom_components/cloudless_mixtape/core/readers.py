@@ -288,11 +288,13 @@ def read_itunes_xml(data: bytes) -> ImportBatch:
             ImportEntry(
                 key=str(track.get("Track ID")),
                 title=str(track["Name"]),
-                artists=split_artists(str(track.get("Artist") or "")),
+                # Own files often name only the album artist
+                artists=split_artists(str(track.get("Artist") or track.get("Album Artist") or "")),
                 album=str(track.get("Album") or ""),
                 duration=int((track.get("Total Time") or 0) / 1000),
                 ids=ids,
-                in_library=True,
+                # A song added only to a playlist is in the file, but not in the library
+                in_library=not track.get("Playlist Only"),
                 added_at=parse_time(track.get("Date Added")),
                 rating=parse_rating_percent(rating),
                 loved=bool(track.get("Loved") or track.get("Favorited")) or None,

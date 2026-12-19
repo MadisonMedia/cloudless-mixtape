@@ -335,7 +335,7 @@ export class MixtapeOpenItems extends LitElement {
       case "import_missing": {
         const query = [(item.data.artists ?? []).join(" "), item.data.title ?? ""].join(" ").trim();
         body = html`${head("open_missing")} ${this._renderFile(t, item.data, false)}
-          <p class="sub">${t("open_missing_hint")}</p>
+          <p class="sub">${t("open_missing_hint")}${item.data.searched_at ? html` ${t("open_missing_searched")}` : nothing}</p>
           <div class="chips">
             ${query
               ? html`<a class="pill" href="https://www.youtube.com/results?search_query=${encodeURIComponent(query)}" target="_blank" rel="noopener noreferrer">

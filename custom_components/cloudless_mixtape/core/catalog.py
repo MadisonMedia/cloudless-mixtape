@@ -14,32 +14,39 @@ from typing import TYPE_CHECKING, Any
 
 from .models import Actor, BackendTrack
 from .modes import DIRECTION_MIRROR, OPEN_ACCOUNT_REMOVED, PUSH_ADD
-from .normalize import artist_key, artists_compatible, normalize_isrc, parse_version
+from .normalize import SAME_PERFORMANCE, artists_alike, normalize_isrc, parse_version
 
 if TYPE_CHECKING:
     from .library import Library
 
 SURE_SECONDS = 3
 UNSURE_SECONDS = 10
+EXACT_SECONDS = 1  # the same length to the second
 RECHECK = 7 * 86400  # a song not found is looked for again after a week
 OPEN_CATALOG_MATCH = "catalog_match"
 REASON_MIRROR = "mirror"
 REASON_UNAVAILABLE = "unavailable"
 
 
-def best_match(song: dict[str, Any], found: list[BackendTrack], provider: str) -> tuple[BackendTrack | None, bool]:
-    """The result that is the same recording as `song`, and whether that is sure. (None, False) if none fits."""
+def best_match(
+    song: dict[str, Any], found: list[BackendTrack], provider: str, unnamed_version: bool = False
+) -> tuple[BackendTrack | None, bool]:
+    """The result that is the same recording as `song`, and whether that is sure. (None, False) if none fits.
+
+    With `unnamed_version` the song comes from a file that may leave its version out (Apple writes "Heroes"
+    for "Heroes - 2017 Remaster"): one result of the same length to the second is then sure as well.
+    """
     isrcs = {normalize_isrc(value) for value in song.get("isrcs") or []}
     candidates = [track for track in found if any(p == provider for p, _ in track.provider_ids)]
     for track in candidates:
         if isrcs & {normalize_isrc(value) for value in track.isrcs}:
             return track, True
     base, kind, _ = parse_version(song["title"], song.get("version") or "")
-    akey = artist_key(song["artists"])
     close: list[tuple[int, BackendTrack]] = []
+    exact: list[BackendTrack] = []
     for track in candidates:
         their_base, their_kind, _ = parse_version(track.title, track.version or "")
-        if their_base != base or not artists_compatible(akey, artist_key(track.artists)):
+        if their_base != base or not artists_alike(song["artists"], track.artists):
             continue
         if not song.get("duration") or not track.duration:
             close.append((UNSURE_SECONDS if their_kind != kind else SURE_SECONDS, track))
@@ -47,9 +54,13 @@ def best_match(song: dict[str, Any], found: list[BackendTrack], provider: str) -
         gap = abs(int(song["duration"]) - int(track.duration))
         if gap <= UNSURE_SECONDS:
             close.append((gap if their_kind == kind else max(gap, SURE_SECONDS + 1), track))
+        if gap <= EXACT_SECONDS and kind in SAME_PERFORMANCE and their_kind in SAME_PERFORMANCE:
+            exact.append(track)
     if not close:
         return None, False
     gap, track = min(close, key=lambda pair: pair[0])
+    if gap > SURE_SECONDS and unnamed_version and len({t.uri or id(t) for t in exact}) == 1:
+        return exact[0], True
     return track, gap <= SURE_SECONDS
 
 

@@ -952,6 +952,7 @@ export class MixtapeImport extends LitElement {
       ${questions
         ? html`<p class="sub">${questions === 1 ? t("imp_st_question_one") : t("imp_st_questions", { n: questions.toLocaleString(this.hass?.language) })}</p>`
         : nothing}
+      ${stats.missing ? html`<p class="sub">${t("imp_st_search")}</p>` : nothing}
       ${(preview.warnings ?? []).map((warning) => html`<p class="sub warn">${icon("alert")}<span>${warning === "local_time" ? t("imp_warn_local_time") : warning}</span></p>`)}
       <div class="chips">
         <button class="pill primary" ?disabled=${this._busy || !lines.length} @click=${this._apply}>${icon("check")}<span>${t("imp_apply")}</span></button>
@@ -972,6 +973,7 @@ export class MixtapeImport extends LitElement {
           const stats = job.stats;
           const numbers = [
             stats.sure ? t("imp_st_found", { n: stats.sure.toLocaleString(language) }) : "",
+            stats.found_later ? t("imp_st_found_later", { n: stats.found_later.toLocaleString(language) }) : "",
             stats.ratings ? t("imp_st_ratings", { n: stats.ratings.toLocaleString(language) }) : "",
             stats.plays ? t("imp_st_plays", { n: stats.plays.toLocaleString(language) }) : "",
           ]

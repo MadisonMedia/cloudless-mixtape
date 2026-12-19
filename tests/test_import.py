@@ -176,6 +176,8 @@ def test_oml_round_trip_matches_everything(library: Library, songs: list[int]) -
 
 def test_preview_apply_and_undo(library: Library, songs: list[int]) -> None:
     heroes, low, ashes = songs
+    # A second recording of the song: a length a few seconds off is no longer the only one it can be
+    library.upsert_track(track("4", "Ashes to Ashes (Live)", duration=300))
     library.set_rating(low, 40)
     text = (
         "title,artist,duration,rating,loved,plays,addedDate,tags\n"
@@ -268,3 +270,157 @@ def test_a_library_mixtape_leads_takes_what_the_file_holds(library: Library, son
     undone = importer.undo(library, result["job_id"], Actor())
     assert sorted(undone["library"]) == sorted([heroes, low])
     assert not state(library, heroes)["in_library"]
+
+
+# ------------------------------------------------- names written another way, songs found later
+
+
+def test_names_written_another_way_are_found(library: Library) -> None:
+    sync(
+        library,
+        [
+            BackendTrack(
+                item_id="1",
+                uri="library://track/1",
+                title="The Middle",
+                artists=["Zedd", "Maren Morris", "Grey"],
+                duration=184,
+            ),
+            track("2", "Animal", "Kesha", duration=255),
+            track("3", "So What", "P!nk", duration=215),
+            track("4", "All That She Wants", "Ace of Base", version="2015 Remastered Version", duration=211),
+            track("5", "Bist du dabei", "Silbermond", duration=236),
+            track("6", "Weak", "AJR", version="Remix", duration=201),
+        ],
+    )
+    text = (
+        "title,artist,duration\n"
+        'The Middle,"Zedd, Maren Morris & Grey",184\n'  # artists in one cell
+        "Animal,Ke$ha,255\n"
+        "03 - So What,Pink,215\n"  # a track number and another spelling
+        "All That She Wants,Ace of Base,211\n"  # the file names no version: the same length is the same track
+        "Bist Du Dabei,Silbermond,230\n"  # the only recording, another master
+        "Weak,AJR,201\n"  # a remix is another recording, however long
+    )
+    batch, _info = readers.read_csv(text)
+    stats = importer.preview(library, batch, "lib.csv", Actor())["stats"]
+    assert (stats["sure"], stats["unsure"], stats["missing"]) == (5, 1, 0)
+
+
+def test_apple_file_knows_playlist_only_songs_and_album_artists() -> None:
+    data = plistlib.dumps(
+        {
+            "Tracks": {
+                "1": {"Track ID": 1, "Name": "In a Playlist", "Artist": "Someone", "Playlist Only": True},
+                "2": {"Track ID": 2, "Name": "Own File", "Album Artist": "Band"},
+            },
+        }
+    )
+    batch = readers.read_itunes_xml(data)
+    assert batch.entries["1"].in_library is False
+    assert batch.entries["2"].artists == ["Band"] and batch.entries["2"].in_library is True
+
+
+def test_stars_where_there_was_only_a_heart_are_no_conflict(library: Library) -> None:
+    hearted, rated = (r.song_id for r in sync(library, [track("1", "Heroes", favorite=True), track("2", "Low")]))
+    library.set_rating(rated, 80)  # a person's four stars
+    assert state(library, hearted)["rating"] == library.threshold_for(None)
+    batch, _info = readers.read_csv("title,artist,rating\nHeroes,David Bowie,5\nLow,David Bowie,5\n")
+    result = importer.preview(library, batch, "lib.csv", Actor(), {"conflicts": "ask"})
+    assert (result["stats"]["ratings"], result["stats"]["conflicts"]) == (1, 1)
+    importer.apply(library, result["job_id"], Actor())
+    assert state(library, hearted)["rating"] == 100 and state(library, rated)["rating"] == 80
+
+
+def test_a_song_found_later_takes_the_values_of_the_file(library: Library, songs: list[int]) -> None:
+    text = "title,artist,duration,rating,plays,addedDate\nStarman,David Bowie,254,5,30,2012-05-01\n"
+    batch, _info = readers.read_csv(text)
+    result = importer.preview(library, batch, "lib.csv", Actor())
+    assert result["stats"]["missing"] == 1
+    importer.apply(library, result["job_id"], Actor())
+    assert importer.rematch(library)["found"] == 0
+
+    # The song comes up at the service later
+    starman = library.upsert_track(track("9", "Starman", duration=254)).song_id
+    settled = importer.rematch(library)
+    assert settled["found"] == 1 and settled["pushes"]  # five stars are a heart, Music Assistant hears of it
+    after = state(library, starman)
+    assert (after["rating"], after["imported_plays"]) == (100, 30)
+    assert after["added_at"] == int(datetime(2012, 5, 1, tzinfo=UTC).timestamp())
+    job = importer.jobs(library)[0]
+    assert (job["questions"], job["stats"]["found_later"], job["stats"]["missing"]) == (0, 1, 0)
+
+    # Taking the import back takes that back too
+    importer.undo(library, result["job_id"], Actor())
+    back = state(library, starman)
+    assert (back["rating"], back["imported_plays"]) == (None, 0)
+
+
+def test_songs_not_found_are_looked_for_in_a_catalog(library: Library) -> None:
+    sync(library, [track("1", "Heroes", accounts=["apple_music--abc"], provider_ids=[("apple_music", "a1")])])
+    library.set_profile_setting(None, "library_mode", "mixtape")
+    batch, _info = readers.read_csv(
+        "title,artist,duration,rating\nBad Habits,Ed Sheeran,230,4\nShivers,Ed Sheeran,207,\n"
+    )
+    importer.apply(library, importer.preview(library, batch, "lib.csv", Actor())["job_id"], Actor())
+    # A song only heard once has nothing to keep: a long history would otherwise mean thousands of searches
+    played = {"ts": "2026-01-01T10:00:00Z", "ms_played": 200000, "master_metadata_track_name": "Heard Once"}
+    history = json.dumps([{**played, "master_metadata_album_artist_name": "Nobody"}])
+    heard = importer.preview(library, readers.read_spotify_history([history]), "hist.json", Actor())
+    assert heard["stats"]["missing"] == 1
+    importer.apply(library, heard["job_id"], Actor())
+    work = importer.search_work(library, 10)
+    assert [(task["query"], task["provider"]) for task in work] == [
+        ("Ed Sheeran Bad Habits", "apple_music"),
+        ("Ed Sheeran Shivers", "apple_music"),
+    ]
+
+    def catalog(item_id: str, title: str, duration: int) -> BackendTrack:
+        return BackendTrack(
+            item_id="",
+            uri=f"apple_music://track/{item_id}",
+            title=title,
+            artists=["Ed Sheeran"],
+            duration=duration,
+            provider_ids=[("apple_music", item_id)],
+        )
+
+    habits = catalog("c1", "Bad Habits", 231)
+    settled = importer.search_found(library, work[0], habits, True)
+    assert (settled["found"], settled["queued"]) == (1, 1)
+    song = library.song_for_uri("apple_music://track/c1")
+    after = state(library, song)
+    assert after["in_library"] and after["rating"] == 80
+    # A close one is a question whether it is that song
+    assert importer.search_found(library, work[1], catalog("c2", "Shivers", 214), False)["asked"] == 1
+    kinds = {item["kind"] for item in library.open_items()}
+    assert importer.OPEN_MATCH in kinds
+    # Every search is remembered for a week
+    assert [task["query"] for task in importer.search_work(library, 10)] == []
+
+
+def test_a_heart_is_still_a_heart_after_an_import_was_taken_back(library: Library) -> None:
+    hearted = sync(library, [track("1", "Heroes", favorite=True)])[0].song_id
+    batch, _info = readers.read_csv("title,artist,rating\nHeroes,David Bowie,5\n")
+    first = importer.preview(library, batch, "lib.csv", Actor(), {"conflicts": "ask"})
+    importer.apply(library, first["job_id"], Actor())
+    importer.undo(library, first["job_id"], Actor())
+    assert state(library, hearted)["rating"] == library.threshold_for(None)
+    again = importer.preview(library, batch, "lib.csv", Actor(), {"conflicts": "ask"})
+    assert (again["stats"]["ratings"], again["stats"]["conflicts"]) == (1, 0)
+
+
+def test_two_entries_for_one_song_count_together(library: Library, songs: list[int]) -> None:
+    heroes = songs[0]
+    text = (
+        "title,artist,duration,rating,plays,addedDate\n"
+        "Heroes,David Bowie,371,3,10,2015-01-01\n"
+        "Heroes,David Bowie,370,5,4,2012-01-01\n"  # the single, added earlier and liked more
+    )
+    batch, _info = readers.read_csv(text)
+    result = importer.preview(library, batch, "lib.csv", Actor())
+    assert (result["stats"]["sure"], result["stats"]["ratings"], result["stats"]["counts"]) == (2, 1, 1)
+    importer.apply(library, result["job_id"], Actor())
+    after = state(library, heroes)
+    assert (after["rating"], after["imported_plays"]) == (100, 14)
+    assert after["added_at"] == int(datetime(2012, 1, 1, tzinfo=UTC).timestamp())
