@@ -416,7 +416,22 @@ export interface Preset {
   settings: MixSettings;
 }
 
+/** The music server: what it is and what it can do beyond Music Assistant. */
+export interface BackendInfo {
+  kind: string;
+  version: string;
+  /** Whether it is a Music Assistant with Mixtape's additions. */
+  mixtape: boolean;
+  /** song_files, own_files, local_playback, offline_plays, play_item */
+  capabilities: string[];
+  /** The integration whose media players cards control. */
+  player_integration: string;
+}
+
 export interface Snapshot {
+  /** The version of Mixtape's websocket interface; missing before version 1. */
+  api_version?: number;
+  backend?: BackendInfo;
   connected: boolean;
   /** The version of the card the integration serves, as in the `?v=` of its address. */
   frontend_version?: string;

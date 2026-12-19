@@ -549,3 +549,37 @@ async def test_a_player_coming_back_is_noticed_without_its_queue(
     fake_ma.emit("player_updated", "kitchen", {"player_id": "kitchen", "available": True})
     await settle(hass)
     assert playing.player_state("kitchen")["available"] is True
+
+
+async def test_the_snapshot_tells_what_the_server_can_do(
+    hass: HomeAssistant, entry, fake_ma: FakeMusicAssistant, hass_ws_client
+) -> None:
+    # A server with Mixtape's additions
+    fake_ma.capabilities = {  # type: ignore[attr-defined]
+        "version": 2,
+        "queue_files": {"path": "/mixtape/queue_item"},
+        "own_tracks": {"path": "/mixtape/own_track"},
+        "local_playback": {"path": "/mixtape/control", "protocol": 1},
+        "offline_plays": True,
+        "play_item": True,
+    }
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await settle(hass)
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe"})
+    assert (await client.receive_json())["success"]
+    snapshot = (await client.receive_json())["event"]
+    assert snapshot["api_version"] == 1
+    backend = snapshot["backend"]
+    assert backend["mixtape"] is True and backend["player_integration"] == "music_assistant"
+    assert backend["capabilities"] == ["song_files", "own_files", "local_playback", "offline_plays", "play_item"]
+
+    # The interface describes itself
+    await client.send_json_auto_id({"type": f"{DOMAIN}/info"})
+    info = (await client.receive_json())["result"]
+    assert info["api_version"] == 1 and f"{DOMAIN}/subscribe" in info["commands"]
+    assert f"{DOMAIN}/library/list" in info["commands"]
+
+
+async def test_the_official_server_adds_nothing(hass: HomeAssistant, playing) -> None:
+    assert playing.backend_view()["mixtape"] is False and playing.backend_view()["capabilities"] == []

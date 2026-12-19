@@ -4,6 +4,7 @@ import { LitElement, html, nothing } from "lit";
 import { property, state } from "lit/decorators.js";
 
 import { translator, type Key } from "./i18n";
+import { storeFor } from "./store";
 import type { CardConfig, Hass } from "./types";
 
 const SIZES = ["auto", "icon", "mini", "compact", "medium", "large"] as const;
@@ -29,7 +30,9 @@ export class MixtapeCardEditor extends LitElement {
   override render() {
     if (!this.hass) return nothing;
     const t = translator(this.hass);
-    const player = { entity: { filter: { domain: "media_player", integration: "music_assistant" } } };
+    // The players of the music server Mixtape uses, as its snapshot names them
+    const integration = storeFor(this.hass).snapshot?.backend?.player_integration ?? "music_assistant";
+    const player = { entity: { filter: { domain: "media_player", integration } } };
     const schema = [
       { name: "entity", selector: player },
       { name: "size", selector: { select: { mode: "dropdown", options: SIZES.map((size) => ({ value: size, label: t(`ed_size_${size}`) })) } } },

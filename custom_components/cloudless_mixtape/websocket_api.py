@@ -16,7 +16,7 @@ from homeassistant.helpers.json import json_bytes
 import voluptuous as vol
 
 from .apps import AppError
-from .const import DOMAIN
+from .const import API_VERSION, DOMAIN
 from .core.engine import UPCOMING_AUTO, UPCOMING_CHOICES
 from .core.library import (
     CORRECTABLE,
@@ -1560,9 +1560,18 @@ async def ws_app_devices(hass: HomeAssistant, connection: Any, msg: dict[str, An
     return await manager.apps.devices(connection.user)
 
 
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/info"})
+@callback
+def ws_info(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """The interface itself: its version and the commands it knows, also while Mixtape is not set up."""
+    commands = sorted({*_HANDLERS, f"{DOMAIN}/subscribe", f"{DOMAIN}/info"})
+    connection.send_result(msg["id"], {"api_version": API_VERSION, "commands": commands})
+
+
 @callback
 def async_register_websocket(hass: HomeAssistant) -> None:
     for command in (
+        ws_info,
         ws_library_search_elsewhere,
         ws_playlists_change,
         ws_playlists_delete,

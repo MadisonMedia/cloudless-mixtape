@@ -218,6 +218,9 @@ class FakeClient:
         self.listeners.append(callback)
         return lambda: self.listeners.remove(callback)
 
+    async def capabilities(self) -> dict[str, Any]:
+        return dict(getattr(self.server, "capabilities", {}))
+
     async def connect(self) -> dict[str, Any]:
         if not self.server.reachable:
             raise MAConnectionError("unreachable")

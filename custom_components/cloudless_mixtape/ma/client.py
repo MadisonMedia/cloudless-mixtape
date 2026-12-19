@@ -62,6 +62,7 @@ class MAClient:
 
     def __init__(self, session: aiohttp.ClientSession, url: str, token: str) -> None:
         self._session = session
+        self._base = url.rstrip("/")
         self._url = websocket_url(url)
         self._token = token
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -106,6 +107,22 @@ class MAClient:
                 raise MAConnectionError("Music Assistant has not been set up yet")
             raise MAAuthError(answer.get("details") or "Sign-in failed")
         return self.server_info
+
+    async def capabilities(self) -> dict[str, Any]:
+        """What a server with Mixtape's additions offers; empty for the official Music Assistant."""
+        try:
+            async with self._session.get(
+                f"{self._base}/mixtape/capabilities",
+                headers={"Authorization": f"Bearer {self._token}"},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as response:
+                if response.status != 200:
+                    return {}
+                answer = await response.json(content_type=None)
+        except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as err:
+            _LOGGER.debug("No capabilities from Music Assistant: %s", err)
+            return {}
+        return answer if isinstance(answer, dict) else {}
 
     async def _receive(self) -> dict[str, Any]:
         assert self._ws is not None

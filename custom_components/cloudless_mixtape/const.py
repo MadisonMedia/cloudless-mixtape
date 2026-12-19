@@ -32,3 +32,7 @@ DEFAULT_PRESETS: list[tuple[dict[str, str], dict[str, object]]] = [
     ({"de": "Neu & gut", "en": "New & good"}, {"steepness": 2.0, "rating_strength": 2.0}),
     ({"de": "Top 6 Monate", "en": "Top 6 months"}, {"added_last_months": 6, "steepness": 0.0, "rating_strength": 2.0}),
 ]
+
+# The version of Mixtape's websocket interface for cards and apps. Raised when a command or a
+# field changes in a way an older card or app would misread; additions alone do not raise it.
+API_VERSION = 1

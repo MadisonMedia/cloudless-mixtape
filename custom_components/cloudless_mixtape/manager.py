@@ -34,6 +34,7 @@ from homeassistant.util import slugify
 
 from .apps import AppAccess
 from .const import (
+    API_VERSION,
     CONF_PRESET_PLAYLISTS,
     CONF_SYNC_INTERVAL,
     DATABASE_DIR,
@@ -230,6 +231,7 @@ class MixtapeManager:
         self.lyrics_offsets: dict[str, float] = {}  # seconds the lyrics of a queue move later
         self.saved_groups: list[dict[str, Any]] = []  # [{"id", "name", "members": [entity_id]}]
         self.frontend_version: str | None = None  # the card the browsers get, as in its ?v=
+        self.backend_capabilities: dict[str, Any] = {}  # what a Music Assistant with Mixtape's additions offers
         self._lyrics: dict[tuple[str, bool], dict[str, Any]] = {}  # the last lyrics that were asked for
         self._processing: set[str] = set()
         self.client: MAClient | None = None
@@ -980,6 +982,42 @@ class MixtapeManager:
             await self._async_after_backend_change()
             await self._async_refresh_stats()
 
+    async def _async_learn_capabilities(self) -> None:
+        """Ask the server what it adds to Music Assistant. The official one does not know the question."""
+        client = self.client
+        found = await client.capabilities() if client is not None else {}
+        if found != self.backend_capabilities:
+            self.backend_capabilities = found
+            async_dispatcher_send(self.hass, self.signal)
+
+    def backend_view(self) -> dict[str, Any]:
+        """What cards and apps need to know about the music server: what it is and what it can do.
+
+        `capabilities` names what goes beyond Music Assistant: `song_files` (songs of the queue as files),
+        `own_files` (own media one by one, for downloads), `local_playback` (a phone plays alone from its
+        store), `offline_plays` (plays from a time without network) and `play_item` (a stream at once).
+        """
+        found = self.backend_capabilities
+        names = [
+            name
+            for name, present in (
+                ("song_files", "queue_files" in found),
+                ("own_files", "own_tracks" in found),
+                ("local_playback", "local_playback" in found),
+                ("offline_plays", bool(found.get("offline_plays"))),
+                ("play_item", bool(found.get("play_item"))),
+            )
+            if present
+        ]
+        return {
+            "kind": "music_assistant",
+            "version": str(self.server_info.get("server_version") or "") if self.server_info else "",
+            "mixtape": bool(found),
+            "capabilities": names,
+            # The media players cards can control: those of this integration
+            "player_integration": "music_assistant",
+        }
+
     # ------------------------------------------------------------------ players
 
     async def _async_connected(self) -> None:
@@ -987,6 +1025,7 @@ class MixtapeManager:
         backend = self.backend
         if backend is None:
             return
+        await self._async_learn_capabilities()
         try:
             for queue in await backend.queues():
                 await self._async_queue_changed(queue, process=False)
@@ -3791,7 +3830,9 @@ class MixtapeManager:
         """Everything a player surface needs to draw itself, as a profile sees it."""
         profile = profile or self.main_profile
         return {
+            "api_version": API_VERSION,
             "connected": self.connected,
+            "backend": self.backend_view(),
             "frontend_version": self.frontend_version,
             "profile": {"id": profile, "name": self.profile_name(profile), "main": profile == self.main_profile},
             "settings": self.settings_of(profile),
