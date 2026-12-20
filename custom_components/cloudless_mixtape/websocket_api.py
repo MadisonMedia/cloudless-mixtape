@@ -1211,6 +1211,7 @@ async def ws_settings_grouping(
         vol.Optional("library_tap"): vol.In(["actions", "play", "next", "end"]),
         vol.Optional("confirm_replace"): bool,
         vol.Optional("start_tab"): vol.In(["queue", "library", "mix", "last"]),
+        vol.Optional("script"): vol.In(["original", "latin", "both"]),
     }
 )
 async def ws_settings_card(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:

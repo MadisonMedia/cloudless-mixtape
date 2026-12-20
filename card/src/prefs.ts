@@ -25,6 +25,8 @@ export interface Prefs {
   confirm_replace: boolean;
   /** The tab the large player opens with; "last" is the one open before. */
   start_tab: "queue" | "library" | "mix" | "last";
+  /** How names in Cyrillic show: as the service writes them, in German spelling, or both. */
+  script: "original" | "latin" | "both";
   /** How this device shows the card, over the card's own options; unset keeps the card's. */
   display: DisplayPrefs;
 }
@@ -38,7 +40,7 @@ export interface DisplayPrefs {
 }
 
 /** What the profile keeps; everything else stays on this device. */
-const PROFILE_KEYS = ["confirm_library_remove", "library_swipe_right", "room_headings", "radio_source", "library_tap", "confirm_replace", "start_tab"] as const;
+const PROFILE_KEYS = ["confirm_library_remove", "library_swipe_right", "room_headings", "radio_source", "library_tap", "confirm_replace", "start_tab", "script"] as const;
 type ProfileKey = (typeof PROFILE_KEYS)[number];
 type ProfilePrefs = Partial<Pick<Prefs, ProfileKey>>;
 
@@ -59,6 +61,7 @@ const DEFAULTS: Prefs = {
   library_tap: "actions",
   confirm_replace: true,
   start_tab: "queue",
+  script: "original",
   display: {},
 };
 
@@ -86,6 +89,7 @@ function clean(stored: any): Prefs {
   if (["actions", "play", "next", "end"].includes(stored?.library_tap)) prefs.library_tap = stored.library_tap;
   if (typeof stored?.confirm_replace === "boolean") prefs.confirm_replace = stored.confirm_replace;
   if (["queue", "library", "mix", "last"].includes(stored?.start_tab)) prefs.start_tab = stored.start_tab;
+  if (["original", "latin", "both"].includes(stored?.script)) prefs.script = stored.script;
   const display = stored?.display;
   if (display && typeof display === "object") {
     prefs.display = {};

@@ -12,6 +12,7 @@ from custom_components.cloudless_mixtape.core.models import (
     RATING_MODE_STARS,
     SOURCE_BACKEND,
     SOURCE_SEEN,
+    Actor,
     BackendTrack,
 )
 from custom_components.cloudless_mixtape.core.normalize import album_key, artist_key, title_key
@@ -505,3 +506,19 @@ def test_link_refuses_what_makes_no_sense(library: Library) -> None:
         library.link(other, other)
     with pytest.raises(KeyError):
         library.link(other, 999)
+
+
+def test_a_search_finds_cyrillic_names_in_german_spelling(library: Library) -> None:
+    library.upsert_tracks(
+        [
+            BackendTrack(
+                item_id="7", uri="library://track/7", title="Мой мармеладный (Я не права)", artists=["Катя Лель"]
+            )
+        ]
+    )
+    profile = library.main_profile
+    library.set_profile_setting(None, "library_mode", "mixtape")
+    library.set_many_in_library([library.song_for_uri("library://track/7")], True, Actor(profile))
+    for query in ("Katja Lel", "marmeladnyj", "Катя", "Moj marmeladnyj"):
+        found = library.own_items("track", profile, query, False, 10, 0)
+        assert [item["title"] for item in found] == ["Мой мармеладный (Я не права)"], query

@@ -64,6 +64,7 @@ from .normalize import (
     normalize_isrc,
     parse_version,
     search_words,
+    spelled_key,
     title_group,
     title_key,
     without_track_number,
@@ -136,6 +137,9 @@ _UNSTABLE_PROVIDERS = {"library", "builtin", "database"}
 
 _SYNC = Actor(origin=ORIGIN_SYNC)
 
+# What a search in the library compares with: the keys, and the names with Cyrillic in German spelling
+_SEARCHED = "(s.title_key || ' ' || s.artist_key || ' ' || s.album_key)"
+_SPELLED = "spelled(s.title || ' ' || s.artists || ' ' || s.album)"
 _SAME_LENGTH = 2  # seconds two releases of one recording may differ
 _MAYBE_SAME_LENGTH = 10  # up to this, a person is asked
 OPEN_SAME_RECORDING = "same_recording"
@@ -2952,8 +2956,8 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         if rated:
             conditions.append("(ps.rating IS NOT NULL OR ps.favorite = 1)")
         for word in search_words(search or ""):
-            conditions.append("(s.title_key || ' ' || s.artist_key || ' ' || s.album_key) LIKE ?")
-            args.append(f"%{word}%")
+            conditions.append(f"({_SEARCHED} LIKE ? OR {_SPELLED} LIKE ?)")
+            args.extend((f"%{word}%", f"%{spelled_key(word)}%"))
         return (
             f"""FROM songs s LEFT JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = ?
                 WHERE {" AND ".join(conditions)}""",
@@ -3637,8 +3641,8 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         where = ["ps.profile_id = ?", "ps.in_library = 1"]
         args: list[Any] = [pid]
         for word in search_words(search or ""):
-            where.append("(s.title_key || ' ' || s.artist_key || ' ' || s.album_key) LIKE ?")
-            args.append(f"%{word}%")
+            where.append(f"({_SEARCHED} LIKE ? OR {_SPELLED} LIKE ?)")
+            args.extend((f"%{word}%", f"%{spelled_key(word)}%"))
         joined = f"FROM profile_songs ps JOIN songs s ON s.id = ps.song_id WHERE {' AND '.join(where)}"
         with self.db.lock:
             conn = self.db.conn

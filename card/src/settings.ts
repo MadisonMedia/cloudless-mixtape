@@ -1143,6 +1143,15 @@ export class MixtapeSettings extends LitElement {
         </select>
       </div>
       <div class="row">
+        <span>${t("pref_script")}</span>
+        <select aria-label=${t("pref_script")} @change=${(event: Event) => setPref("script", (event.target as HTMLSelectElement).value as Prefs["script"])}>
+          ${(["original", "latin", "both"] as const).map(
+            (value) => html`<option value=${value} ?selected=${prefs.script === value}>${t(`pref_script_${value}`)}</option>`,
+          )}
+        </select>
+      </div>
+      <p class="sub">${t("pref_script_hint")}</p>
+      <div class="row">
         <span>${t("pref_room_headings")}</span>
         <button
           class="switch ${prefs.room_headings ? "on" : ""}"

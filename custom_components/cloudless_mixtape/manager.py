@@ -185,6 +185,7 @@ CARD_PREFS: dict[str, tuple[Any, ...]] = {
     "library_tap": ("actions", "play", "next", "end"),  # what a tap on a song in the library does
     "confirm_replace": (True, False),  # ask before something plays at once over running music
     "start_tab": ("queue", "library", "mix", "last"),  # the tab the large player opens with
+    "script": ("original", "latin", "both"),  # Cyrillic names as the service writes them, in German spelling, or both
 }
 SETTING_NOTIFY = "notify"  # per profile: which news it gets, and where
 NOTIFY_HA = "ha"  # a notification in Home Assistant, as everybody there sees them

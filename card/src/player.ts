@@ -46,6 +46,7 @@ import type {
 } from "./types";
 import { accentOf, ageWords, fmtTime, lsGet, lsSet } from "./util";
 import { getPrefs, onPrefs, setPref, useProfilePrefs, withDisplay } from "./prefs";
+import { scriptData, scriptedHass } from "./script";
 import { waitingToAsk, type Upcoming } from "./waiting";
 
 const TOAST_MS = 5000;
@@ -165,6 +166,10 @@ export class MixtapePlayer extends LitElement {
   private _pull: { x: number; y: number; top: number } | null = null;
 
   private _hass?: Hass;
+  /** Home Assistant as it came, before names were written as the profile chose. */
+  private _rawHass?: Hass;
+  /** Read the snapshot of the shared subscription again, e.g. after the way of writing names changed. */
+  private _takeSnapshot?: () => void;
   private _unsubscribe: (() => void) | null = null;
   private _observer?: ResizeObserver;
   private _volumeTimer: number | undefined;
@@ -226,8 +231,10 @@ export class MixtapePlayer extends LitElement {
 
   set hass(hass: Hass) {
     const old = this._hass;
-    this._hass = hass;
-    if (this._dialogElement) this._dialogElement.hass = hass;
+    this._rawHass = hass;
+    // Every part of the card sees names written as the profile chose
+    this._hass = scriptedHass(hass, getPrefs().script);
+    if (this._dialogElement) this._dialogElement.hass = this._hass;
     if (this.isConnected) this._connectStore();
     // Home Assistant hands over a new object on every change anywhere in the house
     if (!old || this._relevant(old, hass)) this.requestUpdate();
@@ -255,7 +262,12 @@ export class MixtapePlayer extends LitElement {
     // The large player on a page of its own opens with the tab the profile chose
     if (!this.dialog && !this.openItem && !this._started) this.tab = this._startTab();
     this._started = true;
-    this._stopPrefs = onPrefs(() => this.requestUpdate());
+    this._stopPrefs = onPrefs(() => {
+      // Another way of writing names: every part gets Home Assistant and the snapshot anew
+      if (this._rawHass) this.hass = this._rawHass;
+      this._takeSnapshot?.();
+      this.requestUpdate();
+    });
     this._observer = new ResizeObserver((entries) => this._measure(entries[0].contentRect.width));
     this._observer.observe(this);
   }
@@ -282,7 +294,7 @@ export class MixtapePlayer extends LitElement {
     if (this._unsubscribe || !this._hass) return;
     const store = storeFor(this._hass);
     const take = () => {
-      this._snapshot = store.snapshot;
+      this._snapshot = scriptData(store.snapshot, getPrefs().script);
       this._error = store.error;
       // How the card behaves belongs to the profile: its values come with the snapshot
       const snapshot = store.snapshot;
@@ -297,6 +309,7 @@ export class MixtapePlayer extends LitElement {
         if (!reported || (reported.length === shown.tags.length && reported.every((id) => shown.tags.includes(id)))) this._songTags = null;
       }
     };
+    this._takeSnapshot = take;
     this._unsubscribe = store.subscribe(take);
     take();
   }

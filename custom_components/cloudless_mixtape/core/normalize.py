@@ -166,6 +166,11 @@ def similar(first: str, second: str) -> float:
     return SequenceMatcher(None, first, second).ratio()
 
 
+def spelled_key(text: str | None) -> str:
+    """A text folded like the keys, with Cyrillic in German spelling first: what a search compares with."""
+    return _fold(latin(text or ""))
+
+
 def search_words(query: str) -> list[str]:
     """The words of a search, folded like the keys, so "Beyoncé" finds "beyonce"."""
     return _fold(query or "").split()

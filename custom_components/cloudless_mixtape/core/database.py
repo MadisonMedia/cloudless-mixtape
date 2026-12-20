@@ -8,6 +8,8 @@ from pathlib import Path
 import sqlite3
 import threading
 
+from .normalize import spelled_key
+
 SCHEMA_VERSION = 13
 
 _SCHEMA_V1 = """
@@ -582,6 +584,8 @@ class Database:
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
             conn.row_factory = sqlite3.Row
+            # Names in German spelling for searches, so Cyrillic songs are found under either name
+            conn.create_function("spelled", 1, spelled_key, deterministic=True)
             conn.execute("PRAGMA foreign_keys = ON")
             if self.path != ":memory:":
                 conn.execute("PRAGMA journal_mode = WAL")
