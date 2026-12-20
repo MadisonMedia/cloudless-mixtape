@@ -364,3 +364,21 @@ async def test_an_uploaded_file_is_at_its_account_already(
     assert await manager._async_flush_pushes() == 1
     assert fake_ma.added == []
     assert await hass.async_add_executor_job(library.pending_pushes) == []
+
+
+async def test_a_song_only_an_own_file_has_is_no_failure_at_the_service(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    ws = await hass_ws_client(hass)
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="take"))["success"]
+    own = BackendTrack(
+        item_id="", uri="filesystem_local--music://track/a.mp3", title="Own", artists=["Me"],
+        provider_ids=[("filesystem_local", "a.mp3")],
+    )  # fmt: skip
+    library = manager.library
+    song = await hass.async_add_executor_job(library.song_for_track, own, True)
+    await hass.async_add_executor_job(library.set_many_in_library, [song], True, Actor(manager.main_profile))
+    assert await hass.async_add_executor_job(library.library_pushes, manager.main_profile, [song], True)
+    assert await manager._async_flush_pushes() == 1
+    assert fake_ma.added == []
+    assert await hass.async_add_executor_job(library.failed_pushes, manager.main_profile) == 0

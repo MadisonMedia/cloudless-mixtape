@@ -699,6 +699,11 @@ class MixtapeManager:
                             await self.hass.async_add_executor_job(self.library.push_done, account, song_id)
                             done += 1
                             continue
+                        if not catalog and push.get("own_file"):
+                            # Only an own file has the song: it is in the library through the file, nothing to tell
+                            await self.hass.async_add_executor_job(self.library.push_done, account, song_id)
+                            done += 1
+                            continue
                         if not catalog:
                             # Not in this service's catalog as far as Mixtape knows
                             await self.hass.async_add_executor_job(

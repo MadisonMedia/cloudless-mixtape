@@ -715,6 +715,13 @@ class LibraryModes:
                         (row["song_id"], self.backend),
                     )
                 ]
+                # An own file the library holds: a service has nothing to take when its catalog lacks the song
+                own_file = any(
+                    is_file_provider(r["kind"].removeprefix("id:"))
+                    for r in conn.execute(
+                        "SELECT kind FROM identifiers WHERE song_id = ? AND kind LIKE 'id:%'", (row["song_id"],)
+                    )
+                )
                 result.append(
                     {
                         "account": row["account"],
@@ -724,6 +731,7 @@ class LibraryModes:
                         "provider_ids": provider_ids,
                         "library_items": items,
                         "tries": row["tries"],
+                        "own_file": own_file,
                     }
                 )
         return result
