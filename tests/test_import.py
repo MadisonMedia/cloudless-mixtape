@@ -424,3 +424,24 @@ def test_two_entries_for_one_song_count_together(library: Library, songs: list[i
     after = state(library, heroes)
     assert (after["rating"], after["imported_plays"]) == (100, 14)
     assert after["added_at"] == int(datetime(2012, 1, 1, tzinfo=UTC).timestamp())
+
+
+def test_album_title_and_length_find_own_files_named_otherwise(library: Library) -> None:
+    sync(
+        library,
+        [
+            track("1", "Louise", "Eisblume", album="Unter dem Eis", duration=212),
+            track("2", "Willkommen", "Rosenstolz", duration=261),
+            track("3", "Harder Than You Know", "Escape the Fate", album="This War Is Ours", duration=260),
+        ],
+    )
+    text = (
+        "title,artist,album,duration\n"
+        "Louise,Eisblumen,Unter dem Eis,212\n"  # the upload carries another artist
+        "Rosenstolz - Willkommen,Various,Sommersturm,261\n"  # the artist is in the title
+        "Harder Than You Know,,This War Is Ours,260\n"  # no artist at all
+        "Louise,Eisblumen,Unter dem Eis,230\n"  # another length is another recording
+    )
+    batch, _info = readers.read_csv(text)
+    stats = importer.preview(library, batch, "lib.csv", Actor())["stats"]
+    assert (stats["sure"], stats["missing"]) == (3, 1)

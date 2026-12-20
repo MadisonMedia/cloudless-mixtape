@@ -9,7 +9,7 @@ Plain Python on top of the Library; no Home Assistant.
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import sqlite3
 from typing import TYPE_CHECKING, Any
@@ -18,7 +18,10 @@ from .models import ORIGIN_LEGACY, ORIGIN_SYNC, ORIGIN_SYSTEM, ORIGIN_UNDO, Acto
 from .modes import MODE_MIXTAPE
 from .normalize import (
     SAME_PERFORMANCE,
+    album_key,
     artists_alike,
+    compact_title,
+    many_artists,
     normalize_isrc,
     parse_version,
     title_group,
@@ -63,22 +66,44 @@ class TitleIndex:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
         self._by_base: dict[str, list[dict[str, Any]]] | None = None
+        self._by_album: dict[str, list[dict[str, Any]]] = {}
 
     def _build(self) -> dict[str, list[dict[str, Any]]]:
         by_base: dict[str, list[dict[str, Any]]] = {}
         for row in self._conn.execute(
-            "SELECT id, title, version, artists, duration, version_kind, in_library FROM songs ORDER BY in_library DESC, id"
+            """SELECT id, title, version, artists, album_key, duration, version_kind, in_library FROM songs
+               ORDER BY in_library DESC, id"""
         ):
             base = parse_version(row["title"], row["version"])[0]
-            by_base.setdefault(base, []).append(
-                {
-                    "id": row["id"],
-                    "artists": json.loads(row["artists"] or "[]"),
-                    "duration": row["duration"],
-                    "version_kind": row["version_kind"],
-                }
-            )
+            song = {
+                "id": row["id"],
+                "artists": json.loads(row["artists"] or "[]"),
+                "duration": row["duration"],
+                "version_kind": row["version_kind"],
+                "compact": compact_title(row["title"], row["version"]),
+            }
+            by_base.setdefault(base, []).append(song)
+            if row["album_key"] and row["duration"]:
+                self._by_album.setdefault(row["album_key"], []).append(song)
         return by_base
+
+    def on_album(self, entry: ImportEntry) -> int | None:
+        """The one song of the entry's album with its title and its length to the second, whoever the artists are.
+
+        Own files uploaded to a service often carry other artists there ("Soundtrack" for "Various",
+        "Eisblume" for "Eisblumen"); album, title and length still tell.
+        """
+        if self._by_base is None:
+            self._by_base = self._build()
+        if not entry.album or not entry.duration:
+            return None
+        titles = {compact_title(title, entry.version) for title in (entry.title, without_track_number(entry.title))}
+        found = {
+            song["id"]
+            for song in self._by_album.get(album_key(entry.album), [])
+            if song["compact"] in titles and abs(song["duration"] - entry.duration) <= EXACT_SECONDS
+        }
+        return found.pop() if len(found) == 1 else None
 
     def find(self, entry: ImportEntry) -> list[dict[str, Any]]:
         """Songs with the entry's title whose artists are alike, however the names are split or written."""
@@ -150,8 +175,11 @@ def match_entry(
             ).fetchone()
             if row is not None:
                 return int(row["song_id"]), "uri", SURE
-    if not entry.title or not entry.artists:
+    if not entry.title:
         return None, "", ""
+    if not entry.artists:
+        on_album = index.on_album(entry) if index is not None else None
+        return (on_album, "album", SURE) if on_album is not None else (None, "", "")
     akey, base, kind, _label = title_group(entry.title, entry.version, entry.artists, entry.album)
     title = conn.execute("SELECT id FROM titles WHERE artist_key = ? AND base_key = ?", (akey, base)).fetchone()
     found = None
@@ -167,9 +195,24 @@ def match_entry(
         other = _pick(index.find(entry), stripped_kind, entry.duration)
         if other is not None and (found is None or other[1] == SURE):
             found = other
+    if found is None and index is not None:
+        on_album = index.on_album(entry)
+        if on_album is not None:
+            return on_album, "album", SURE
+        if many_artists(entry.artists) and " - " in entry.title:
+            # "Various" with "Rosenstolz - Willkommen": the artist is in the title
+            return match_entry(conn, library, _named(entry), index)
     if found is None:
         return None, "", ""
     return found[0], "name", found[1]
+
+
+def _named(entry: ImportEntry) -> ImportEntry:
+    """An entry of "various artists" whose title is "Artist - Title", with that artist and title."""
+    if not many_artists(entry.artists) or " - " not in entry.title:
+        return entry
+    artist, title = (part.strip() for part in entry.title.split(" - ", 1))
+    return replace(entry, artists=[artist], title=title)
 
 
 def preview(library: Library, batch: ImportBatch, name: str, actor: Actor, rules: dict[str, Any] | None = None) -> dict:
@@ -700,16 +743,17 @@ def search_work(library: Library, limit: int) -> list[dict[str, Any]]:
             account = services[pid]
             if account is None:
                 continue
-            title = without_track_number(str(data["title"]))
+            entry = _named(_entry(data))
+            title = without_track_number(entry.title)
             work.append(
                 {
                     "item_id": item["id"],
                     "provider": account["provider"],
                     "account": account["id"],
-                    "query": " ".join(filter(None, [str(data["artists"][0]), title])),
+                    "query": " ".join(filter(None, [entry.artists[0], title])),
                     "title": title,
-                    "version": data.get("version") or "",
-                    "artists": data["artists"],
+                    "version": entry.version,
+                    "artists": entry.artists,
                     "duration": data.get("duration") or 0,
                     "isrcs": (data.get("ids") or {}).get("isrc") or [],
                 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 import unicodedata
 
@@ -98,6 +99,32 @@ def without_track_number(title: str) -> str:
     """A title without the track number a file name put in front of it; the title itself if that is all."""
     stripped = _TRACK_NUMBER.sub("", title or "")
     return stripped if stripped.strip() else title
+
+
+# Names that stand for many artists: the real one is then often in the title ("Rosenstolz - Willkommen")
+_MANY_ARTISTS = frozenset(
+    {"various", "various artists", "va", "verschiedene interpreten", "verschiedene kunstler", "diverse", "soundtrack"}
+)
+
+
+def many_artists(artists: list[str]) -> bool:
+    """Whether a list of artists only says "various artists"."""
+    return len(artists) == 1 and _fold(artists[0]) in _MANY_ARTISTS
+
+
+def compact_title(title: str, version: str = "") -> str:
+    """A title without version markers, spaces and a leading "The": "WeAre Young" and "We Are Young" are alike."""
+    words = parse_version(title, version)[0].split()
+    if len(words) > 1 and words[0] == "the":
+        words = words[1:]
+    return "".join(words)
+
+
+def similar(first: str, second: str) -> float:
+    """How alike two texts are, from 0 to 1, for small differences such as a typing error."""
+    if not first or not second:
+        return 0.0
+    return SequenceMatcher(None, first, second).ratio()
 
 
 def search_words(query: str) -> list[str]:

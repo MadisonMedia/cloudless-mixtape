@@ -145,3 +145,41 @@ def test_a_track_said_to_be_another_song_is_not_asked_about_again(library: Libra
     library.resolve_open_item(again["id"], "ignore")
     assert library.catalog_found(task, found("One", "s8", 214), False) == "missing"
     assert asked() == []
+
+
+def test_a_file_spelling_the_song_otherwise_is_the_song_at_the_same_length() -> None:
+    def found(title: str, artist: str, duration: int, item: str) -> BackendTrack:
+        return BackendTrack(
+            item_id="", uri=f"apple_music://track/{item}", title=title, artists=[artist], duration=duration,
+            provider_ids=[("apple_music", item)],
+        )  # fmt: skip
+
+    def look(title: str, artist: str, duration: int, results: list[BackendTrack]) -> tuple[str | None, bool]:
+        song = {"title": title, "artists": [artist], "duration": duration}
+        track, sure = catalog.best_match(song, results, "apple_music", unnamed_version=True)
+        return (track.uri if track else None), sure
+
+    young = [found("We Are Young", "3OH!3", 198, "1")]
+    assert look("WeAre Young", "3OH!3", 198, young) == ("apple_music://track/1", True)
+    assert look(
+        "Sharpest Lives", "My Chemical Romance", 200, [found("The Sharpest Lives", "My Chemical Romance", 200, "2")]
+    )[1]
+    assert look("Louise", "Eisblumen", 212, [found("Louise", "Eisblume", 212, "3")])[1]
+    # A second off is no longer the same track, and another song of the same length is not either
+    assert look("WeAre Young", "3OH!3", 205, young) == (None, False)
+    assert look("Punkbitch", "Sada Baby", 231, [found("Punk Bitch", "3OH!3", 231, "4")]) == (None, False)
+
+
+def test_a_version_in_words_mixtape_does_not_know_and_a_song_on_two_releases() -> None:
+    def found(title: str, duration: int, item: str) -> BackendTrack:
+        return BackendTrack(
+            item_id="", uri=f"apple_music://track/{item}", title=title, artists=["Sha"], duration=duration,
+            provider_ids=[("apple_music", item)],
+        )  # fmt: skip
+
+    twice = [found("Verdammt ich lieb' dich", 185, "1"), found("Verdammt Ich Lieb Dich", 185, "2")]
+    song = {"title": "Verdammit Ich Lieb Dich", "artists": ["Sha"], "duration": 185}
+    track, sure = catalog.best_match(song, twice, "apple_music", unnamed_version=True)
+    assert track is not None and track.uri == "apple_music://track/1" and sure
+    song = {"title": "Neider machen Leute (Version 2017)", "artists": ["Sha"], "duration": 147}
+    assert catalog.best_match(song, [found("Neider machen Leute", 147, "3")], "apple_music", unnamed_version=True)[1]

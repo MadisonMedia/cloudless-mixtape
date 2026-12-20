@@ -14,7 +14,16 @@ from typing import TYPE_CHECKING, Any
 
 from .models import Actor, BackendTrack
 from .modes import DIRECTION_MIRROR, OPEN_ACCOUNT_REMOVED, PUSH_ADD
-from .normalize import SAME_PERFORMANCE, artists_alike, normalize_isrc, parse_version
+from .normalize import (
+    SAME_PERFORMANCE,
+    artists_alike,
+    compact_title,
+    loose_artist_tokens,
+    normalize_isrc,
+    parse_version,
+    similar,
+    title_key,
+)
 
 if TYPE_CHECKING:
     from .library import Library
@@ -22,6 +31,7 @@ if TYPE_CHECKING:
 SURE_SECONDS = 3
 UNSURE_SECONDS = 10
 EXACT_SECONDS = 1  # the same length to the second
+ALIKE = 0.85  # titles or names this alike differ only by their spelling
 RECHECK = 7 * 86400  # a song not found is looked for again after a week
 OPEN_CATALOG_MATCH = "catalog_match"
 REASON_MIRROR = "mirror"
@@ -56,12 +66,47 @@ def best_match(
             close.append((gap if their_kind == kind else max(gap, SURE_SECONDS + 1), track))
         if gap <= EXACT_SECONDS and kind in SAME_PERFORMANCE and their_kind in SAME_PERFORMANCE:
             exact.append(track)
+    if close:
+        gap, track = min(close, key=lambda pair: pair[0])
+        if gap <= SURE_SECONDS:
+            return track, True
+        if unnamed_version and exact:
+            return exact[0], True  # several of the same length are one recording on several releases
+    if unnamed_version:
+        # A file's own spelling: "WeAre Young", "Sharpest Lives", "Eisblumen" for "Eisblume". The same
+        # length to the second with a title and artist nearly the same is the song.
+        alike = _written_alike(song, candidates, kind)
+        if alike is not None:
+            return alike, True
     if not close:
         return None, False
-    gap, track = min(close, key=lambda pair: pair[0])
-    if gap > SURE_SECONDS and unnamed_version and len({t.uri or id(t) for t in exact}) == 1:
-        return exact[0], True
-    return track, gap <= SURE_SECONDS
+    return track, False
+
+
+def _written_alike(song: dict[str, Any], candidates: list[BackendTrack], kind: str) -> BackendTrack | None:
+    """A result of the same length that differs from the song only by its spelling, if there is one."""
+    if not song.get("duration") or kind not in SAME_PERFORMANCE:
+        return None
+    titles = _spellings(song["title"], song.get("version") or "")
+    artist = " ".join(sorted(loose_artist_tokens(song["artists"])))
+    for track in candidates:
+        if not track.duration or abs(int(song["duration"]) - int(track.duration)) > EXACT_SECONDS:
+            continue
+        if parse_version(track.title, track.version or "")[1] not in SAME_PERFORMANCE:
+            continue
+        theirs = _spellings(track.title, track.version or "")
+        if max(similar(a, b) for a, b in zip(titles, theirs, strict=True)) < ALIKE:
+            continue
+        their_artist = " ".join(sorted(loose_artist_tokens(track.artists)))
+        if artists_alike(song["artists"], track.artists) or similar(artist, their_artist) >= ALIKE:
+            return track  # the first, as the service ranks them: several are one recording on several releases
+    return None
+
+
+def _spellings(title: str, version: str) -> tuple[str, str]:
+    """A title without version markers, and without anything in brackets: "(Version 2017)" or "[Alternative
+    Version]" name a version too, but not in words Mixtape knows."""
+    return compact_title(title, version), title_key(title).replace(" ", "")
 
 
 class LibraryCatalog:
