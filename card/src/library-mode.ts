@@ -15,7 +15,7 @@ type How = "take" | "empty" | "resume";
 type OnlyMixtape = "add" | "keep" | "discard";
 type OnlyBackend = "show" | "remove";
 
-const DIRECTIONS: SyncDirection[] = ["read", "both", "mirror"];
+const DIRECTIONS: SyncDirection[] = ["read", "both", "mirror", "catalog"];
 const ON_REMOVED: OnRemoved[] = ["report", "remove", "readd"];
 
 /** Reading alone cannot put a song back at the service; mirroring takes nothing out of Mixtape. */
@@ -427,8 +427,24 @@ export class MixtapeLibraryMode extends LitElement {
         </select>
       </div>
       <p class="sub">${t(`lm_dir_hint_${effective}` as Key)}</p>
-      ${account.can_remove === false && effective !== "read" ? html`<p class="sub">${t("lm_cannot_remove", { name: label })}</p>` : nothing}
-      <div class="row">
+      ${account.can_remove === false && effective !== "read" && effective !== "catalog"
+        ? html`<p class="sub">${t("lm_cannot_remove", { name: label })}</p>`
+        : nothing}
+      ${effective === "catalog" ? nothing : this._renderOnRemoved(t, account, label, busy, effective, onRemoved, removedDefault)}
+    </div>`;
+  }
+
+  /** What a song dropped at the service means; a catalog of own files has no answer to give. */
+  private _renderOnRemoved(
+    t: Translate,
+    account: SyncAccount,
+    label: string,
+    busy: boolean,
+    effective: SyncDirection,
+    onRemoved: OnRemoved | null,
+    removedDefault: OnRemoved,
+  ): TemplateResult {
+    return html`<div class="row">
         <span>${t("lm_on_removed")}</span>
         <select
           aria-label="${t("lm_on_removed")}: ${label}"
@@ -443,8 +459,7 @@ export class MixtapeLibraryMode extends LitElement {
             (value) => html`<option value=${value} ?selected=${onRemoved === value}>${t(`lm_rem_${value}` as Key)}</option>`,
           )}
         </select>
-      </div>
-    </div>`;
+      </div>`;
   }
 
   // ---------------------------------------------------------------- actions

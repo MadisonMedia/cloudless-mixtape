@@ -162,3 +162,61 @@ def test_a_second_account_mirrors_by_default(base: Library) -> None:
     assert accounts == {APPLE: "both", SPOTIFY: "mirror"}
     with pytest.raises(ValueError):
         base.set_account_sync(APPLE, "sideways", None)
+
+
+# ------------------------------------------------------------------ own files
+
+
+FILES = "filesystem_local--music"
+
+
+def file_track(item_id: str, title: str, artists: list[str], duration: int) -> BackendTrack:
+    return BackendTrack(
+        item_id=item_id, uri=f"library://track/{item_id}", title=title, artists=artists, accounts=[FILES],
+        duration=duration, provider_ids=[("filesystem_local", f"{item_id}/{title}.mp3")],
+    )  # fmt: skip
+
+
+def test_own_files_are_a_catalog(base: Library) -> None:
+    base.switch_mode(None, modes.MODE_MIXTAPE, modes.TAKE)
+    # More files than songs at Apple: Apple still goes both ways, the files are a catalog
+    many = [file_track(str(10 + n), f"File {n}", ["Band"], 180 + n) for n in range(5)]
+    sync(base, [*BASE, *many[:1]])
+    counts = sync(base, [*BASE, *many])
+    assert counts["added"] == 0 and titles(base) == {"One", "Two"}
+    accounts = {account["id"]: account for account in base.account_settings()}
+    assert accounts[FILES]["effective_direction"] == modes.DIRECTION_CATALOG
+    assert accounts[APPLE]["effective_direction"] == modes.DIRECTION_BOTH
+    assert accounts[FILES]["extra"] == 0
+    # A file a person adds is in the library; nothing goes to the folder, and aligning leaves it alone
+    added = song(base, "File 1")
+    base.set_many_in_library([added], True, Actor())
+    assert base.library_pushes(base.main_profile, [added], True) == 1  # only to Apple
+    assert {p["account"] for p in base.pending_pushes()} == {APPLE}
+    assert base.align_accounts() == 0
+    # Files that go away change no library
+    assert sync(base, [*BASE, *many[:2]])["removed"] == 0 and "File 1" in titles(base)
+
+
+def test_own_files_join_the_songs_a_service_has(library: Library) -> None:
+    apple = [
+        BackendTrack(item_id="1", uri="library://track/1", title="Мой мармеладный (Я не права)", artists=["Катя Лель"],
+                     accounts=[APPLE], duration=223, provider_ids=[("apple_music", "i.up1")]),
+        BackendTrack(item_id="2", uri="library://track/2", title="02_Haifischbecken", artists=["ENNIO"],
+                     accounts=[APPLE], duration=180, provider_ids=[("apple_music", "i.up2")]),
+    ]  # fmt: skip
+    files = [
+        file_track("11", "Moj marmeladnyj (Ja ne prawa)", ["Katja Lel"], 225),  # German spelling of the Cyrillic
+        file_track("12", "Haifischbecken", ["ENNIO"], 180),  # without the track number Apple kept
+        file_track("13", "Haifischbecken", ["Somebody Else"], 180),  # another artist stays apart
+    ]
+    sync(library, [*apple, *files])
+    assert library.link_files() == 2
+    marmalade = library.song_for_uri("library://track/1")
+    assert library.song_for_uri("library://track/11") == marmalade
+    assert library.song_for_uri("library://track/12") == library.song_for_uri("library://track/2")
+    assert library.song_for_uri("library://track/13") != library.song_for_uri("library://track/2")
+    # The service names the song; the file does not rename it on the next comparison
+    sync(library, [*apple, *files])
+    assert library.get_song(marmalade)["title"] == "Мой мармеладный (Я не права)"
+    assert library.link_files() == 0

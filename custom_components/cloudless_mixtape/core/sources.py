@@ -17,7 +17,7 @@ import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from .models import Actor
-from .modes import MODE_MIXTAPE, SETTING_LIBRARY_MODE
+from .modes import MODE_MIXTAPE, SETTING_LIBRARY_MODE, is_file_provider
 
 if TYPE_CHECKING:
     from .library import Library
@@ -53,8 +53,12 @@ class LibrarySources:
         for row in rows:
             owner = row["profile_id"] if row["profile_id"] is not None else main
             own = owner == pid
-            if own or row["shared"] or row["id"] in shares or owner not in led:
-                usable.append({"id": row["id"], "provider": row["provider"], "own": own, "owner": owner})
+            # Own files are a catalog for the household, like a service everybody may play from
+            files = is_file_provider(row["provider"])
+            if own or files or row["shared"] or row["id"] in shares or owner not in led:
+                usable.append(
+                    {"id": row["id"], "provider": row["provider"], "own": own, "owner": owner, "files": files}
+                )
         order = self._source_order(conn, pid, usable)
         rank = {provider: index for index, provider in enumerate(order)}
         usable.sort(key=lambda entry: (rank.get(entry["provider"], len(rank)), not entry["own"]))

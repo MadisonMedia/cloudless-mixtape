@@ -177,7 +177,8 @@ class LibraryCatalog:
                     if uri is not None or len(work) >= limit:
                         continue
                     for account in usable:
-                        if song_id in self._recently_checked(conn, account["provider"], now):
+                        # Own files cannot be searched for more: Music Assistant holds all of them already
+                        if account["files"] or song_id in self._recently_checked(conn, account["provider"], now):
                             continue
                         work.append({"song_id": song_id, "provider": account["provider"], "account": account["id"],
                                      "reason": REASON_UNAVAILABLE})  # fmt: skip

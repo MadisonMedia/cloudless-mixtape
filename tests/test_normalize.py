@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from custom_components.cloudless_mixtape.core import normalize
 from custom_components.cloudless_mixtape.core.normalize import (
     album_key,
     artist_key,
@@ -117,3 +118,14 @@ def test_grouping_levels() -> None:
     assert groups_at("remaster", "edits") and not groups_at("remaster", "none")
     assert groups_at("remix", "all") and not groups_at("remix", "edits")
     assert groups_at("original", "none")
+
+
+def test_cyrillic_in_german_spelling() -> None:
+    assert normalize.latin("Катя Лель") == "Katja Lel"
+    assert normalize.latin("Женское счастье") == "Schenskoje stschastje"
+    assert normalize.latin("Верка Сердючка") == "Werka Serdjutschka"
+    assert normalize.latin("Heroes") == "Heroes"
+    assert normalize.compact_title("Мой мармеладный (Я не права)") == normalize.compact_title(
+        "Moj marmeladnyj (Ja ne prawa)"
+    )
+    assert normalize.artists_alike(["Катя Лель"], ["Katja Lel"])

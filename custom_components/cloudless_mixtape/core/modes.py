@@ -32,7 +32,11 @@ MODES = (MODE_MA, MODE_MIXTAPE)
 DIRECTION_READ = "read"  # take what the service has, tell it nothing
 DIRECTION_BOTH = "both"
 DIRECTION_MIRROR = "mirror"  # make the service look like Mixtape, take nothing from it
-DIRECTIONS = (DIRECTION_READ, DIRECTION_BOTH, DIRECTION_MIRROR)
+# Own files: everything there can be found and played, a library holds only what a person adds; nothing goes back
+DIRECTION_CATALOG = "catalog"
+DIRECTIONS = (DIRECTION_READ, DIRECTION_BOTH, DIRECTION_MIRROR, DIRECTION_CATALOG)
+# Music Assistant's providers for own files: it puts every file into its library, so they are a catalog
+FILE_PROVIDERS = ("filesystem_",)
 
 REMOVED_REPORT = "report"  # ask in the open questions
 REMOVED_REMOVE = "remove"  # take it out of Mixtape's library too
@@ -71,6 +75,24 @@ SOURCE_ACCOUNT = "account"
 
 def default_on_removed(direction: str) -> str:
     return REMOVED_READD if direction == DIRECTION_MIRROR else REMOVED_REPORT
+
+
+def is_file_provider(provider: str | None) -> bool:
+    """Whether an account is a folder of own files rather than a service."""
+    return bool(provider) and str(provider).startswith(FILE_PROVIDERS)
+
+
+def _default_directions(rows: list[sqlite3.Row]) -> list[str]:
+    """What each account of a profile is compared in unless set: own files are a catalog; of the services the
+    biggest goes both ways, the others are mirrored."""
+    found, first = [], True
+    for row in rows:
+        if is_file_provider(row["provider"]):
+            found.append(DIRECTION_CATALOG)
+        else:
+            found.append(DIRECTION_BOTH if first else DIRECTION_MIRROR)
+            first = False
+    return found
 
 
 class LibraryModes:
@@ -119,9 +141,9 @@ class LibraryModes:
                 )
             }
         result = []
-        for index, row in enumerate(rows):
+        for row, default in zip(rows, _default_directions(rows), strict=True):
             direction = row["direction"] if row["direction"] in DIRECTIONS else None
-            effective = direction or (DIRECTION_BOTH if index == 0 else DIRECTION_MIRROR)
+            effective = direction or default
             on_removed = row["on_removed"] if row["on_removed"] in ON_REMOVED else None
             result.append(
                 {
@@ -130,12 +152,13 @@ class LibraryModes:
                     "name": row["name"],
                     "songs": row["songs"],
                     "direction": direction,
-                    "default_direction": DIRECTION_BOTH if index == 0 else DIRECTION_MIRROR,
+                    "default_direction": default,
                     "effective_direction": effective,
                     "on_removed": on_removed,
                     "effective_on_removed": on_removed or default_on_removed(effective),
-                    # What the account holds beyond the library, and what is on its way out at Music Assistant
-                    "extra": len(extra.get(row["id"], set())),
+                    # What the account holds beyond the library, and what is on its way out at Music Assistant;
+                    # a catalog holds more than any library by its nature
+                    "extra": 0 if effective == DIRECTION_CATALOG else len(extra.get(row["id"], set())),
                     "removing": removing.get(row["id"], 0),
                     # Removed in Mixtape, but the service keeps it and Music Assistant cannot delete there
                     "left": left.get(row["id"], 0),
@@ -194,7 +217,7 @@ class LibraryModes:
             return False
         with self.db.lock:
             directions = self._directions(self.db.conn, pid)
-        return any(direction != DIRECTION_READ for direction, _removed in directions.values())
+        return any(direction not in (DIRECTION_READ, DIRECTION_CATALOG) for direction, _removed in directions.values())
 
     def align_accounts(self: Library, profile: int | None = None) -> int:
         """Make the accounts of a Mixtape-led library hold no more than the library: queue the removal of the rest.
@@ -208,7 +231,7 @@ class LibraryModes:
             extra = self._extra_at_accounts(conn, pid)
             queued = 0
             for account, (direction, _removed) in self._directions(conn, pid).items():
-                if direction == DIRECTION_READ or not extra.get(account):
+                if direction in (DIRECTION_READ, DIRECTION_CATALOG) or not extra.get(account):
                     continue
                 queued += self._queue_pushes(conn, account, sorted(extra[account]), PUSH_REMOVE, now=None)
             return queued
@@ -223,9 +246,10 @@ class LibraryModes:
     def _directions(self: Library, conn: sqlite3.Connection, pid: int) -> dict[str, tuple[str, str]]:
         """Each account of a profile: (direction, what to do when the service drops a song)."""
         found = {}
-        for index, row in enumerate(self._accounts_by_size(conn, pid)):
+        rows = self._accounts_by_size(conn, pid)
+        for row, default in zip(rows, _default_directions(rows), strict=True):
             direction = row["direction"] if row["direction"] in DIRECTIONS else None
-            direction = direction or (DIRECTION_BOTH if index == 0 else DIRECTION_MIRROR)
+            direction = direction or default
             on_removed = row["on_removed"] if row["on_removed"] in ON_REMOVED else default_on_removed(direction)
             found[row["id"]] = (direction, on_removed)
         return found
@@ -428,7 +452,7 @@ class LibraryModes:
         mine = sorted(here - there)
         theirs = sorted(there - here)
         directions = self._directions(conn, pid)
-        main_account = next(iter(directions), None)
+        main_account = next((a for a, (d, _r) in directions.items() if d != DIRECTION_CATALOG), None)
         if only_mixtape == ONLY_MIXTAPE_ADD and main_account is not None:
             # They stay in the library until the backend has them, then they follow the account
             self._queue_pushes(conn, main_account, mine, PUSH_ADD, now)
@@ -442,8 +466,9 @@ class LibraryModes:
                 ],
             )
         if only_backend == ONLY_MA_REMOVE:
-            for account in directions:
-                self._queue_pushes(conn, account, theirs, PUSH_REMOVE, now)
+            for account, (direction, _removed) in directions.items():
+                if direction != DIRECTION_CATALOG:
+                    self._queue_pushes(conn, account, theirs, PUSH_REMOVE, now)
         # The library follows the accounts again
         conn.executemany(
             "UPDATE profile_songs SET via_account = 1 WHERE profile_id = ? AND song_id = ? AND in_library = 1",
@@ -500,6 +525,9 @@ class LibraryModes:
                     for row in conn.execute("SELECT song_id FROM account_songs WHERE account = ?", (account["id"],))
                 }
                 direction, on_removed = self._directions(conn, pid).get(account["id"], (DIRECTION_BOTH, REMOVED_REPORT))
+                if direction == DIRECTION_CATALOG:
+                    # Files coming and going change no library: a song without them has other sources or none
+                    continue
                 here = self._in_library(conn, pid)
                 # What the profile once had and took out stays out when a service brings it back: Apple
                 # keeps what Mixtape removes, and Music Assistant's next sync returns it
@@ -643,7 +671,7 @@ class LibraryModes:
             ids = list(song_ids)
             queued = 0
             for account, (direction, _removed) in self._directions(conn, pid).items():
-                if direction == DIRECTION_READ:
+                if direction in (DIRECTION_READ, DIRECTION_CATALOG):
                     continue
                 queued += self._queue_pushes(conn, account, ids, PUSH_ADD if in_library else PUSH_REMOVE, now=None)
             return queued

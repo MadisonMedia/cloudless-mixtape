@@ -67,6 +67,42 @@ def artists_compatible(key_a: str, key_b: str) -> bool:
     return tokens_a <= tokens_b or tokens_b <= tokens_a
 
 
+# Cyrillic in German spelling (after Duden): "Катя Лель" is "Katja Lel", "Женское счастье" "Schenskoje stschastje"
+_CYRILLIC = {
+    "а": "a", "б": "b", "в": "w", "г": "g", "д": "d", "е": "e", "ё": "jo", "ж": "sch", "з": "s", "и": "i",
+    "й": "j", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t",
+    "у": "u", "ф": "f", "х": "ch", "ц": "z", "ч": "tsch", "ш": "sch", "щ": "schtsch", "ъ": "", "ы": "y",
+    "ь": "", "э": "e", "ю": "ju", "я": "ja", "і": "i", "ї": "ji", "є": "je", "ґ": "g", "ў": "u",
+}  # fmt: skip
+_SOFT_E = frozenset("аеёиоуыэюяіїєъь")  # after these, and at the start of a word, "е" is spoken "je"
+
+
+def latin(text: str) -> str:
+    """A text with Cyrillic letters in German spelling; anything else stays as it is.
+
+    Used to compare names across scripts and to write names readable without Cyrillic. Keys stay as
+    they are; only comparisons and new tags use it.
+    """
+    if not text or not any("Ѐ" <= char <= "ӿ" for char in text):
+        return text or ""
+    out: list[str] = []
+    previous = ""
+    for index, char in enumerate(text):
+        lower = char.lower()
+        mapped = _CYRILLIC.get(lower)
+        if mapped is None:
+            out.append(char)
+        else:
+            if lower == "е" and (not previous.isalpha() or previous.lower() in _SOFT_E):
+                mapped = "je"
+            if char != lower and mapped:
+                following = text[index + 1 : index + 2]
+                mapped = mapped.upper() if following.isupper() else mapped.capitalize()
+            out.append(mapped)
+        previous = char
+    return "".join(out)
+
+
 # "$" and "!" inside a name stand for letters: "Ke$ha" is "Kesha", "P!nk" is "Pink"
 _INNER_SYMBOL = re.compile(r"(?<=\w)[$!](?=\w)")
 # "01 - ", "06_", "3. " before a title, from file names of own files
@@ -79,7 +115,7 @@ def loose_artist_tokens(artists: str | list[str] | tuple[str, ...]) -> frozenset
     Unlike the keys this is only used to compare, so the stored keys stay as they are.
     """
     names = [artists] if isinstance(artists, str) else list(artists)
-    plain = [_INNER_SYMBOL.sub(lambda match: "s" if match.group(0) == "$" else "i", name) for name in names]
+    plain = [_INNER_SYMBOL.sub(lambda match: "s" if match.group(0) == "$" else "i", latin(name)) for name in names]
     return artist_tokens(plain)
 
 
@@ -113,8 +149,11 @@ def many_artists(artists: list[str]) -> bool:
 
 
 def compact_title(title: str, version: str = "") -> str:
-    """A title without version markers, spaces and a leading "The": "WeAre Young" and "We Are Young" are alike."""
-    words = parse_version(title, version)[0].split()
+    """A title without version markers, spaces and a leading "The": "WeAre Young" and "We Are Young" are alike.
+
+    Cyrillic is written in German spelling, so "Я не права" and "Ja ne prawa" are alike too.
+    """
+    words = parse_version(latin(title), latin(version))[0].split()
     if len(words) > 1 and words[0] == "the":
         words = words[1:]
     return "".join(words)

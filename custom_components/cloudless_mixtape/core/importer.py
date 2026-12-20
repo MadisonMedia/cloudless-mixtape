@@ -738,8 +738,8 @@ def search_work(library: Library, limit: int) -> list[dict[str, Any]]:
                 continue
             pid = item["profile_id"]
             if pid not in services:
-                usable = library._usable_accounts(conn, pid)
-                services[pid] = usable[0] if usable else None
+                # The first service; own files are held by Music Assistant already and need no search
+                services[pid] = next((a for a in library._usable_accounts(conn, pid) if not a["files"]), None)
             account = services[pid]
             if account is None:
                 continue

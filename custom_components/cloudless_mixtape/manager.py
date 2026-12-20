@@ -590,6 +590,8 @@ class MixtapeManager:
                 # Titles for songs that have none, then one song for one recording
                 await self.hass.async_add_executor_job(self.library.assign_titles)
                 merged = await self.hass.async_add_executor_job(self.library.merge_same_recordings)
+                # Own files of songs a service has too become one more source of them
+                merged += await self.hass.async_add_executor_job(self.library.link_files)
                 # What the services of Mixtape-led libraries changed, and what the backend must still be told
                 await self.hass.async_add_executor_job(self.library.process_account_changes)
                 await self._async_flush_pushes()

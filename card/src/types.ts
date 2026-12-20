@@ -103,7 +103,8 @@ export interface RatingSettings {
 export type LibraryMode = "ma" | "mixtape";
 
 /** How an account is compared with a library Mixtape leads: take from it, both ways, or make it look like Mixtape. */
-export type SyncDirection = "read" | "both" | "mirror";
+/** How an account is compared; "catalog" is a folder of own files: found and played, never taken in. */
+export type SyncDirection = "read" | "both" | "mirror" | "catalog";
 
 /** What happens when a service drops a song: ask, remove it in Mixtape too, or put it back at the service. */
 export type OnRemoved = "report" | "remove" | "readd";

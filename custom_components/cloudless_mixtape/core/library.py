@@ -49,19 +49,24 @@ from .modes import (
     REASON_OLD_LIBRARY,
     SETTING_LIBRARY_MODE,
     LibraryModes,
+    is_file_provider,
 )
 from .normalize import (
+    SAME_PERFORMANCE,
     VERSION_KINDS,
     VERSION_ORIGINAL,
     album_key,
     artist_key,
+    artists_alike,
     artists_compatible,
+    compact_title,
     groups_at,
     normalize_isrc,
     parse_version,
     search_words,
     title_group,
     title_key,
+    without_track_number,
 )
 from .playlists import LibraryPlaylists
 from .sources import LibrarySources
@@ -1076,7 +1081,6 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
 
     def _upsert(self, conn: sqlite3.Connection, track: BackendTrack, run: int, threshold: int) -> UpsertResult:
         now = int(self._clock())
-        main = self.main_profile
         item_id = str(track.item_id)
         tkey, akey, alkey = title_key(track.title), artist_key(track.artists), album_key(track.album)
         identifiers = _identifiers(track)
@@ -1110,6 +1114,49 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         if track.released and released_source in (None, SOURCE_BACKEND):
             released, released_source = track.released, SOURCE_BACKEND
 
+        if self._file_beside_service(conn, track, song_id, item_id):
+            # An own file of a song a service has too: the service names it, so the name does not change
+            # with every comparison; the file is one more source
+            conn.execute(
+                "UPDATE songs SET in_library = 1, image = COALESCE(image, ?), updated_at = ? WHERE id = ?",
+                (track.image, now, song_id),
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO identifiers (kind, value, song_id) VALUES (?, ?, ?)",
+                [(kind, value, song_id) for kind, value in identifiers],
+            )
+        else:
+            self._take_names(conn, track, song_id, tkey, akey, alkey, released, released_source, identifiers, now)
+        song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+        return self._upsert_rest(conn, track, item, song, item_id, run, threshold, now, result)
+
+    def _file_beside_service(self, conn: sqlite3.Connection, track: BackendTrack, song_id: int, item_id: str) -> bool:
+        """Whether a track is an own file of a song that a service's entry holds as well."""
+        if not track.accounts or not all(is_file_provider(account.split("--")[0]) for account in track.accounts):
+            return False
+        for row in conn.execute(
+            """SELECT ia.account FROM backend_items b JOIN item_accounts ia ON ia.backend = b.backend
+               AND ia.item_id = b.item_id WHERE b.backend = ? AND b.song_id = ? AND b.present = 1 AND b.item_id != ?""",
+            (self.backend, song_id, item_id),
+        ):
+            if not is_file_provider(row["account"].split("--")[0]):
+                return True
+        return False
+
+    def _take_names(
+        self,
+        conn: sqlite3.Connection,
+        track: BackendTrack,
+        song_id: int,
+        tkey: str,
+        akey: str,
+        alkey: str,
+        released: str | None,
+        released_source: str | None,
+        identifiers: list[tuple[str, str]],
+        now: int,
+    ) -> None:
+        """What a backend's entry says about a song: names, length, genres, its title and artists."""
         conn.execute(
             """UPDATE songs SET title = ?, artists = ?, album = ?, version = ?, duration = ?, genres = ?,
                title_key = ?, artist_key = ?, album_key = ?, in_library = 1,
@@ -1138,8 +1185,22 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
         )
         self._place_in_title(conn, song_id, track.title, track.version, track.artists, track.album, now)
         self._take_artists(conn, song_id, track)
-        song = conn.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
 
+    def _upsert_rest(
+        self,
+        conn: sqlite3.Connection,
+        track: BackendTrack,
+        item: sqlite3.Row | None,
+        song: sqlite3.Row,
+        item_id: str,
+        run: int,
+        threshold: int,
+        now: int,
+        result: UpsertResult,
+    ) -> UpsertResult:
+        """The libraries and favorites an entry of the backend means, and the entry itself."""
+        song_id = song["id"]
+        main = self.main_profile
         # Whose libraries the entry is in: the owners of its accounts, the main profile if it names none
         owners = self._take_accounts(conn, track.accounts, now)
         led = self._mixtape_led(conn)
@@ -1770,6 +1831,101 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
             else:
                 conn.execute("DELETE FROM changes WHERE id = ?", (group,))
         return merged
+
+    def link_files(self, actor: Actor | None = None) -> int:
+        """Own files of songs that Mixtape knows from a service become one more source of those songs.
+
+        A file the usual way did not join (another spelling, a track number in the name, Cyrillic at the
+        service and German spelling in the file) joins the one song with alike artists, the same title and a
+        length within two seconds; a few seconds more is a question for a person. Returns how many joined.
+        """
+        actor = actor or Actor(origin=ORIGIN_SYSTEM)
+        now = int(self._clock())
+        joined = 0
+        with self.db.transaction() as conn:
+            files = {
+                row["id"]
+                for row in conn.execute("SELECT id, provider FROM accounts")
+                if is_file_provider(row["provider"])
+            }
+            if not files:
+                return 0
+            marks = ",".join("?" * len(files))
+            # Songs whose present entries all come from own files, and songs with a source at a service
+            only_files = conn.execute(
+                f"""SELECT s.* FROM songs s WHERE s.duration > 0 AND EXISTS (
+                        SELECT 1 FROM backend_items b JOIN item_accounts ia ON ia.backend = b.backend AND ia.item_id = b.item_id
+                        WHERE b.song_id = s.id AND b.present = 1 AND ia.account IN ({marks}))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM backend_items b JOIN item_accounts ia ON ia.backend = b.backend AND ia.item_id = b.item_id
+                        WHERE b.song_id = s.id AND b.present = 1 AND ia.account NOT IN ({marks}))""",
+                (*files, *files),
+            ).fetchall()
+            if not only_files:
+                return 0
+            file_ids = {row["id"] for row in only_files}
+            by_title: dict[str, list[sqlite3.Row]] = {}
+            for row in conn.execute("SELECT * FROM songs WHERE duration > 0"):
+                if row["id"] not in file_ids:
+                    by_title.setdefault(compact_title(without_track_number(row["title"]), row["version"]), []).append(
+                        row
+                    )
+            apart = {
+                frozenset((row["song_id"], row["other_id"]))
+                for row in conn.execute(
+                    "SELECT song_id, other_id FROM match_rules WHERE kind = ? AND other_id IS NOT NULL",
+                    (RULE_DIFFERENT_RECORDING,),
+                )
+            }
+            group = self._log(conn, actor, CHANGE_LINK, "songs", "", None, None, pid=self.main_profile)
+            self._merge_parent = group
+            for song in only_files:
+                artists = json.loads(song["artists"] or "[]")
+                kind = song["version_kind"]
+                close: list[tuple[int, sqlite3.Row]] = []
+                for other in by_title.get(compact_title(without_track_number(song["title"]), song["version"]), []):
+                    if frozenset((song["id"], other["id"])) in apart:
+                        continue
+                    if not artists_alike(artists, json.loads(other["artists"] or "[]")):
+                        continue
+                    if other["version_kind"] != kind and not {kind, other["version_kind"]} <= SAME_PERFORMANCE:
+                        continue
+                    gap = abs(int(other["duration"]) - int(song["duration"]))
+                    if gap <= _MAYBE_SAME_LENGTH:
+                        close.append((gap, other))
+                sure = [other for gap, other in close if gap <= _SAME_LENGTH]
+                if sure:
+                    # Several releases of the service: the one that knows most keeps everything
+                    target = max(sure, key=lambda row: (self._known(conn, row["id"]), -row["id"]))
+                    self._merge_songs(conn, song, target, actor, now)
+                    joined += 1
+                    continue
+                for gap, other in close:
+                    conn.execute(
+                        """INSERT OR IGNORE INTO open_items (kind, origin, song_id, other_id, data, created_at)
+                           VALUES (?, 'sync', ?, ?, ?, ?)""",
+                        (OPEN_SAME_RECORDING, min(song["id"], other["id"]), max(song["id"], other["id"]),
+                         json.dumps({"gap": gap}), now),
+                    )  # fmt: skip
+            self._merge_parent = None
+            if joined:
+                conn.execute(
+                    "UPDATE changes SET label = ?, new = ? WHERE id = ?",
+                    (str(joined), json.dumps({"files": joined}), group),
+                )
+            else:
+                conn.execute("DELETE FROM changes WHERE id = ?", (group,))
+        return joined
+
+    def _known(self, conn: sqlite3.Connection, song_id: int) -> int:
+        """How much the profiles know about a song: ratings, hearts and library places."""
+        return int(
+            conn.execute(
+                """SELECT COUNT(*) FROM profile_songs WHERE song_id = ?
+                   AND (rating IS NOT NULL OR favorite = 1 OR in_library = 1)""",
+                (song_id,),
+            ).fetchone()[0]
+        )
 
     def _suggest_same(
         self, conn: sqlite3.Connection, members: list[sqlite3.Row], apart: set[frozenset[int]], now: int
