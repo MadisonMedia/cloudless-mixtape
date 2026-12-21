@@ -37,6 +37,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run bundle
+      - run: node legacy.mjs
       - name: The built card is the one in the repository
         run: git diff --exit-code -- ../custom_components/cloudless_mixtape/frontend
       # Compressed bytes differ between zlib and Brotli versions, so only their content is compared

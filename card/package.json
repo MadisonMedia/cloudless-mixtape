@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "bundle": "esbuild src/index.ts --bundle --format=esm --target=es2022 --minify --legal-comments=none --outfile=../custom_components/cloudless_mixtape/frontend/cloudless-mixtape-card.js",
-    "build": "npm run bundle && node compress.mjs",
+    "build": "npm run bundle && node legacy.mjs && node compress.mjs",
     "check": "tsc --noEmit"
   },
   "dependencies": {
