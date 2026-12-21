@@ -83,6 +83,8 @@ function sortSongs(items: MediaItem[], how: ListSort): MediaItem[] {
 }
 /** From this width on, rows show their actions at once instead of opening on a tap. */
 const WIDE_PX = 520;
+/** The most songs a list brings into the queue when it plays on from one of them. */
+const RUN_MAX = 500;
 /** How long a removed row stays in place, marked, with its undo. */
 const GHOST_MS = 5000;
 /** Names of music services, for the heading over their catalog. */
@@ -111,6 +113,16 @@ interface RowFold {
   open?: boolean;
   /** One of the others, shown indented under the first. */
   sub?: boolean;
+}
+
+/** A list that plays on from one of its songs. */
+interface Run {
+  /** The song tapped and those the list shows behind it. */
+  items: MediaItem[];
+  /** Where the list goes on when it has not loaded all: what to ask the server for, and from which place. */
+  more: { args: Record<string, unknown>; offset: number } | null;
+  /** Each title once, in its preferred version. Albums and playlists play as they stand. */
+  titles: boolean;
 }
 
 interface Detail {
@@ -143,6 +155,8 @@ export class MixtapeLibrary extends LitElement {
   @state() private _confirm: MediaItem | null = null;
   /** Whether the question before playing at once is about playing in random order. */
   @state() private _confirmShuffle = false;
+  /** Set when the question is about a list that plays on from the song. */
+  @state() private _confirmRun: Run | null = null;
   /** The Discover view: rows of new releases, picks and similar artists; null while it loads. */
   @state() private _discover: DiscoverResult | null = null;
   @state() private _discoverLoading = false;
@@ -1682,6 +1696,11 @@ export class MixtapeLibrary extends LitElement {
                 <button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("play_now")} title=${t("play_now")} @click=${() => this._add(item, "play")}>
                   ${icon("play")}
                 </button>
+                ${this._listed(item)
+                  ? html`<button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("play_from")} title=${t("play_from")} @click=${() => this._playFrom(item)}>
+                      ${icon("playFrom")}
+                    </button>`
+                  : nothing}
                 <button class="icon-btn" ?disabled=${!this.player || !playable} aria-label=${t("play_next")} title=${t("play_next")} @click=${() => this._add(item, "next")}>
                   ${icon("playNext")}
                 </button>
@@ -1908,6 +1927,16 @@ export class MixtapeLibrary extends LitElement {
   private _renderConfirm(t: Translate): TemplateResult | typeof nothing {
     const item = this._confirm ?? this._lastConfirm;
     if (!item) return nothing;
+    const run = this._confirmRun;
+    if (run)
+      return html`<div class="confirm" role="alertdialog">
+        <span>${t("replace_question")}</span>
+        <span class="buttons">
+          <button class="pill primary" @click=${() => this._playRun(item, run, false)}>${t("replace")}</button>
+          <button class="pill" @click=${() => this._playRun(item, run, true)}>${t("after_this")}</button>
+          <button class="pill quiet" @click=${() => (this._confirm = null)}>${t("cancel")}</button>
+        </span>
+      </div>`;
     return html`<div class="confirm" role="alertdialog">
       <span>${t("replace_question")}</span>
       <span class="buttons">
@@ -1956,6 +1985,7 @@ export class MixtapeLibrary extends LitElement {
   private _tap(item: MediaItem, key: string): void {
     const tap = this._prefs.library_tap;
     if (item.media_type !== "track") void this._enter(item);
+    else if (tap === "from") this._playFrom(item);
     else if (tap !== "actions") void this._add(item, tap);
     else if (this._wide) this._menu(item);
     else this._open = this._open === key ? null : key;
@@ -1976,6 +2006,7 @@ export class MixtapeLibrary extends LitElement {
     if (mode === "play" && this.playing && !confirmed && this._prefs.confirm_replace) {
       this._confirm = item;
       this._confirmShuffle = shuffle;
+      this._confirmRun = null;
       return;
     }
     this._confirm = null;
@@ -2020,6 +2051,72 @@ export class MixtapeLibrary extends LitElement {
       t(shuffle ? "shuffle_playing" : mode === "play" ? "playing_now" : mode === "next" ? "moved_next" : "added_end", { title: item.title }),
       undo,
     );
+  }
+
+  /** Whether a song stands in a list that can play on from it, not in search results or suggestions. */
+  private _listed(item: MediaItem): boolean {
+    return item.media_type === "track" && (this._stack.length > 0 || (!this._searching && this._category === "track"));
+  }
+
+  /** The list a song stands in, from that song on: the tracks of the library, or of what is open. */
+  private _runFrom(item: MediaItem): Run | null {
+    if (item.media_type !== "track" || !item.uri) return null;
+    const detail = this._stack[this._stack.length - 1];
+    let list: MediaItem[] | null = null;
+    if (detail) list = detail.item.media_type === "tag" && detail.tracks ? sortSongs(detail.tracks, this._sortOf("tag-songs")) : detail.tracks;
+    else if (!this._searching && this._category === "track") list = this._items;
+    const at = list?.indexOf(item) ?? -1;
+    if (!list || at < 0) return null;
+    return {
+      items: list.slice(at).filter((entry) => entry.media_type === "track" && !!entry.uri && !this._ghosts.has(entry.uri)),
+      more: !detail && this._more ? { args: { media_type: "track", favorite: this._favorites, ...this._sortArgs() }, offset: list.length } : null,
+      titles: detail?.item.media_type !== "album" && detail?.item.media_type !== "playlist",
+    };
+  }
+
+  /** Play the list on from a song. Asks first while music runs. Where there is no list, the song plays alone. */
+  private _playFrom(item: MediaItem): void {
+    const run = this._runFrom(item);
+    if (!run) return void this._add(item, "play");
+    if (!this.player) return this._toast(translator(this.hass)("need_player"));
+    if (this.playing && this._prefs.confirm_replace) {
+      this._confirm = item;
+      this._confirmRun = run;
+      return;
+    }
+    void this._playRun(item, run, false);
+  }
+
+  /** Bring a list into the queue: at once, or when the song that plays now is over. */
+  private async _playRun(item: MediaItem, run: Run, after: boolean): Promise<void> {
+    const t = translator(this.hass);
+    const player = this.player;
+    if (!player || !this.hass) return this._toast(t("need_player"));
+    this._confirm = null;
+    this._open = null;
+    let songs = 0;
+    try {
+      const uris = run.items.map((entry) => entry.uri);
+      // What the list has not loaded yet comes from the server, in the same order
+      for (let more = run.more; more && uris.length < RUN_MAX; ) {
+        const page: MediaPage = await this.hass.callWS<MediaPage>({ type: "cloudless_mixtape/library/list", ...more.args, limit: 200, offset: more.offset });
+        uris.push(...page.items.map((entry) => entry.uri).filter((uri) => !!uri && !this._ghosts.has(uri)));
+        more = page.more && page.items.length ? { args: more.args, offset: more.offset + page.items.length } : null;
+      }
+      const result = await this.hass.callWS<{ songs: number }>({
+        type: "cloudless_mixtape/queue/play_from",
+        player_id: player.player_id,
+        uris: uris.slice(0, RUN_MAX),
+        titles: run.titles,
+        after,
+      });
+      songs = result.songs;
+    } catch (err) {
+      return this._fail(err);
+    }
+    flash(this._rowOf(item.uri));
+    this.dispatchEvent(new CustomEvent("mx-queued", { detail: { mode: after ? "next" : "play" }, bubbles: true, composed: true }));
+    this._toast(t(after ? "playing_after" : songs > 1 ? "playing_from" : "playing_now", { title: item.title, n: songs.toLocaleString(this.hass.language) }));
   }
 
   // ------------------------------------------------------- out of the library
@@ -2274,7 +2371,8 @@ export class MixtapeLibrary extends LitElement {
   /** More for an item: into the library, into a playlist, onto another device. The player shows it. */
   private _menu(item: MediaItem): void {
     if (item.media_type === "track" && !item.uri) return;
-    this.dispatchEvent(new CustomEvent("mx-sheet", { detail: { kind: "item", item }, bubbles: true, composed: true }));
+    const from = this._listed(item) ? () => this._playFrom(item) : undefined;
+    this.dispatchEvent(new CustomEvent("mx-sheet", { detail: { kind: "item", item, from }, bubbles: true, composed: true }));
   }
 
   /** Lists show the rating; it is changed in a small window the player opens. */

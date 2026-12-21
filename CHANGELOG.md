@@ -37,6 +37,7 @@ The foundation. Not released yet.
 - Animations throughout the card, a short confirmation with Undo for every action, and a notice with "Reload" when the card is older than the integration.
 - Devices tab: the player shown on top with its song, controls and volume, its group with a group volume, other groups as blocks, other players on one line ordered by room, device icons, covers, mute, play and pause, and unreachable players folded away. A device can be marked as this device, so the page starts with it there.
 - Kept groups: saved under a name, brought back with one tap, renamed, edited, with Rotation, a group sleep timer and splitting up in their menu. An active kept group holds its members, also speakers that are away, brings them back when they are free, and shows changes made by hand to keep or reset.
+- “Play from here” in the library: a song and up to 500 behind it, from the tracks, an album, a playlist, an artist or a tag, in the order the list shows. It can also be what a tap on a song does.
 - The sidebar page fits phones: an app-like tab bar, and the top folds into a slim bar while scrolling.
 - Sliders move only on a clear sideways drag, so scrolling over them changes nothing.
 - Brand icon: a tilted cassette.

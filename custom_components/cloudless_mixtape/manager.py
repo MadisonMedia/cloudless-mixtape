@@ -49,7 +49,15 @@ from .const import (
     SIGNAL_UPDATE,
 )
 from .core import importer, oml, readers
-from .core.backend import ENQUEUE_ADD, ENQUEUE_NEXT, ENQUEUE_PLAY, ENQUEUE_REPLACE, BackendError, MusicBackend
+from .core.backend import (
+    ENQUEUE_ADD,
+    ENQUEUE_NEXT,
+    ENQUEUE_PLAY,
+    ENQUEUE_REPLACE,
+    ENQUEUE_REPLACE_NEXT,
+    BackendError,
+    MusicBackend,
+)
 from .core.catalog import REASON_UNAVAILABLE, best_match
 from .core.database import Database, DatabaseTooNew
 from .core.engine import UPCOMING_AUTO, UPCOMING_KEEP, RotationEngine, RotationError
@@ -145,6 +153,12 @@ LYRICS_KEPT = 30
 LYRICS_TIMEOUT = 8  # seconds
 LRCLIB_URL = "https://lrclib.net/api/get"
 LRCLIB_AGENT = "CloudlessMixtape (https://github.com/MadisonMedia/cloudless-mixtape)"
+# A list that plays on from one of its songs goes into the queue in parts. Music Assistant looks up every song on
+# its own, gives up on a request after 60 seconds, and holds back the player's other commands meanwhile.
+RUN_FIRST = 5  # songs of the first part, which starts the music
+RUN_PART = 10  # songs of every other part
+RUN_PAUSE = 0.5  # seconds between two parts
+RUN_FAILURES = 3  # parts in a row that may fail before the rest is given up
 CHILDREN_LIMIT = 1000  # tracks of a playlist a player surface gets at most
 SIMILAR_LIMIT = 25  # similar tracks "More like this" asks for
 # Seconds one question of "More like this" may take. The first look at an artist's neighbours makes Music
@@ -182,7 +196,7 @@ CARD_PREFS: dict[str, tuple[Any, ...]] = {
     "library_swipe_right": ("end", "next"),
     "room_headings": (True, False),
     "radio_source": (SOURCE_LIBRARY, SOURCE_CATALOG),
-    "library_tap": ("actions", "play", "next", "end"),  # what a tap on a song in the library does
+    "library_tap": ("actions", "play", "from", "next", "end"),  # what a tap on a song in the library does
     "confirm_replace": (True, False),  # ask before something plays at once over running music
     "start_tab": ("queue", "library", "mix", "last"),  # the tab the large player opens with
     "script": ("original", "latin", "both"),  # Cyrillic names as the service writes them, in German spelling, or both
@@ -257,6 +271,8 @@ class MixtapeManager:
         self._sync_lock = asyncio.Lock()
         self._push_lock = asyncio.Lock()
         self._push_task: asyncio.Task[None] | None = None
+        # queue id -> the task that brings the rest of a list in, that rest, and the queue items it stands behind
+        self._runs: dict[str, tuple[asyncio.Task[None], list[str], set[str]]] = {}
         self._push_again = False
         self._musicbrainz: MusicBrainz | None = None
         self._sync_handle: asyncio.TimerHandle | None = None
@@ -1519,6 +1535,8 @@ class MixtapeManager:
         backend = self._queue_backend(queue_id)
         if not uris:
             return []
+        if mode == "play":
+            self._stop_run(queue_id)
         if shuffle:
             uris = await self._async_track_uris(uris, profile)
             random.shuffle(uris)
@@ -1544,6 +1562,70 @@ class MixtapeManager:
             return [items[fresh].item_id]
         except BackendError as err:
             raise MixtapeError("backend_failed", str(err)) from err
+
+    async def async_play_from(
+        self, queue_id: str, uris: list[str], profile: int | None = None, after: bool = False, titles: bool = False
+    ) -> int:
+        """A list plays on from one of its songs: the first given starts, the others follow in their order.
+
+        They take the place of what waits in the queue; with `after`, the song that plays now ends first.
+        The first few songs go in at once, the rest behind them in the background.
+        With `titles`, each title plays once, in the version the profile prefers. Returns how many songs play.
+        """
+        backend = self._queue_backend(queue_id)
+        uris = await self.hass.async_add_executor_job(self.library.run_uris, uris, profile, titles)
+        if not uris:
+            raise MixtapeError("unknown_song")
+        self._stop_run(queue_id)
+        await self._async_claim(queue_id, profile)
+        try:
+            queue = await backend.queue(queue_id)
+            after = after and queue is not None and queue.state == "playing"
+            if queue is not None and queue.shuffle:
+                await backend.set_shuffle(queue_id, False)
+            before = {entry.item_id for entry in await backend.queue_items(queue_id)}
+            first = RUN_PART if after else RUN_FIRST
+            await backend.enqueue(queue_id, uris[:first], ENQUEUE_REPLACE_NEXT if after else ENQUEUE_REPLACE)
+            ours = {entry.item_id for entry in await backend.queue_items(queue_id)} - before
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        self._start_run(queue_id, uris[first:], ours)
+        return len(uris)
+
+    def _start_run(self, queue_id: str, rest: list[str], ours: set[str]) -> None:
+        if rest:
+            task = self.entry.async_create_background_task(
+                self.hass, self._async_fill_run(queue_id, rest, ours), "cloudless_mixtape_run"
+            )
+            self._runs[queue_id] = (task, rest, ours)
+
+    async def _async_fill_run(self, queue_id: str, rest: list[str], ours: set[str]) -> None:
+        """The rest of a list that plays, part by part, for as long as its first songs are in the queue."""
+        failures = 0
+        while rest:
+            await asyncio.sleep(RUN_PAUSE)
+            try:
+                backend = self._queue_backend(queue_id)
+                if not any(entry.item_id in ours for entry in await backend.queue_items(queue_id)):
+                    return  # something else plays by now
+                part = rest[:RUN_PART]
+                del rest[:RUN_PART]
+                await backend.enqueue(queue_id, part, ENQUEUE_ADD)
+                failures = 0
+            except (BackendError, MixtapeError) as err:
+                failures += 1
+                _LOGGER.warning("Part of a list did not get into the queue of %s: %s", queue_id, err)
+                if failures >= RUN_FAILURES:
+                    return
+
+    def _stop_run(self, queue_id: str) -> tuple[list[str], set[str]]:
+        """Something else plays on a queue: what is still to come of a list stays out. Returns that, and its items."""
+        run = self._runs.pop(queue_id, None)
+        if run is None or run[0].done():
+            return [], set()
+        task, rest, ours = run
+        task.cancel()
+        return list(rest), ours
 
     async def _async_track_uris(self, uris: list[str], profile: int | None) -> list[str]:
         """The tracks behind albums, playlists, artists and tags, in their order."""
@@ -1585,6 +1667,7 @@ class MixtapeManager:
                 raise MixtapeError("backend_failed", str(err)) from err
             adopt = _carried(before, [(entry.item_id, entry.uri) for entry in after])
         try:
+            self._stop_run(queue_id)
             await self.engine.start(queue_id, settings, preset_id, UPCOMING_KEEP, profile, adopt=adopt)
         except RotationError as err:
             raise MixtapeError("rotation_failed", str(err)) from err
@@ -1611,10 +1694,17 @@ class MixtapeManager:
             except BackendError as err:
                 _LOGGER.debug("Could not read the queue before moving it: %s", err)
             await self.engine.stop(source_id, forget=True)
+        rest, items = self._stop_run(source_id)
         try:
             await backend.transfer_queue(source_id, target_id)
         except BackendError as err:
+            self._start_run(source_id, rest, items)
             raise MixtapeError("backend_failed", str(err)) from err
+        self._stop_run(target_id)
+        if rest:
+            # A list that still goes in goes on there
+            with contextlib.suppress(BackendError):
+                self._start_run(target_id, rest, {entry.item_id for entry in await backend.queue_items(target_id)})
         await self._async_claim(target_id, profile)
         if settings is not None:
             try:
@@ -3856,6 +3946,7 @@ class MixtapeManager:
         if preset_id is not None and not any(entry["id"] == preset_id for entry in presets):
             preset_id = None  # another profile's preset: the settings stay, the name does not
         try:
+            self._stop_run(queue_id)
             await self.engine.start(queue_id, normalize_settings(settings, base), preset_id, upcoming, profile)
         except RotationError as err:
             raise MixtapeError("rotation_failed", str(err)) from err

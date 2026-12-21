@@ -837,7 +837,8 @@ export type Sheet =
   | { kind: "playlists"; uris: string[]; title: string }
   | { kind: "device"; uri: string; title: string }
   | { kind: "explain"; title: string; data: Explain | null }
-  | { kind: "item"; item: MediaItem; queueItemId?: string }
+  /** `from` plays the list the item was opened in, from it on. */
+  | { kind: "item"; item: MediaItem; queueItemId?: string; from?: () => void }
   | { kind: "rate"; target: RatingItem }
   | { kind: "radio"; uri: string; title: string }
   | { kind: "tags"; title: string; target: TagTarget; known?: number[] }

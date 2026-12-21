@@ -19,8 +19,8 @@ export interface Prefs {
   device_player: string | null;
   /** Room names as small headings in the device list; the order by room stays either way. */
   room_headings: boolean;
-  /** What a tap on a song in the library does: show its actions, or play it right away, next or at the end. */
-  library_tap: "actions" | "play" | "next" | "end";
+  /** What a tap on a song in the library does: show its actions, play it, play the list from it on, or queue it next or at the end. */
+  library_tap: "actions" | "play" | "from" | "next" | "end";
   /** Ask before playing something at once replaces what plays. */
   confirm_replace: boolean;
   /** The tab the large player opens with; "last" is the one open before. */
@@ -86,7 +86,7 @@ function clean(stored: any): Prefs {
   if (typeof stored?.stage_folded === "boolean") prefs.stage_folded = stored.stage_folded;
   if (typeof stored?.device_player === "string" && stored.device_player) prefs.device_player = stored.device_player;
   if (typeof stored?.room_headings === "boolean") prefs.room_headings = stored.room_headings;
-  if (["actions", "play", "next", "end"].includes(stored?.library_tap)) prefs.library_tap = stored.library_tap;
+  if (["actions", "play", "from", "next", "end"].includes(stored?.library_tap)) prefs.library_tap = stored.library_tap;
   if (typeof stored?.confirm_replace === "boolean") prefs.confirm_replace = stored.confirm_replace;
   if (["queue", "library", "mix", "last"].includes(stored?.start_tab)) prefs.start_tab = stored.start_tab;
   if (["original", "latin", "both"].includes(stored?.script)) prefs.script = stored.script;

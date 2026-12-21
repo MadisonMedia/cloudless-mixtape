@@ -390,6 +390,21 @@ async def ws_queue_add(hass: HomeAssistant, connection: Any, msg: dict[str, Any]
 
 
 @_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/queue/play_from",
+        vol.Required("player_id"): str,
+        vol.Required("uris"): vol.All([str], vol.Length(min=1, max=500)),
+        vol.Optional("after", default=False): bool,
+        vol.Optional("titles", default=False): bool,
+    }
+)
+async def ws_queue_play_from(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """A list plays on from one of its songs: that one and those behind it, in the order the list shows."""
+    queue_id = _queue(manager, msg["player_id"])
+    return {"songs": await manager.async_play_from(queue_id, msg["uris"], _pid(msg), msg["after"], msg["titles"])}
+
+
+@_command(
     {vol.Required("type"): f"{DOMAIN}/transfer", vol.Required("source_player_id"): str, vol.Required("player_id"): str}
 )
 async def ws_transfer(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
@@ -1208,7 +1223,7 @@ async def ws_settings_grouping(
         vol.Optional("library_swipe_right"): vol.In(["end", "next"]),
         vol.Optional("room_headings"): bool,
         vol.Optional("radio_source"): vol.In([SOURCE_LIBRARY, SOURCE_CATALOG]),
-        vol.Optional("library_tap"): vol.In(["actions", "play", "next", "end"]),
+        vol.Optional("library_tap"): vol.In(["actions", "play", "from", "next", "end"]),
         vol.Optional("confirm_replace"): bool,
         vol.Optional("start_tab"): vol.In(["queue", "library", "mix", "last"]),
         vol.Optional("script"): vol.In(["original", "latin", "both"]),
@@ -1634,6 +1649,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_queue_move,
         ws_queue_play,
         ws_queue_add,
+        ws_queue_play_from,
         ws_transfer,
         ws_library_list,
         ws_library_search,

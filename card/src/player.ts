@@ -3044,6 +3044,9 @@ export class MixtapePlayer extends LitElement {
                 : nothing}`
           : player
             ? html`<button class="sheet-item" @click=${() => this._queueUri(item, "play")}>${icon("play")}<span>${t("play_now")}</span></button>
+                ${sheet.from
+                  ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), sheet.from?.())}>${icon("playFrom")}<span>${t("play_from")}</span></button>`
+                  : nothing}
                 ${item.media_type !== "track"
                   ? html`<button class="sheet-item" @click=${() => this._queueUri(item, "play", false, true)}>
                       ${icon("shuffle")}<span>${t("shuffle_play_long")}</span>

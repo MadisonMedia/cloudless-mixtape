@@ -1119,7 +1119,7 @@ export class MixtapeSettings extends LitElement {
       <div class="row">
         <span>${t("pref_library_tap")}</span>
         <select aria-label=${t("pref_library_tap")} @change=${(event: Event) => setPref("library_tap", (event.target as HTMLSelectElement).value as Prefs["library_tap"])}>
-          ${(["actions", "play", "next", "end"] as const).map(
+          ${(["actions", "play", "from", "next", "end"] as const).map(
             (value) => html`<option value=${value} ?selected=${prefs.library_tap === value}>${t(`pref_tap_${value}`)}</option>`,
           )}
         </select>

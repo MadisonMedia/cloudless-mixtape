@@ -3651,7 +3651,7 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                     f"""SELECT s.*, ps.rating AS p_rating, ps.favorite AS p_favorite, ps.added_at AS p_added,
                         {_PLAY_URI} AS play_uri {joined}
                         {"AND ps.favorite = 1" if favorite else ""}
-                        ORDER BY {_order(sort, reverse, "s.title_key, s.artist_key", "ps.added_at", "NULLIF(s.released, '')", "ps.rating")}
+                        ORDER BY {_order(sort, reverse, "s.title_key, s.artist_key, s.id", "ps.added_at", "NULLIF(s.released, '')", "ps.rating")}
                         LIMIT ? OFFSET ?""",
                     (self.backend, *args, limit, offset),
                 ).fetchall()
@@ -3926,6 +3926,65 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
                     if row["play_uri"]:
                         found[row["id"]] = row["play_uri"]
         return [found[song_id] for song_id in song_ids if song_id in found]
+
+    def run_uris(self, uris: Iterable[str], profile: int | None = None, titles: bool = False) -> list[str]:
+        """Where the songs of a list play from when it plays on from one of them, in the list's order.
+
+        With `titles`, each title comes once, where it stands first: as the version the profile prefers, else as
+        the version the list has there; blocked songs are left out, except the first, which was asked for.
+        Without, an album or a playlist plays just as it stands.
+        """
+        uris = [uri for uri in uris if uri]
+        pid = self._pid(profile)
+        known = self.lookup(uris, pid)
+        songs: list[tuple[int | None, str]] = []  # song, and its address in the list
+        if titles:
+            preferred = self._preferred_versions(
+                pid, {row["title_id"] for row in known.values() if row["versions"] > 1}
+            )
+            seen: set[Any] = set()
+            for index, uri in enumerate(uris):
+                row = known.get(uri)
+                if row is None:
+                    if uri not in seen:
+                        seen.add(uri)
+                        songs.append((None, uri))
+                    continue
+                grouped = row["versions"] > 1
+                chosen = preferred.get(row["title_id"], row["song_id"]) if grouped else row["song_id"]
+                key = ("title", row["title_id"]) if grouped else ("song", row["song_id"])
+                if key in seen or (chosen == row["song_id"] and row["blocked"] and index > 0):
+                    continue
+                seen.add(key)
+                songs.append((chosen, uri if chosen == row["song_id"] else ""))
+        else:
+            songs = [(known[uri]["song_id"] if uri in known else None, uri) for uri in uris]
+        wanted = [song_id for song_id, _ in songs if song_id is not None]
+        sources = self.play_sources(pid, wanted)
+        if self.backend_leads(pid):
+            # The rows are the backend's own entries: they play as they are
+            return [found for song_id, uri in songs if (found := uri or (sources.get(song_id) if song_id else None))]
+        return [found for song_id, uri in songs if (found := uri if song_id is None else sources.get(song_id))]
+
+    def _preferred_versions(self, pid: int, titles: Iterable[int | None]) -> dict[int, int]:
+        """The version a profile prefers per title, where it is in the library, not blocked and joins the title."""
+        level = self.grouping_for(pid)
+        found: dict[int, int] = {}
+        with self.db.lock:
+            for chunk in _chunks([title for title in titles if title is not None and title > 0]):
+                marks = ",".join("?" * len(chunk))
+                for row in self.db.conn.execute(
+                    f"""SELECT pt.title_id, s.id, s.version_kind FROM profile_titles pt
+                        JOIN songs s ON s.id = pt.preferred_song
+                        JOIN profile_songs ps ON ps.song_id = s.id AND ps.profile_id = pt.profile_id
+                        WHERE pt.profile_id = ? AND ps.in_library = 1 AND COALESCE(ps.blocked, 0) = 0
+                        AND pt.title_id IN ({marks})""",
+                    (pid, *chunk),
+                ):
+                    if groups_at(row["version_kind"], level):
+                        found[row["title_id"]] = row["id"]
+        playable = self.play_sources(pid, found.values())
+        return {title: song_id for title, song_id in found.items() if playable.get(song_id)}
 
     # ---------------------------------------------------------- followed artists
 
