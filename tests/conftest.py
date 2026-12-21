@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 from typing import Any
 from unittest.mock import patch
 
@@ -264,7 +265,8 @@ class FakeClient:
         server = self.server
         if command in server.answers:
             answer = server.answers[command]
-            return answer(args) if callable(answer) else answer
+            result = answer(args) if callable(answer) else answer
+            return await result if inspect.isawaitable(result) else result
         if command == "config/providers/get_value":
             return server.provider_settings.get((args["instance_id"], args["key"]))
         if command == "music/item_by_uri":

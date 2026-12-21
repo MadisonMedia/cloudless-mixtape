@@ -256,6 +256,8 @@ class MixtapeManager:
         self.last_error: str | None = None
         self._sync_lock = asyncio.Lock()
         self._push_lock = asyncio.Lock()
+        self._push_task: asyncio.Task[None] | None = None
+        self._push_again = False
         self._musicbrainz: MusicBrainz | None = None
         self._sync_handle: asyncio.TimerHandle | None = None
         self._unsub_interval: Any = None
@@ -304,6 +306,8 @@ class MixtapeManager:
 
     async def async_stop(self) -> None:
         self._stopping = True
+        if self._push_task is not None:
+            self._push_task.cancel()
         self.groups.stop()
         if self._unsub_nightly is not None:
             self._unsub_nightly()
@@ -595,7 +599,7 @@ class MixtapeManager:
                 merged += await self.hass.async_add_executor_job(self.library.link_files)
                 # What the services of Mixtape-led libraries changed, and what the backend must still be told
                 await self.hass.async_add_executor_job(self.library.process_account_changes)
-                await self._async_flush_pushes()
+                self._kick_pushes()
                 await self._async_catalog_round()
                 if not self._import_lock.locked():
                     async with self._import_lock:
@@ -635,7 +639,7 @@ class MixtapeManager:
         if not any(entry.get("library_mode") == MODE_MIXTAPE for entry in self.profile_settings.values()):
             return
         await self.hass.async_add_executor_job(self.library.process_account_changes)
-        await self._async_flush_pushes()
+        self._kick_pushes()
         await self._async_refresh_open_items()
 
     async def _async_catalog_round(self) -> int:
@@ -663,7 +667,7 @@ class MixtapeManager:
                 found += 1
                 again += task["reason"] == REASON_UNAVAILABLE
         if work:
-            await self._async_flush_pushes()
+            self._kick_pushes()
         if again:
             german = (self.hass.config.language or "en").startswith("de")
             persistent_notification.async_create(
@@ -690,6 +694,8 @@ class MixtapeManager:
         done = 0
         async with self._push_lock:
             for push in await self.hass.async_add_executor_job(self.library.pending_pushes):
+                if self._stopping:
+                    break
                 account, song_id = push["account"], push["song_id"]
                 try:
                     if push["action"] == PUSH_ADD:
@@ -2143,7 +2149,7 @@ class MixtapeManager:
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
         await self._async_push(pushes)
-        await self._async_flush_pushes()
+        self._kick_pushes()
         await self._async_refresh_open_items()
         await self._async_refresh_stats()
         async_dispatcher_send(self.hass, self.signal)
@@ -2225,7 +2231,7 @@ class MixtapeManager:
         except ValueError as err:
             raise MixtapeError("invalid", str(err)) from err
         if queued:
-            self._background(self._async_flush_all_pushes())
+            self._kick_pushes()
         if await self.hass.async_add_executor_job(self.library.aligns_backend, actor.profile_id):
             self._background(self._async_align_catalog(actor.profile_id))
         async_dispatcher_send(self.hass, self.signal)
@@ -2279,6 +2285,30 @@ class MixtapeManager:
     async def async_left_at_services(self, profile: int | None = None) -> list[dict[str, Any]]:
         return await self.hass.async_add_executor_job(self.library.left_at_services, profile)
 
+    @callback
+    def _kick_pushes(self) -> None:
+        """Pass on what Music Assistant must still be told, beside everything else and by one worker.
+
+        Music Assistant looks up a song's metadata before it answers that it added it, often for half a minute
+        or more: after a big import that takes hours. Comparisons, events and plays never wait for it.
+        """
+        if self._stopping:
+            return
+        if self._push_task is not None and not self._push_task.done():
+            self._push_again = True
+            return
+        self._push_again = False
+        self._push_task = self.entry.async_create_background_task(
+            self.hass, self._async_push_worker(), "cloudless_mixtape_pushes"
+        )
+
+    async def _async_push_worker(self) -> None:
+        while True:
+            await self._async_flush_all_pushes()
+            if self._stopping or not self._push_again:
+                return
+            self._push_again = False
+
     async def _async_flush_all_pushes(self) -> None:
         """Pass on every queued change, batch after batch, until nothing goes through any more."""
         while not self._stopping and await self._async_flush_pushes():
@@ -2318,7 +2348,7 @@ class MixtapeManager:
         except KeyError as err:
             raise MixtapeError("unknown_profile") from err
         await self._async_refresh_settings()
-        await self._async_flush_pushes()
+        self._kick_pushes()
         await self._async_refresh_songs()
         await self._async_refresh_stats()
         return result
@@ -2428,7 +2458,7 @@ class MixtapeManager:
             return
         pid = actor.profile_id or self.main_profile
         if await self.hass.async_add_executor_job(self.library.library_pushes, pid, song_ids, in_library):
-            await self._async_flush_pushes()
+            self._kick_pushes()
 
     async def _async_own_song(self, uri: str) -> int:
         """The song behind a track URI; a track Mixtape does not know yet is asked for and noted."""
@@ -3481,7 +3511,7 @@ class MixtapeManager:
         finally:
             if queued:
                 # Songs that went into a Mixtape-led library go on to its accounts
-                self._background(self._async_flush_all_pushes())
+                self._kick_pushes()
         return found
 
     async def _async_settled(self, settled: dict[str, Any]) -> int:
@@ -3497,7 +3527,7 @@ class MixtapeManager:
         song_ids = result.pop("library", [])
         pid = result.pop("profile", None)
         if song_ids and await self.hass.async_add_executor_job(self.library.library_pushes, pid, song_ids, in_library):
-            self._background(self._async_flush_all_pushes())
+            self._kick_pushes()
         result["into_library"] = len(song_ids)
 
     async def async_import_undo(self, job_id: int, actor: Actor) -> dict[str, Any]:

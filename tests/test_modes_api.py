@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -75,6 +76,35 @@ async def test_switch_to_mixtape_and_back(hass: HomeAssistant, manager, hass_ws_
     assert result["success"], result
     state = (await send(hass, ws, "library_mode"))["result"]
     assert state["mode"] == "ma" and state["saved"] == 2
+
+
+async def test_a_slow_add_at_music_assistant_holds_up_nothing(
+    hass: HomeAssistant, manager, hass_ws_client, fake_ma: FakeMusicAssistant
+) -> None:
+    ws = await hass_ws_client(hass)
+    assert (await send(hass, ws, "library_mode/set", mode="mixtape", how="take"))["success"]
+    assert (await send(hass, ws, "library/remove", uri="library://track/2"))["success"]
+    # Music Assistant looks up metadata before it answers, after a big import for hours
+    answer = asyncio.Event()
+
+    async def slow_add(args: dict[str, Any]) -> None:
+        await answer.wait()
+        fake_ma.added.append(args["item"])
+
+    fake_ma.answers["music/library/add_item"] = slow_add
+    fake_ma.answers["music/playlists/library_items"] = []
+    song = await hass.async_add_executor_job(manager.library.song_for_uri, "library://track/2")
+    async with asyncio.timeout(5):
+        assert (await send(hass, ws, "former/restore", song_ids=[song]))["success"]
+        # Comparisons go on meanwhile, and so do the events and plays that wait for them
+        assert await manager.async_sync()
+    assert fake_ma.added == []
+    assert len(await hass.async_add_executor_job(manager.library.pending_pushes)) == 1
+
+    answer.set()
+    await settle(hass)
+    assert fake_ma.added == [f"{ACCOUNT}://track/a2"]
+    assert await hass.async_add_executor_job(manager.library.pending_pushes) == []
 
 
 async def test_account_directions(hass: HomeAssistant, manager, hass_ws_client) -> None:
