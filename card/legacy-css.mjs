@@ -131,6 +131,12 @@ function declaration(name, value) {
       return []; // see squareRules
     case "container-type":
       return [];
+    // Measured on the television (Chrome 68): a layer for each row of a list halves the frame
+    // rate, one for the list as a whole doubles it.
+    case "will-change":
+      return [];
+    case "overflow-y":
+      return value === "auto" ? [[name, value], ["will-change", "transform"]] : [[name, value]];
     case "appearance":
       return [["-webkit-appearance", value], [name, value]];
     case "overflow-wrap":

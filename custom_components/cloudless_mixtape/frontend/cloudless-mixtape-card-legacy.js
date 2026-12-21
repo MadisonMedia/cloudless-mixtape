@@ -292,8 +292,7 @@ z-index:1;
 border-radius:inherit;
 background:var(--mx-swipe-bg, transparent);
 transition:transform var(--mx-swipe-time) var(--mx-spring),
-        background-color 0.2s;
-will-change:transform;}
+        background-color 0.2s;}
 .fg::before{content:"";
 position:absolute;
 top:0;
@@ -2114,6 +2113,7 @@ overflow:hidden;}
 .scroll{position:relative;
 height:100%;
 overflow-y:auto;
+will-change:transform;
 overscroll-behavior:contain;
 scrollbar-width:none;
 mask-image:linear-gradient(180deg, transparent 0, #000 14%, #000 82%, transparent 100%);
@@ -2977,7 +2977,8 @@ color-scheme:dark;}
 .conflicts{display:grid;
 gap:4px;
 max-height:220px;
-overflow-y:auto;}
+overflow-y:auto;
+will-change:transform;}
 .conflict{display:flex;
 align-items:center;
 font-size:13.5px;}
@@ -4684,6 +4685,7 @@ align-items:start;}
 top:0;
 max-height:var(--mx-nav-h, none);
 overflow-y:auto;
+will-change:transform;
 overscroll-behavior:contain;
 scrollbar-width:thin;
 margin-left:-8px;
@@ -5216,6 +5218,7 @@ gap:12px;
 padding:56px 16px 16px;
 text-align:center;
 overflow-y:auto;
+will-change:transform;
 scrollbar-width:none;}
 .idle-box::-webkit-scrollbar{display:none;}
 .idle-icon{width:var(--lg-21);
@@ -5304,6 +5307,7 @@ height:3px;
 border-radius:3px 3px 0 0;
 background:var(--mx-accent);}
 .panel-body{overflow-y:auto;
+will-change:transform;
 overscroll-behavior:contain;
 padding:16px 18px 24px;
 scrollbar-width:thin;
@@ -6123,6 +6127,7 @@ white-space:nowrap;}
 .sheet-body{flex:1 1 auto;
 min-height:0;
 overflow-y:auto;
+will-change:transform;
 overscroll-behavior:contain;
 padding:4px 14px 18px;
 display:grid;
