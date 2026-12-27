@@ -108,3 +108,165 @@ async def test_requests_stay_ahead_of_rotation(
     queue = (await ws(hass, hass_ws_client, "queue", player_id=PLAYER))["result"]
     assert queue["current_guest"] == "boost"
     assert [entry["guest"] for entry in queue["items"][:2]] == ["request", None]
+
+
+class PartyPlugin:
+    """The Party plugin as far as Mixtape changes it."""
+
+    def __init__(self, fake_ma: FakeMusicAssistant) -> None:
+        self.values = {**CONFIG, "enable_guest_access": False, "player": "__auto__"}
+        self.away = 0  # it is gone for so many looks after a change
+        fake_ma.answers["config/providers"] = [
+            {"domain": "tidal", "instance_id": "tidal--1", "enabled": True},
+            {"domain": "party", "instance_id": "party", "enabled": True},
+        ]
+        fake_ma.answers["config/providers/save"] = self._save
+        fake_ma.answers["party/config"] = self._config
+        fake_ma.answers["party/url"] = lambda _args: "https://m.example.com/?join=ABC" if self.on else None
+        fake_ma.answers["party/player"] = lambda _args: self.values["player"] if self.on else None
+
+    @property
+    def on(self) -> bool:
+        return self.values["enable_guest_access"]
+
+    def _save(self, args):
+        assert (args["provider_domain"], args["instance_id"]) == ("party", "party")
+        self.values.update(args["values"])
+        self.away = 2
+
+    def _config(self, _args):
+        if self.away:
+            self.away -= 1
+            raise MAError(ERROR_INVALID_COMMAND, "Invalid command")
+        return self.values
+
+
+@pytest.fixture
+def plugin(fake_ma: FakeMusicAssistant, monkeypatch) -> PartyPlugin:
+    monkeypatch.setattr("custom_components.cloudless_mixtape.party.RELOAD_WAIT", 0)
+    return PartyPlugin(fake_ma)
+
+
+async def test_start_and_end(
+    hass: HomeAssistant, playing, plugin: PartyPlugin, fake_ma: FakeMusicAssistant, hass_ws_client
+) -> None:
+    for number in range(3, 30):
+        fake_ma.add(ma_track(number, f"Song {number}", [f"Artist {number}"]))
+    await playing.async_sync()
+    party = (await ws(hass, hass_ws_client, "party"))["result"]
+    assert (party["url"], party["can_manage"], party["idle_hours"]) == (None, True, 6)
+
+    preset = playing.presets_of(playing.main_profile)[0]["id"]
+    response = await ws(hass, hass_ws_client, "party/start", player_id=PLAYER, preset=preset)
+    assert response["success"], response
+    assert response["result"]["url"] and response["result"]["player_id"] == "kitchen"
+    assert plugin.values["party_name"] == " Silvester "  # the other settings stay
+    assert playing.engine.session("kitchen").preset_id == preset
+    assert len(fake_ma.queue_items["kitchen"]) >= 10
+
+    assert (await ws(hass, hass_ws_client, "party/end"))["success"]
+    assert plugin.on is False
+    assert playing.engine.session("kitchen") is not None  # the music plays on
+
+
+async def test_start_without_the_plugin(hass: HomeAssistant, playing, fake_ma: FakeMusicAssistant, hass_ws_client):
+    fake_ma.answers["config/providers"] = [{"domain": "party", "instance_id": "party", "enabled": False}]
+    response = await ws(hass, hass_ws_client, "party/start", player_id=PLAYER)
+    assert response["error"]["code"] == "party_missing"
+
+
+async def test_settings(hass: HomeAssistant, playing, plugin: PartyPlugin, hass_ws_client) -> None:
+    changes = {"name": " Sommer ", "karaoke": False, "can_skip": True, "idle_hours": 3}
+    assert (await ws(hass, hass_ws_client, "party/settings", **changes))["success"]
+    party = (await ws(hass, hass_ws_client, "party"))["result"]
+    assert (party["name"], party["karaoke"], party["can_skip"], party["idle_hours"]) == ("Sommer", False, True, 3)
+    assert plugin.on is False
+    assert (await ws(hass, hass_ws_client, "party/settings", idle_hours=-1))["success"] is False
+
+
+async def test_rights(
+    hass: HomeAssistant, playing, plugin: PartyPlugin, hass_ws_client, hass_read_only_access_token
+) -> None:
+    other = await hass_ws_client(hass, hass_read_only_access_token)
+
+    async def ask(command: str, **args):
+        await other.send_json_auto_id({"type": f"cloudless_mixtape/{command}", **args})
+        return await other.receive_json()
+
+    assert (await ask("party"))["result"]["can_manage"] is True  # everybody may at first
+    assert (await ask("party/start", player_id=PLAYER))["success"]
+    assert (await ask("party/rights", denied=[]))["error"]["code"] == "unauthorized"
+
+    own = next(entry["id"] for entry in playing.profiles if not entry["main"])
+    rights = await ws(hass, hass_ws_client, "party/rights", denied=[own, playing.main_profile, 999])
+    assert rights["result"] == {"denied": sorted([own, playing.main_profile])}
+    assert (await ask("party"))["result"]["can_manage"] is False
+    for command, args in (("start", {"player_id": PLAYER}), ("end", {}), ("settings", {"name": "X"})):
+        assert (await ask(f"party/{command}", **args))["error"]["code"] == "unauthorized"
+    assert plugin.on is True
+    assert (await ws(hass, hass_ws_client, "party/end"))["success"]  # admins always may
+
+
+async def test_ends_when_unused(
+    hass: HomeAssistant, playing, plugin: PartyPlugin, fake_ma: FakeMusicAssistant, hass_ws_client, monkeypatch
+) -> None:
+    now = [1_000_000.0]
+    monkeypatch.setattr("custom_components.cloudless_mixtape.party.time.time", lambda: now[0])
+    assert (await ws(hass, hass_ws_client, "party/start", player_id=PLAYER))["success"]
+    party = playing.party
+
+    async def later(hours: float) -> bool:
+        now[0] += hours * 3600
+        await party.async_check()
+        return plugin.on
+
+    assert await later(5)
+    # a guest's request is use
+    wish = fake_ma._make_items(["library://track/2"])[0]
+    wish["extra_attributes"] = {"party_guest": True}
+    fake_ma.queue_items["kitchen"].append(wish)
+    fake_ma._refresh("kitchen")
+    await settle(hass)
+    assert await later(5)
+    # so is moving it ahead
+    wish["extra_attributes"] = {"party_guest": True, "party_boosted": True}
+    fake_ma._refresh("kitchen")
+    await settle(hass)
+    assert await later(5)
+    # and a screen that shows the party while music plays, but not a mere look at the settings
+    await ws(hass, hass_ws_client, "party", watching=True)
+    assert await later(5)
+    await ws(hass, hass_ws_client, "party")
+    assert not await later(1)
+
+    # it is remembered over a restart, and what waits in the queue then is no new use
+    assert (await ws(hass, hass_ws_client, "party/start", player_id=PLAYER))["success"]
+    party.stop()
+    again = type(party)(playing)
+    await again.async_load()
+    now[0] += 5 * 3600
+    await again.async_queue_changed("kitchen")
+    now[0] += 3600
+    await again.async_check()
+    again.stop()
+    assert plugin.on is False
+
+
+async def test_a_party_started_elsewhere_stays(
+    hass: HomeAssistant, playing, plugin: PartyPlugin, hass_ws_client, monkeypatch
+) -> None:
+    plugin.values.update(enable_guest_access=True, player="kitchen")
+    assert (await ws(hass, hass_ws_client, "party", watching=True))["result"]["url"]
+    monkeypatch.setattr("custom_components.cloudless_mixtape.party.time.time", lambda: 9e9)
+    await playing.party.async_check()
+    assert plugin.on is True
+
+
+async def test_never_ends_by_itself(
+    hass: HomeAssistant, playing, plugin: PartyPlugin, hass_ws_client, monkeypatch
+) -> None:
+    assert (await ws(hass, hass_ws_client, "party/settings", idle_hours=0))["success"]
+    assert (await ws(hass, hass_ws_client, "party/start", player_id=PLAYER))["success"]
+    monkeypatch.setattr("custom_components.cloudless_mixtape.party.time.time", lambda: 9e9)
+    await playing.party.async_check()
+    assert plugin.on is True

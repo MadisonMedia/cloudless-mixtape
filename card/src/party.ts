@@ -22,6 +22,8 @@ import { accentOf } from "./util";
 const ASK_MS = 30_000;
 /** The controls go this long after the last key or movement. */
 const CONTROLS_MS = 5_000;
+/** A question or a choice takes longer. */
+const QUESTION_MS = 20_000;
 /** Against burn-in the sides change places, and in between everything moves a little. */
 const SWAP_MS = 600_000;
 /** Arrows, OK and the space bar bring the hidden controls; everything else keeps its meaning. */
@@ -46,6 +48,11 @@ export class MixtapeParty extends LitElement {
   @state() private _karaoke: boolean | null = null;
   /** The song without lyrics: it shows as usual, also with karaoke. */
   @state() private _wordless = "";
+  /** What fills the queue behind the guests' requests: a preset, or null for requests alone. */
+  @state() private _filler: number | null | undefined;
+  @state() private _busy = false;
+  @state() private _ending = false;
+  @state() private _error = "";
 
   private _hass?: Hass;
   private _unsubscribe: (() => void) | null = null;
@@ -297,6 +304,77 @@ export class MixtapeParty extends LitElement {
         color: rgba(255, 255, 255, 0.7);
       }
 
+      /* The party has not begun: what plays between the requests, and off it goes */
+      .begin h2 {
+        margin-top: 4vmin;
+      }
+      .invite-title {
+        font-size: 5vmin;
+        font-weight: 800;
+      }
+      .options {
+        display: flex;
+        flex-wrap: wrap;
+        margin: -0.8vmin;
+      }
+      .options button,
+      .question button,
+      .go {
+        max-width: 100%;
+        min-height: 44px;
+        padding: 1.4vmin 3vmin;
+        border-radius: 6vmin;
+        font-size: 2.6vmin;
+        font-weight: 700;
+        background: rgba(255, 255, 255, 0.14);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .options button {
+        margin: 0.8vmin;
+      }
+      .options button.on {
+        background: rgba(255, 255, 255, 0.9);
+        color: #101014;
+      }
+      .go {
+        margin-top: 4vmin;
+        padding: 2vmin 5vmin;
+        font-size: 3.4vmin;
+        background: var(--mx-accent);
+        color: var(--mx-on-accent);
+      }
+      .begin button:focus-visible,
+      .question button:focus-visible {
+        outline: 4px solid #fff;
+        outline-offset: 3px;
+      }
+      .question {
+        position: absolute;
+        top: 3vmin;
+        right: 5vmin;
+        max-width: 80vmin;
+        padding: 3.4vmin;
+        border-radius: 3vmin;
+        background: rgba(30, 30, 36, 0.98);
+        box-shadow: 0 2vmin 7vmin rgba(0, 0, 0, 0.5);
+        font-size: 2.8vmin;
+        line-height: 1.35;
+      }
+      .question b {
+        display: block;
+        margin-bottom: 1vmin;
+        font-size: 3.4vmin;
+      }
+      .question div {
+        display: flex;
+        margin-top: 3vmin;
+      }
+      .question button {
+        margin-right: 2vmin;
+      }
+
       /* Karaoke: the words take the screen, the rest is a strip below them */
       .page.karaoke {
         grid-template-columns: minmax(0, 1fr);
@@ -494,7 +572,7 @@ export class MixtapeParty extends LitElement {
       this.requestUpdate();
     }
     try {
-      const party = await this._hass.callWS<PartyInfo | null>({ type: "cloudless_mixtape/party" });
+      const party = await this._hass.callWS<PartyInfo | null>({ type: "cloudless_mixtape/party", watching: true });
       if (asked === this._asked) this._party = party;
     } catch (err: any) {
       // An older integration knows no party. After a mere hiccup the last answer holds.
@@ -534,21 +612,70 @@ export class MixtapeParty extends LitElement {
   // -------------------------------------------------------------- controls
 
   private _wake = (): void => {
+    const asleep = !this._awake;
     this._awake = true;
     window.clearTimeout(this._awakeTimer);
     this._awakeTimer = window.setTimeout(() => {
       this._awake = false;
+      this._ending = false;
       // A hidden button must not be pressed by accident
       this.focus({ preventScroll: true });
-    }, CONTROLS_MS);
+    }, this._ending || this._closed ? QUESTION_MS : CONTROLS_MS);
+    if (asleep) this._error = "";
   };
+
+  private _askEnd = (): void => {
+    this._ending = true;
+    this._error = "";
+    this._wake();
+    this._focusOn(".question button.stay");
+  };
+
+  private _stay = (): void => {
+    this._ending = false;
+    this._wake();
+    this._focusOn(".keys button");
+  };
+
+  private _focusOn(selector: string): void {
+    void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLElement>(selector)?.focus());
+  }
+
+  private _start = async (): Promise<void> => {
+    const player = this._player;
+    if (!player) return;
+    const preset = player.rotation ? null : this._chosenFiller;
+    await this._change({ type: "cloudless_mixtape/party/start", player_id: player.player_id, preset });
+  };
+
+  private _end = async (): Promise<void> => {
+    await this._change({ type: "cloudless_mixtape/party/end" });
+    if (!this._error) this._ending = false;
+    this.focus({ preventScroll: true });
+  };
+
+  /** Start or end the party, then see how it stands: it may have begun although the music did not. */
+  private async _change(message: { type: string; [key: string]: unknown }): Promise<void> {
+    if (!this._hass || this._busy) return;
+    this._busy = true;
+    this._error = "";
+    try {
+      await this._hass.callWS(message);
+    } catch (err: any) {
+      const t = translator(this._hass);
+      this._error = err?.code === "party_missing" ? t("party_missing") : t("failed", { detail: err?.message ?? String(err) });
+    }
+    await this._ask();
+    this._busy = false;
+  }
 
   private _onKey = (event: KeyboardEvent): void => {
     if (event.key === "Escape") {
       // Only this view closes, not what lies under it
       event.preventDefault();
       event.stopImmediatePropagation();
-      this.close();
+      if (this._ending) this._stay();
+      else this.close();
       return;
     }
     const asleep = !this._awake;
@@ -557,7 +684,7 @@ export class MixtapeParty extends LitElement {
     // The first key only brings the controls
     event.preventDefault();
     event.stopImmediatePropagation();
-    void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLElement>(".keys button")?.focus());
+    this._focusOn(this._closed ? ".go" : ".keys button");
   };
 
   private _media(service: string): void {
@@ -573,6 +700,17 @@ export class MixtapeParty extends LitElement {
 
   private get _guard(): boolean {
     return this._party?.burn_in_guard ?? true;
+  }
+
+  /** Guests have no access, and who looks may change that. */
+  private get _closed(): boolean {
+    return !!this._party && !this._party.url && this._party.can_manage && !!this._player;
+  }
+
+  private get _chosenFiller(): number | null {
+    const presets = this._snapshot?.presets ?? [];
+    if (this._filler === null || presets.some((preset) => preset.id === this._filler)) return this._filler ?? null;
+    return presets[0]?.id ?? null;
   }
 
   /** The player guests fill, otherwise the one the view was opened on. */
@@ -658,7 +796,7 @@ export class MixtapeParty extends LitElement {
     const guest = queue && queue.current_item_id === player?.current_item_id ? (queue.current_guest ?? null) : null;
     const song = this._hasTrack ? (player?.song?.uri ?? attributes.media_title ?? "") : "";
     const wanted = this._karaoke ?? this._party?.karaoke ?? false;
-    const karaoke = wanted && !!song && !!player && this._wordless !== song;
+    const karaoke = wanted && !this._closed && !!song && !!player && this._wordless !== song;
     const [x, y] = this._guard ? DRIFT[this._drift] : [0, 0];
     const swap = this._swapped && this._guard ? "swap" : "";
     const name = this._party?.name;
@@ -684,7 +822,16 @@ export class MixtapeParty extends LitElement {
               ${this._renderStrip(t, attributes, guest, queue, swap)}`
           : html`${this._renderNow(t, attributes, picture, guest, playing)}${this._renderSide(t, queue)}`}
       </div>
-      <div class="keys">
+      ${this._ending
+        ? html`<div class="question" role="alertdialog" aria-label=${t("party_end_question")}>
+            <b>${t("party_end_question")}</b>${this._error || t("party_end_hint")}
+            <div>
+              <button class="stay" ?disabled=${this._busy} @click=${this._stay}>${t("cancel")}</button>
+              <button ?disabled=${this._busy} @click=${this._end}>${t("party_end")}</button>
+            </div>
+          </div>`
+        : nothing}
+      <div class="keys" ?hidden=${this._ending}>
         <button aria-label=${t(playing ? "pause" : "play")} title=${t(playing ? "pause" : "play")} @click=${() => this._media("media_play_pause")}>
           ${icon(playing ? "pause" : "play")}
         </button>
@@ -698,6 +845,9 @@ export class MixtapeParty extends LitElement {
         >
           ${icon("quote")}
         </button>
+        ${this._party?.url && this._party.can_manage
+          ? html`<button aria-label=${t("party_end")} title=${t("party_end")} @click=${this._askEnd}>${icon("stop")}</button>`
+          : nothing}
         <button aria-label=${t("close")} title=${t("close")} @click=${this.close}>${icon("close")}</button>
       </div>
     </div>`;
@@ -724,6 +874,7 @@ export class MixtapeParty extends LitElement {
   }
 
   private _renderSide(t: Translate, queue: QueueData | null): TemplateResult {
+    if (this._closed) return this._renderBegin(t);
     const join = this._renderCode(t);
     // As many rows as fit in full beside the code and under the name
     const room = (join === nothing ? 8 : 5) - (this._party?.name ? 1 : 0);
@@ -737,9 +888,29 @@ export class MixtapeParty extends LitElement {
       )}
       ${join === nothing
         ? this._party && !this._party.url
-          ? html`<div class="hint">${t("party_closed")}</div>`
+          ? html`<div class="hint">${t(this._party.can_manage ? "party_no_player" : "party_closed")}</div>`
           : nothing
         : html`<div class="join">${join}<div class="invite">${this._party?.text || t(this._party?.can_add ? "party_invite" : "party_join")}</div></div>`}
+      ${this._error && !this._ending ? html`<div class="hint">${this._error}</div>` : nothing}
+    </div>`;
+  }
+
+  private _renderBegin(t: Translate): TemplateResult {
+    const player = this._player!;
+    const chosen = this._chosenFiller;
+    const option = (id: number | null, name: string) =>
+      html`<button class=${chosen === id ? "on" : ""} aria-pressed=${chosen === id ? "true" : "false"} @click=${() => (this._filler = id)}>${name}</button>`;
+    return html`<div class="side begin">
+      <div class="invite-title">${t("party_begin")}</div>
+      <div class="hint">${t("party_begin_hint", { player: player.name })}</div>
+      ${player.rotation
+        ? html`<div class="hint">${t("party_rotation_on")}</div>`
+        : html`<h2>${t("party_filler")}</h2>
+            <div class="options">
+              ${(this._snapshot?.presets ?? []).map((preset) => option(preset.id, preset.name))} ${option(null, t("party_filler_none"))}
+            </div>`}
+      <div><button class="go" ?disabled=${this._busy} @click=${this._start}>${t(this._busy ? "party_starting" : "party_start")}</button></div>
+      ${this._error ? html`<div class="hint">${this._error}</div>` : nothing}
     </div>`;
   }
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine
 import contextlib
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 import gzip
 import json
@@ -120,6 +119,7 @@ from .ma.backend import (
 )
 from .ma.client import MAAuthError, MAClient, MAConnectionError, MAError
 from .musicbrainz import MusicBrainz, MusicBrainzError
+from .party import Party
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -289,6 +289,7 @@ class MixtapeManager:
         self._import_lock = asyncio.Lock()
         self._stopping = False
         self.groups = GroupKeeper(self)
+        self.party = Party(self)
 
     @property
     def signal(self) -> str:
@@ -306,6 +307,7 @@ class MixtapeManager:
         self.frontend_version = await self._async_frontend_version()
         await self._async_refresh_settings()
         await self.groups.async_load()
+        await self.party.async_load()
         await self.engine.load()
         self.entry.async_create_background_task(self.hass, self._async_run(), "cloudless_mixtape_connection")
         minutes = self.entry.options.get(CONF_SYNC_INTERVAL, DEFAULT_SYNC_INTERVAL)
@@ -326,6 +328,7 @@ class MixtapeManager:
         if self._push_task is not None:
             self._push_task.cancel()
         self.groups.stop()
+        self.party.stop()
         if self._unsub_nightly is not None:
             self._unsub_nightly()
             self._unsub_nightly = None
@@ -978,6 +981,7 @@ class MixtapeManager:
                 self.revisions[str(object_id)] = self.revisions.get(str(object_id), 0) + 1
                 async_dispatcher_send(self.hass, self.signal)
                 self._process_rotation(str(object_id))
+                self._background(self.party.async_queue_changed(str(object_id)))
         elif event == EVENT_PLAYED and isinstance(data, dict) and data.get("media_type") == "track":
             player, uri = str(data.get("player_id") or ""), str(data.get("uri") or object_id or "")
             seconds, fully_played = int(data.get("seconds_played") or 0), bool(data.get("fully_played"))
@@ -1458,20 +1462,6 @@ class MixtapeManager:
                 for entry in shown
             ],
         }
-
-    async def async_party(self) -> dict[str, Any] | None:
-        """The party guests can join: its address, its queue and how it wants to look."""
-        if self.backend is None:
-            raise MixtapeError("backend_failed", "Not connected")
-        try:
-            party = await self.backend.party()
-        except BackendError as err:
-            raise MixtapeError("backend_failed", str(err)) from err
-        if party is None:
-            return None
-        data = asdict(party)
-        data["player_id"] = data.pop("queue_id")
-        return data
 
     def _passed_over(self, queue_id: str, profile: int | None) -> list[dict[str, Any]]:
         since = time.time() - UNAVAILABLE_SHOWN

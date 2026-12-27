@@ -500,8 +500,14 @@ export interface PartyInfo {
   burn_in_guard: boolean;
   can_add: boolean;
   can_boost: boolean;
+  can_skip: boolean;
   request_color: string;
   boost_color: string;
+  /** Whether who looks may start, end and set up the party. */
+  can_manage: boolean;
+  /** After so many unused hours it ends by itself; 0: never. */
+  idle_hours: number;
+  idle_choices: number[];
 }
 
 export interface QueueItem extends VersionFields {

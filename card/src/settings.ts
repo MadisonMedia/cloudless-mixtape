@@ -44,8 +44,10 @@ const PAGES = [
   "controls",
   "display",
   "notify",
+  "party",
   "app",
   "profiles",
+  "rights",
   "ma",
 ] as const;
 type Page = (typeof PAGES)[number];
@@ -501,6 +503,7 @@ export class MixtapeSettings extends LitElement {
           { page: "controls", symbol: "select", title: t("prefs"), summary: t("set_controls_hint") },
           { page: "display", symbol: "devTablet", title: t("set_display"), summary: displaySummary(t) },
           { page: "notify", symbol: "bell", title: t("set_notify"), summary: t("set_notify_hint") },
+          { page: "party", symbol: "party", title: t("party_settings"), summary: t("party_settings_hint") },
           ...(app
             ? [{ page: "app" as const, symbol: "phone" as const, title: t("app_title"), summary: [app.user, app.ha_url.replace(/^https?:\/\//, "")].filter(Boolean).join(" · ") }]
             : []),
@@ -508,7 +511,7 @@ export class MixtapeSettings extends LitElement {
       },
     ];
     if (admin) {
-      const entries: Entry[] = [{ page: "profiles", symbol: "people", title: t("profiles_admin"), summary: t("set_profiles_hint") }];
+      const entries: Entry[] = [{ page: "profiles", symbol: "people", title: t("profiles_admin"), summary: t("set_profiles_hint") }, { page: "rights", symbol: "check", title: t("rights"), summary: t("rights_hint") }];
       const expires = snapshot.token_expires;
       if (expires) {
         const days = Math.floor((expires - Date.now() / 1000) / 86400);
@@ -705,6 +708,14 @@ export class MixtapeSettings extends LitElement {
         return [t("app_title"), "", this._renderApp(t)];
       case "profiles":
         return [t("profiles_admin"), "", this._renderAdmin(t)];
+      case "party":
+        return [t("party_settings"), t("party_page_hint"), html`<cloudless-mixtape-party-prefs .hass=${this.hass}></cloudless-mixtape-party-prefs>`];
+      case "rights":
+        return [
+          t("rights"),
+          t("rights_page_hint"),
+          html`<cloudless-mixtape-rights .hass=${this.hass} .profiles=${this._profiles ?? []}></cloudless-mixtape-rights>`,
+        ];
       case "ma":
         return [t("token_title"), "", this._renderToken(t)];
     }

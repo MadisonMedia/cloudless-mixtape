@@ -504,10 +504,71 @@ async def ws_lyrics_offset(hass: HomeAssistant, connection: Any, msg: dict[str, 
     return {"seconds": await manager.async_set_lyrics_offset(_queue(manager, msg["player_id"]), msg["seconds"])}
 
 
-@_command({vol.Required("type"): f"{DOMAIN}/party"})
+def _party_right(connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> None:
+    if not manager.party.may(connection.user, _pid(msg)):
+        raise MixtapeError(websocket_api.ERR_UNAUTHORIZED, "Not allowed to run the party")
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/party", vol.Optional("watching", default=False): bool})
 async def ws_party(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
-    """The party guests can join with their phones, for the party view. Nothing without the Party plugin."""
-    return await manager.async_party()
+    """The party guests can join with their phones. Nothing without the Party plugin.
+
+    The party view says `watching`: as long as it shows music, the party is in use.
+    """
+    return await manager.party.async_view(connection.user, _pid(msg), msg["watching"])
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/party/start",
+        vol.Required("player_id"): str,
+        vol.Optional("preset"): vol.Any(int, None),
+    }
+)
+async def ws_party_start(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Let guests in on a player; with a preset, Rotation plays when they ask for nothing."""
+    _party_right(connection, msg, manager)
+    await manager.party.async_start(_queue(manager, msg["player_id"]), msg.get("preset"), _pid(msg))
+    return await manager.party.async_view(connection.user, _pid(msg))
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/party/end"})
+async def ws_party_end(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Send all guests away."""
+    _party_right(connection, msg, manager)
+    await manager.party.async_end()
+    return None
+
+
+_PARTY_VALUES: dict[str, tuple[str, Any]] = {
+    "name": ("party_name", vol.All(str, vol.Strip, vol.Length(max=60))),
+    "text": ("qr_text", vol.All(str, vol.Strip, vol.Length(max=120))),
+    "karaoke": ("karaoke_mode", bool),
+    "can_add": ("enable_add_queue", bool),
+    "can_boost": ("enable_boost", bool),
+    "can_skip": ("enable_skip_song", bool),
+}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/party/settings",
+        vol.Optional("idle_hours"): vol.All(int, vol.Range(min=0, max=168)),
+        **{vol.Optional(key): check for key, (_, check) in _PARTY_VALUES.items()},
+    }
+)
+async def ws_party_settings(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """How the party looks, what guests may do, and after how many unused hours it ends (0: never)."""
+    _party_right(connection, msg, manager)
+    values = {name: msg[key] for key, (name, _) in _PARTY_VALUES.items() if key in msg}
+    await manager.party.async_set_up(msg.get("idle_hours"), values)
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/party/rights", vol.Optional("denied"): [int]}, admin=True)
+async def ws_party_rights(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The profiles that may not start, end or set up the party. Admins always may."""
+    return await manager.party.async_rights(msg.get("denied"))
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/groups"})
@@ -1671,6 +1732,10 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_lyrics,
         ws_lyrics_offset,
         ws_party,
+        ws_party_start,
+        ws_party_end,
+        ws_party_settings,
+        ws_party_rights,
         ws_groups,
         ws_groups_save,
         ws_groups_delete,

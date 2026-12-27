@@ -165,6 +165,7 @@ class PartyInfo:
     burn_in_guard: bool = True
     can_add: bool = True
     can_boost: bool = True
+    can_skip: bool = False
     request_color: str = ""
     boost_color: str = ""
 

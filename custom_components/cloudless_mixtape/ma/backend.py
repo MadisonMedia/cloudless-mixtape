@@ -44,6 +44,7 @@ _ISRC = "isrc"
 _MB_RECORDING = "musicbrainz_recordingid"
 _MB_ARTIST = "musicbrainz_artistid"
 
+PARTY_PLUGIN = "party"
 BUILTIN_PROVIDER = "builtin"  # Music Assistant's own provider, the one that can create playlists
 _LOCAL_PROVIDERS = {"library", BUILTIN_PROVIDER}
 
@@ -414,6 +415,19 @@ class MusicAssistantBackend:
         # Both are empty while guests have no access
         return parse_party(config, await self._command("party/url"), await self._command("party/player"))
 
+    async def set_party(self, values: dict[str, Any]) -> bool:
+        """Change settings of the Party plugin, the others stay. False when it is off or gone."""
+        for entry in await self._command("config/providers") or []:
+            if isinstance(entry, dict) and entry.get("domain") == PARTY_PLUGIN and entry.get("enabled"):
+                await self._command(
+                    "config/providers/save",
+                    provider_domain=PARTY_PLUGIN,
+                    instance_id=entry["instance_id"],
+                    values=values,
+                )
+                return True
+        return False
+
     async def set_sleep_timer(self, queue_id: str, seconds: int) -> float | None:
         if seconds <= 0:
             await self._command("players/sleep_timer/clear", player_id=queue_id)
@@ -529,6 +543,7 @@ def parse_party(config: Any, url: Any, queue_id: Any) -> PartyInfo:
         burn_in_guard=bool(config.get("anti_burn_in", True)),
         can_add=bool(config.get("enable_add_queue", True)),
         can_boost=bool(config.get("enable_boost", True)),
+        can_skip=bool(config.get("enable_skip_song")),
         request_color=_color(config.get("request_badge_color")),
         boost_color=_color(config.get("boost_badge_color")),
     )

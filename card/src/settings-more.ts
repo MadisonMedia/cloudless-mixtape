@@ -1,5 +1,5 @@
 // Smaller pages of the settings: how this device shows the card, the profile's notifications, the rows of
-// Discover, and how long the history keeps its entries.
+// Discover, how long the history keeps its entries, the party, and who may do what.
 
 import { LitElement, css, html, nothing, type TemplateResult } from "lit";
 import { property, state } from "lit/decorators.js";
@@ -7,7 +7,7 @@ import { property, state } from "lit/decorators.js";
 import { translator, type Key, type Translate } from "./i18n";
 import { controls } from "./styles";
 import { getPrefs, onPrefs, setPref, type DisplayPrefs } from "./prefs";
-import type { CardConfig, Hass } from "./types";
+import type { CardConfig, Hass, PartyInfo, ProfileInfo } from "./types";
 
 const STYLES = [
   controls,
@@ -284,6 +284,164 @@ export class MixtapeHistoryDays extends LitElement {
   }
 }
 
+// ------------------------------------------------------------------ party
+
+type PartyChange = Partial<Pick<PartyInfo, "name" | "text" | "karaoke" | "can_add" | "can_boost" | "can_skip" | "idle_hours">>;
+
+/** How the party looks, what guests may do and when it ends by itself: for everybody. */
+export class MixtapePartyPrefs extends LitElement {
+  @property({ attribute: false }) hass?: Hass;
+  @state() private _state: PartyInfo | null | undefined;
+  @state() private _failed = false;
+  @state() private _busy = false;
+  private _loaded = false;
+
+  static override styles = [
+    ...STYLES,
+    css`
+      input {
+        width: 100%;
+      }
+      label {
+        display: grid;
+        gap: 6px;
+        font-size: 14px;
+      }
+    `,
+  ];
+
+  override updated(): void {
+    if (this.hass && !this._loaded) {
+      this._loaded = true;
+      void this._load();
+    }
+  }
+
+  override render() {
+    const t = translator(this.hass);
+    const state = this._state;
+    if (state === undefined) return html`<p class="sub">${t(this._failed ? "not_ready" : "loading")}</p>`;
+    if (state === null) return html`<p class="sub">${t("party_none")}</p>`;
+    if (!state.can_manage) return html`<p class="sub">${t("party_denied")}</p>`;
+    const busy = this._busy;
+    const word = (hours: number) => (hours === 0 ? t("party_idle_never") : hours === 1 ? t("hour_one") : t("hours", { n: hours }));
+    // A number set elsewhere stays choosable
+    const choices = state.idle_choices.includes(state.idle_hours) ? state.idle_choices : [state.idle_hours, ...state.idle_choices];
+    const text = (key: "name" | "text", label: string, length: number) => html`<label
+      ><span>${label}</span>
+      <input
+        type="text"
+        maxlength=${length}
+        .value=${state[key]}
+        ?disabled=${busy}
+        @change=${(event: Event) => this._send({ [key]: (event.target as HTMLInputElement).value.trim() })}
+    /></label>`;
+    return html`<div class="group">
+        <div class="row">
+          <span>${t("party_idle")}</span>
+          <select aria-label=${t("party_idle")} ?disabled=${busy} @change=${(event: Event) => this._send({ idle_hours: Number((event.target as HTMLSelectElement).value) })}>
+            ${choices.map((hours) => html`<option value=${String(hours)} ?selected=${hours === state.idle_hours}>${word(hours)}</option>`)}
+          </select>
+        </div>
+        <p class="sub">${t("party_idle_hint")}</p>
+      </div>
+      <div class="group">
+        <h3>${t("party_guests")}</h3>
+        ${switchRow(t("party_can_add"), state.can_add, (on) => this._send({ can_add: on }), "", busy)}
+        ${switchRow(t("party_can_boost"), state.can_boost, (on) => this._send({ can_boost: on }), "", busy)}
+        ${switchRow(t("party_can_skip"), state.can_skip, (on) => this._send({ can_skip: on }), "", busy)}
+      </div>
+      <div class="group">
+        <h3>${t("party_view")}</h3>
+        ${text("name", t("party_name"), 60)} ${text("text", t("party_text"), 120)}
+        ${switchRow(t("party_karaoke"), state.karaoke, (on) => this._send({ karaoke: on }), t("party_karaoke_hint"), busy)}
+      </div>`;
+  }
+
+  private async _load(): Promise<void> {
+    try {
+      this._state = await this.hass!.callWS<PartyInfo | null>({ type: "cloudless_mixtape/party" });
+    } catch {
+      this._failed = true;
+    }
+  }
+
+  private async _send(change: PartyChange): Promise<void> {
+    const before = this._state;
+    if (!this.hass || !before) return;
+    this._state = { ...before, ...change };
+    this._busy = true;
+    try {
+      await this.hass.callWS({ type: "cloudless_mixtape/party/settings", ...change });
+    } catch (err: any) {
+      this._state = before;
+      toast(this, translator(this.hass)("failed", { detail: err?.message ?? String(err) }));
+    } finally {
+      this._busy = false;
+    }
+  }
+}
+
+// ------------------------------------------------------------------ rights
+
+/** Who may do what; only admins see and change it. */
+export class MixtapeRights extends LitElement {
+  @property({ attribute: false }) hass?: Hass;
+  @property({ attribute: false }) profiles: ProfileInfo[] = [];
+  @state() private _denied: number[] | null = null;
+  @state() private _failed = false;
+  @state() private _busy = false;
+  private _loaded = false;
+
+  static override styles = STYLES;
+
+  override updated(): void {
+    if (this.hass && !this._loaded) {
+      this._loaded = true;
+      void this._send();
+    }
+  }
+
+  override render() {
+    const t = translator(this.hass);
+    const denied = this._denied;
+    if (!denied) return html`<p class="sub">${t(this._failed ? "not_ready" : "loading")}</p>`;
+    return html`<div class="group">
+      <h3>${t("rights_party")}</h3>
+      ${this.profiles.map((profile) =>
+        switchRow(
+          profile.name,
+          !denied.includes(profile.id),
+          (on) => this._send(on ? denied.filter((id) => id !== profile.id) : [...denied, profile.id]),
+          (profile.users ?? [])
+            .map((user) => user.name)
+            .filter((name) => name !== profile.name)
+            .join(", "),
+          this._busy,
+        ),
+      )}
+    </div>`;
+  }
+
+  private async _send(denied?: number[]): Promise<void> {
+    if (!this.hass) return;
+    const before = this._denied;
+    if (denied) this._denied = denied;
+    this._busy = true;
+    try {
+      this._denied = (await this.hass.callWS<{ denied: number[] }>({ type: "cloudless_mixtape/party/rights", ...(denied ? { denied } : {}) })).denied;
+    } catch (err: any) {
+      this._denied = before;
+      if (!before) this._failed = true;
+      else toast(this, translator(this.hass)("failed", { detail: err?.message ?? String(err) }));
+    } finally {
+      this._busy = false;
+    }
+  }
+}
+
+if (!customElements.get("cloudless-mixtape-party-prefs")) customElements.define("cloudless-mixtape-party-prefs", MixtapePartyPrefs);
+if (!customElements.get("cloudless-mixtape-rights")) customElements.define("cloudless-mixtape-rights", MixtapeRights);
 if (!customElements.get("cloudless-mixtape-display-prefs")) customElements.define("cloudless-mixtape-display-prefs", MixtapeDisplayPrefs);
 if (!customElements.get("cloudless-mixtape-notify-prefs")) customElements.define("cloudless-mixtape-notify-prefs", MixtapeNotifyPrefs);
 if (!customElements.get("cloudless-mixtape-discover-prefs")) customElements.define("cloudless-mixtape-discover-prefs", MixtapeDiscoverPrefs);
