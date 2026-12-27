@@ -28,6 +28,10 @@ export class MixtapeLyrics extends LitElement {
   /** Seconds the lyrics run later than the player reports, kept per player in the integration. */
   @property({ type: Number }) offset = 0;
   /** The offset just chosen here, until the integration reports it back. */
+  /** Over a whole screen, read from afar: large, in the middle, without buttons. */
+  @property({ type: Boolean, reflect: true }) big = false;
+  /** Whether a line lights up just before it is sung, or right as it begins. */
+  @property({ type: Boolean }) ahead = true;
   @state() private _offset: number | null = null;
   private _offsetTimer: number | undefined;
 
@@ -141,6 +145,22 @@ export class MixtapeLyrics extends LitElement {
     .shift.moved {
       opacity: 1;
     }
+    :host([big]) .lines {
+      padding: 22vh 4vw 30vh;
+      font-size: 7.4vmin;
+      text-align: center;
+    }
+    :host([big]) .line {
+      transform-origin: center;
+    }
+    :host([big]) .plain {
+      padding: 10vh 4vw 20vh;
+      font-size: 4.4vmin;
+      text-align: center;
+    }
+    :host([big]) .source {
+      text-align: center;
+    }
     .shift button {
       all: unset;
       display: grid;
@@ -187,9 +207,14 @@ export class MixtapeLyrics extends LitElement {
     this._line = -1;
     try {
       const lyrics = await this.hass!.callWS<Lyrics>({ type: "cloudless_mixtape/lyrics", player_id: this.player, online: this.online });
-      if (key === this._for) this._lyrics = lyrics;
+      if (key !== this._for) return;
+      this._lyrics = lyrics;
+      // Who shows them may have something better than an empty screen
+      if (!lyrics.synced && !lyrics.plain) this.dispatchEvent(new CustomEvent("mx-wordless"));
     } catch {
-      if (key === this._for) this._lyrics = null;
+      if (key !== this._for) return;
+      this._lyrics = null;
+      this.dispatchEvent(new CustomEvent("mx-wordless"));
     } finally {
       if (key === this._for) this._loading = false;
     }
@@ -212,7 +237,7 @@ export class MixtapeLyrics extends LitElement {
         </div>
         ${source}
       </div>
-      ${this._renderShift()}`;
+      ${this.big ? nothing : this._renderShift()}`;
   }
 
   /** Lyrics that run early or late on a player that delays its sound, as AirPlay does, can be moved. */
@@ -250,7 +275,7 @@ export class MixtapeLyrics extends LitElement {
 
   private _current(lines: [number, string][]): number {
     const offset = this._offset ?? this.offset;
-    const position = livePosition(this.position, this.reportedAt, this.playing, this.duration, this._now) + LEAD - offset;
+    const position = livePosition(this.position, this.reportedAt, this.playing, this.duration, this._now) + (this.ahead ? LEAD : 0) - offset;
     let found = -1;
     for (let index = 0; index < lines.length && lines[index][0] <= position; index++) found = index;
     return found;

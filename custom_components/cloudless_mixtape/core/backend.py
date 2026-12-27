@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
-from .models import BackendTrack, MediaEntry, QueueEntry, QueueInfo
+from .models import BackendTrack, MediaEntry, PartyInfo, QueueEntry, QueueInfo
 
 ENQUEUE_REPLACE = "replace"  # replace the queue and start playing
 ENQUEUE_ADD = "add"  # append to the end
@@ -103,6 +103,9 @@ class MusicBackend(Protocol):
 
     async def track_lyrics(self, uri: str) -> tuple[str | None, str | None]:
         """The lyrics of a track: plain, and with times in LRC form. None where the backend has none."""
+
+    async def party(self) -> PartyInfo | None:
+        """The party guests can join with their phones; None where the backend has nothing of the kind."""
 
     async def set_sleep_timer(self, queue_id: str, seconds: int) -> float | None:
         """Stop the player after this time, or clear the timer with 0. Returns when it runs out."""

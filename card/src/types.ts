@@ -484,6 +484,26 @@ export interface FollowList {
   checked_at: number | null;
 }
 
+/** How a song came into the queue at a party: a guest asked for it, or moved it ahead. */
+export type Guest = "request" | "boost";
+
+/** Music Assistant's party, as its Party plugin has it set up. */
+export interface PartyInfo {
+  /** Where guests join; null while they have no access. */
+  url: string | null;
+  player_id: string | null;
+  name: string;
+  /** What stands beside the code. */
+  text: string;
+  karaoke: boolean;
+  lyrics_ahead: boolean;
+  burn_in_guard: boolean;
+  can_add: boolean;
+  can_boost: boolean;
+  request_color: string;
+  boost_color: string;
+}
+
 export interface QueueItem extends VersionFields {
   item_id: string;
   uri: string;
@@ -493,6 +513,7 @@ export interface QueueItem extends VersionFields {
   duration: number;
   image: string | null;
   auto: boolean;
+  guest?: Guest | null;
   song_id: number | null;
   rating: number | null;
   favorite: boolean;
@@ -503,6 +524,8 @@ export interface QueueItem extends VersionFields {
 export interface QueueData {
   player_id: string;
   current_item_id: string | null;
+  /** Whether a guest asked for the song that plays. */
+  current_guest?: Guest | null;
   total: number;
   items: QueueItem[];
   /** Songs Rotation drew lately that could not play anywhere. */

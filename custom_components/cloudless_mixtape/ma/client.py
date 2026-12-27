@@ -17,6 +17,7 @@ import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
 
+ERROR_INVALID_COMMAND = 12
 ERROR_AUTH_REQUIRED = 20
 ERROR_AUTH_FAILED = 21
 ERROR_PERMISSIONS = 22

@@ -10,8 +10,18 @@ import re
 from typing import Any
 
 from ..core.backend import BackendError
-from ..core.models import MEDIA_TYPES, BackendAlbum, BackendTrack, MediaEntry, QueueEntry, QueueInfo
-from .client import MAAuthError, MAClient, MAConnectionError, MAError
+from ..core.models import (
+    GUEST_BOOST,
+    GUEST_REQUEST,
+    MEDIA_TYPES,
+    BackendAlbum,
+    BackendTrack,
+    MediaEntry,
+    PartyInfo,
+    QueueEntry,
+    QueueInfo,
+)
+from .client import ERROR_INVALID_COMMAND, MAAuthError, MAClient, MAConnectionError, MAError
 
 PAGE_SIZE = 500
 PLAYLIST_WAIT = 20  # seconds to wait for a playlist to empty
@@ -391,6 +401,19 @@ class MusicAssistantBackend:
                 plain, timed = found[0] or None, found[1] or None
         return plain, timed
 
+    async def party(self) -> PartyInfo | None:
+        """The party guests can join; None when Music Assistant's Party plugin is off."""
+        try:
+            config = await self._client.command("party/config")
+        except MAError as err:
+            if err.code == ERROR_INVALID_COMMAND:
+                return None
+            raise BackendError(str(err)) from err
+        except (MAConnectionError, MAAuthError) as err:
+            raise BackendError(str(err) or type(err).__name__) from err
+        # Both are empty while guests have no access
+        return parse_party(config, await self._command("party/url"), await self._command("party/player"))
+
     async def set_sleep_timer(self, queue_id: str, seconds: int) -> float | None:
         if seconds <= 0:
             await self._command("players/sleep_timer/clear", player_id=queue_id)
@@ -493,6 +516,37 @@ def parse_queue(data: Any) -> QueueInfo | None:
     )
 
 
+def parse_party(config: Any, url: Any, queue_id: Any) -> PartyInfo:
+    """Read the settings of the Party plugin."""
+    config = config if isinstance(config, dict) else {}
+    return PartyInfo(
+        url=url if isinstance(url, str) and url.startswith(("http://", "https://")) else None,
+        queue_id=str(queue_id) if queue_id else None,
+        name=str(config.get("party_name") or "").strip(),
+        text=str(config.get("qr_text") or "").strip(),
+        karaoke=bool(config.get("karaoke_mode")),
+        lyrics_ahead=bool(config.get("highlight_ahead", True)),
+        burn_in_guard=bool(config.get("anti_burn_in", True)),
+        can_add=bool(config.get("enable_add_queue", True)),
+        can_boost=bool(config.get("enable_boost", True)),
+        request_color=_color(config.get("request_badge_color")),
+        boost_color=_color(config.get("boost_badge_color")),
+    )
+
+
+def _color(value: Any) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value) else ""
+
+
+def _guest(attributes: Any) -> str | None:
+    """Whether a guest of a party asked for a queue item, or even moved it ahead."""
+    if not isinstance(attributes, dict):
+        return None
+    if attributes.get("party_boosted"):
+        return GUEST_BOOST
+    return GUEST_REQUEST if attributes.get("party_guest") else None
+
+
 def parse_queue_item(data: Any) -> QueueEntry | None:
     """Read one item of a queue."""
     if not isinstance(data, dict) or not data.get("queue_item_id"):
@@ -510,6 +564,7 @@ def parse_queue_item(data: Any) -> QueueEntry | None:
         album=str(album.get("name") or ""),
         duration=int(data.get("duration") or media.get("duration") or 0),
         image=_image(data.get("image")) or _image(media.get("image")) or _first_image(media) or _first_image(album),
+        guest=_guest(data.get("extra_attributes")),
     )
 
 

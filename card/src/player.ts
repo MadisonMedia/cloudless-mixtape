@@ -12,6 +12,7 @@ import "./steady";
 import "./library";
 import "./lyrics";
 import "./mix";
+import "./party";
 import "./rating";
 import type { RateDetail } from "./rating";
 import "./settings";
@@ -187,6 +188,9 @@ export class MixtapePlayer extends LitElement {
   private _swipe: { x: number; y: number } | null = null;
   private _volumeSentAt = 0;
   private _dialogElement: (HTMLElement & { hass?: Hass }) | null = null;
+  private _partyElement: (HTMLElement & { hass?: Hass; entity?: string | null }) | null = null;
+  /** Whether the address of the page was looked at for a view to open with. */
+  private _viewTaken = false;
   private _queueLoading = false;
   private _flipBefore: Map<string, number> | null = null;
   private _artNow = "";
@@ -235,6 +239,7 @@ export class MixtapePlayer extends LitElement {
     // Every part of the card sees names written as the profile chose
     this._hass = scriptedHass(hass, getPrefs().script);
     if (this._dialogElement) this._dialogElement.hass = this._hass;
+    if (this._partyElement) this._partyElement.hass = this._hass;
     if (this.isConnected) this._connectStore();
     // Home Assistant hands over a new object on every change anywhere in the house
     if (!old || this._relevant(old, hass)) this.requestUpdate();
@@ -288,6 +293,7 @@ export class MixtapePlayer extends LitElement {
     window.clearTimeout(this._pauseTimer);
     window.clearTimeout(this._sheetTimer);
     this._closeDialog();
+    this._partyElement?.remove();
   }
 
   private _connectStore(): void {
@@ -372,6 +378,11 @@ export class MixtapePlayer extends LitElement {
   }
 
   override updated(changed: PropertyValues): void {
+    // A screen that only shows the party opens it by the address of the page: ?view=party
+    if (this.page && !this._viewTaken && this._hass && this._snapshot) {
+      this._viewTaken = true;
+      if (new URLSearchParams(window.location.search).get("view") === "party") this._openParty();
+    }
     // Something to show in the library, handed over when this large player opened for it
     if (changed.has("openItem") && this.openItem) {
       const item = this.openItem;
@@ -936,6 +947,9 @@ export class MixtapePlayer extends LitElement {
               </div>`
             : nothing}
           ${player && tier !== "mini" ? this._renderTiles(4) : nothing}
+          ${player && tier === "large"
+            ? html`<button class="pill quiet" @click=${this._openParty}>${icon("party")}<span>${t("party_view")}</span></button>`
+            : nothing}
         </div>
       `;
     }
@@ -3216,6 +3230,7 @@ export class MixtapePlayer extends LitElement {
             ${icon(repeat === "one" ? "repeatOnce" : "repeat")}<span>${t(`repeat_${repeat === "one" ? "one" : repeat === "all" ? "all" : "off"}`)}</span>
           </button>`
         : nothing}
+      <button class="sheet-item" @click=${() => (this._closeSheet(), this._openParty())}>${icon("party")}<span>${t("party_view")}</span></button>
       ${!this.dialog && !this.page && this._tier !== "large"
         ? html`<button class="sheet-item" @click=${() => (this._closeSheet(), this._open(this._startTab()))}>${icon("expand")}<span>${t("open_player")}</span></button>`
         : nothing}
@@ -3539,6 +3554,20 @@ export class MixtapePlayer extends LitElement {
     });
     document.body.appendChild(dialog);
     this._dialogElement = dialog;
+  }
+
+  /** The party over the whole screen, for a television across the room. */
+  private _openParty(): void {
+    this._partyElement?.remove();
+    const party = document.createElement("cloudless-mixtape-party") as HTMLElement & { hass?: Hass; config?: CardConfig; entity?: string | null };
+    party.hass = this._hass;
+    party.config = this.config;
+    party.entity = this._entityId;
+    party.addEventListener("mx-closed", () => {
+      if (this._partyElement === party) this._partyElement = null;
+    });
+    document.body.appendChild(party);
+    this._partyElement = party;
   }
 
   private _closeDialog(): void {

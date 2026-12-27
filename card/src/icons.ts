@@ -2,6 +2,7 @@
 import { svg, type TemplateResult } from "lit";
 
 const PATHS = {
+  party: "M7.5,7L5.5,5H18.5L16.5,7M11,13V19H6V21H18V19H13V13L21,5V3H3V5L11,13Z",
   play: "M8,5.14V19.14L19,12.14L8,5.14Z",
   pause: "M14,19H18V5H14M6,19H10V5H6V19Z",
   next: "M16,18H18V6H16M6,18L14.5,12L6,6V18Z",

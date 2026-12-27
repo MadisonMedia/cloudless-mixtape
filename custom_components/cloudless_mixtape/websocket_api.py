@@ -504,6 +504,12 @@ async def ws_lyrics_offset(hass: HomeAssistant, connection: Any, msg: dict[str, 
     return {"seconds": await manager.async_set_lyrics_offset(_queue(manager, msg["player_id"]), msg["seconds"])}
 
 
+@_command({vol.Required("type"): f"{DOMAIN}/party"})
+async def ws_party(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The party guests can join with their phones, for the party view. Nothing without the Party plugin."""
+    return await manager.async_party()
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/groups"})
 async def ws_groups(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """Groups of players kept under a name."""
@@ -1664,6 +1670,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_sleep,
         ws_lyrics,
         ws_lyrics_offset,
+        ws_party,
         ws_groups,
         ws_groups_save,
         ws_groups_delete,

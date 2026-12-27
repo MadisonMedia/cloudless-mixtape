@@ -133,6 +133,10 @@ class Candidate:
     members: tuple[Candidate, ...] = ()
 
 
+GUEST_REQUEST = "request"
+GUEST_BOOST = "boost"  # moved ahead of the other requests
+
+
 @dataclass(slots=True)
 class QueueEntry:
     """One item of a backend queue."""
@@ -145,6 +149,24 @@ class QueueEntry:
     album: str = ""
     duration: int = 0
     image: str | None = None
+    guest: str | None = None  # a guest of a party asked for it: GUEST_REQUEST or GUEST_BOOST
+
+
+@dataclass(slots=True)
+class PartyInfo:
+    """A party as the backend has it set up. Without guest access there is no address to join."""
+
+    url: str | None = None  # where guests join
+    queue_id: str | None = None  # the queue guests fill
+    name: str = ""
+    text: str = ""  # what stands beside the code
+    karaoke: bool = False
+    lyrics_ahead: bool = True  # a line lights up just before it is sung
+    burn_in_guard: bool = True
+    can_add: bool = True
+    can_boost: bool = True
+    request_color: str = ""
+    boost_color: str = ""
 
 
 @dataclass(slots=True)

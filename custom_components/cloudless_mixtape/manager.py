@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine
 import contextlib
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 import gzip
 import json
@@ -1429,6 +1430,7 @@ class MixtapeManager:
         return {
             "player_id": queue_id,
             "current_item_id": queue.current_item_id if queue else None,
+            "current_guest": items[current].guest if 0 <= current < len(items) else None,
             "total": len(upcoming),
             # Drawn by Rotation but not available anywhere: shown greyed, passed over
             "unavailable": await self.hass.async_add_executor_job(self._passed_over, queue_id, profile),
@@ -1442,6 +1444,7 @@ class MixtapeManager:
                     "duration": entry.duration,
                     "image": entry.image,
                     "auto": entry.item_id in auto,
+                    "guest": entry.guest,
                     **known.get(
                         entry.uri, {"song_id": None, "rating": None, "favorite": False, "in_library": False, "tags": []}
                     ),
@@ -1455,6 +1458,20 @@ class MixtapeManager:
                 for entry in shown
             ],
         }
+
+    async def async_party(self) -> dict[str, Any] | None:
+        """The party guests can join: its address, its queue and how it wants to look."""
+        if self.backend is None:
+            raise MixtapeError("backend_failed", "Not connected")
+        try:
+            party = await self.backend.party()
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        if party is None:
+            return None
+        data = asdict(party)
+        data["player_id"] = data.pop("queue_id")
+        return data
 
     def _passed_over(self, queue_id: str, profile: int | None) -> list[dict[str, Any]]:
         since = time.time() - UNAVAILABLE_SHOWN
