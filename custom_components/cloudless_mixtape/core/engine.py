@@ -387,6 +387,8 @@ class RotationEngine:
             return True
 
         upcoming = items[current + 1 :]
+        # A song of ours that a guest of a party asked for is theirs, even if it stood first anyway
+        ours -= {item.item_id for item in upcoming if item.guest}
         order = [item.item_id for item in upcoming if item.item_id in ours]
         # An item of ours that the listener pulled in front of another one of ours is theirs now.
         # The items that kept their order are the longest run in the old order; of the others, the

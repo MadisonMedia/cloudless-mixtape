@@ -270,3 +270,32 @@ async def test_never_ends_by_itself(
     monkeypatch.setattr("custom_components.cloudless_mixtape.party.time.time", lambda: 9e9)
     await playing.party.async_check()
     assert plugin.on is True
+
+
+async def test_rotation_gives_requested_songs_away(
+    hass: HomeAssistant, playing, fake_ma: FakeMusicAssistant, hass_ws_client
+) -> None:
+    for number in range(3, 30):
+        fake_ma.add(ma_track(number, f"Song {number}", [f"Artist {number}"]))
+    await playing.async_sync()
+    assert (await ws(hass, hass_ws_client, "rotation/start", player_id=PLAYER, upcoming="replace"))["success"]
+
+    # a guest asks for the very next song of Rotation, then another one for a new song
+    items = fake_ma.queue_items["kitchen"]
+    following = fake_ma.queues["kitchen"]["current_index"] + 1
+    first = items[following]
+    first["extra_attributes"] = {"party_guest": True}
+    fake_ma._refresh("kitchen")
+    await settle(hass)
+    known = {item["media_item"]["uri"] for item in items}
+    new = next(track["uri"] for track in fake_ma.tracks.values() if track["uri"] not in known)
+    second = fake_ma._make_items([new])[0]
+    second["extra_attributes"] = {"party_guest": True}
+    items.insert(following + 1, second)
+    fake_ma._refresh("kitchen")
+    await settle(hass)
+
+    queue = (await ws(hass, hass_ws_client, "queue", player_id=PLAYER))["result"]
+    waiting = [first["queue_item_id"], second["queue_item_id"]]
+    assert [entry["item_id"] for entry in queue["items"][:2]] == waiting  # in the order they asked
+    assert [entry["auto"] for entry in queue["items"][:3]] == [False, False, True]
