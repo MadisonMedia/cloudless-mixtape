@@ -60,6 +60,7 @@ from .manager import (
     MixtapeError,
     MixtapeManager,
 )
+from .party import CODE_SIZES, VIEWS
 
 Handler = Callable[[HomeAssistant, websocket_api.ActiveConnection, dict[str, Any], MixtapeManager], Awaitable[Any]]
 
@@ -554,6 +555,8 @@ _PARTY_VALUES: dict[str, tuple[str, Any]] = {
     {
         vol.Required("type"): f"{DOMAIN}/party/settings",
         vol.Optional("idle_hours"): vol.All(int, vol.Range(min=0, max=168)),
+        vol.Optional("view"): vol.In(VIEWS),
+        vol.Optional("code_size"): vol.In(CODE_SIZES),
         **{vol.Optional(key): check for key, (_, check) in _PARTY_VALUES.items()},
     }
 )
@@ -561,7 +564,8 @@ async def ws_party_settings(hass: HomeAssistant, connection: Any, msg: dict[str,
     """How the party looks, what guests may do, and after how many unused hours it ends (0: never)."""
     _party_right(connection, msg, manager)
     values = {name: msg[key] for key, (name, _) in _PARTY_VALUES.items() if key in msg}
-    await manager.party.async_set_up(msg.get("idle_hours"), values)
+    own = {key: msg[key] for key in ("idle_hours", "view", "code_size") if key in msg}
+    await manager.party.async_set_up(own, values)
     return None
 
 

@@ -184,6 +184,25 @@ async def test_settings(hass: HomeAssistant, playing, plugin: PartyPlugin, hass_
     assert (await ws(hass, hass_ws_client, "party/settings", idle_hours=-1))["success"] is False
 
 
+async def test_view_and_code_size(hass: HomeAssistant, playing, plugin: PartyPlugin, hass_ws_client) -> None:
+    async def look() -> tuple:
+        party = (await ws(hass, hass_ws_client, "party"))["result"]
+        return party["view"], party["karaoke"], party["code_size"]
+
+    # until a view is chosen, the plugin's karaoke decides
+    assert await look() == ("karaoke", True, "medium")
+    assert (await ws(hass, hass_ws_client, "party/settings", view="poster", code_size="large"))["success"]
+    assert await look() == ("poster", False, "large")
+    assert plugin.values["karaoke_mode"] is True
+    stored = await hass.async_add_executor_job(playing.library.get_setting, "party", {})
+    assert (stored["view"], stored["code_size"]) == ("poster", "large")
+    # a card from before the views switches karaoke
+    assert (await ws(hass, hass_ws_client, "party/settings", karaoke=True))["success"]
+    assert await look() == ("karaoke", True, "large")
+    for wrong in ({"view": "disco"}, {"code_size": "huge"}):
+        assert (await ws(hass, hass_ws_client, "party/settings", **wrong))["success"] is False
+
+
 async def test_rights(
     hass: HomeAssistant, playing, plugin: PartyPlugin, hass_ws_client, hass_read_only_access_token
 ) -> None:

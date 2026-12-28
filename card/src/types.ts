@@ -488,6 +488,12 @@ export interface FollowList {
 export type Guest = "request" | "boost";
 
 /** Music Assistant's party, as its Party plugin has it set up. */
+export type PartyLook = "cover" | "karaoke" | "stage" | "poster";
+export type CodeSize = "small" | "medium" | "large";
+
+/** What can be set up about the party. */
+export type PartyChange = Partial<Pick<PartyInfo, "idle_hours" | "name" | "text" | "view" | "code_size" | "can_add" | "can_boost" | "can_skip">>;
+
 export interface PartyInfo {
   /** Where guests join; null while they have no access. */
   url: string | null;
@@ -496,6 +502,9 @@ export interface PartyInfo {
   /** What stands beside the code. */
   text: string;
   karaoke: boolean;
+  /** Missing from an older integration. */
+  view?: PartyLook;
+  code_size?: CodeSize;
   lyrics_ahead: boolean;
   burn_in_guard: boolean;
   can_add: boolean;

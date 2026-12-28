@@ -6,24 +6,29 @@ import { property, state } from "lit/decorators.js";
 import { repeat } from "lit/directives/repeat.js";
 
 import { Ticker, livePosition } from "./clock";
-import { translator, type Translate } from "./i18n";
+import { translator, type Key, type Translate } from "./i18n";
 import { icon } from "./icons";
-import "./lyrics";
-import { flip, measure, motionStyles } from "./motion";
+import { shifted } from "./lyrics";
+import { flip, measure, motion, motionStyles } from "./motion";
+import "./party-panel";
+import type { MixtapePartyPanel } from "./party-panel";
 import { getPrefs, withDisplay } from "./prefs";
 import { qrPath } from "./qr";
 import { scriptData } from "./script";
 import { storeFor } from "./store";
 import { controls } from "./styles";
-import type { CardConfig, Guest, Hass, HassEntity, PartyInfo, PlayerState, QueueData, QueueItem, Snapshot } from "./types";
+import type { CardConfig, Guest, Hass, HassEntity, PartyChange, PartyInfo, PartyLook, PlayerState, QueueData, QueueItem, Snapshot } from "./types";
 import { accentOf } from "./util";
 
 /** The address for guests runs out and the settings change: ask again this often. */
 const ASK_MS = 30_000;
 /** The controls go this long after the last key or movement. */
 const CONTROLS_MS = 5_000;
-/** A question or a choice takes longer. */
+/** A choice takes longer, and the settings close by themselves when nobody touches them any more. */
 const QUESTION_MS = 20_000;
+const PANEL_MS = 120_000;
+/** So long a new request stands out in the list. */
+const FRESH_MS = 9_000;
 /** Against burn-in the sides change places, and in between everything moves a little. */
 const SWAP_MS = 600_000;
 /** Arrows, OK and the space bar bring the hidden controls; everything else keeps its meaning. */
@@ -44,14 +49,22 @@ export class MixtapeParty extends LitElement {
   @state() private _awake = false;
   @state() private _swapped = false;
   @state() private _drift = 0;
-  /** Karaoke switched here, over what the party is set to. */
-  @state() private _karaoke: boolean | null = null;
-  /** The song without lyrics: it shows as usual, also with karaoke. */
+  /** The view chosen by somebody who may not change the party: it counts on this screen alone. */
+  @state() private _look: PartyLook | null = null;
+  /** The song without lyrics: its cover shows instead, also with karaoke. */
   @state() private _wordless = "";
   /** What fills the queue behind the guests' requests: a preset, or null for requests alone. */
   @state() private _filler: number | null | undefined;
   @state() private _busy = false;
-  @state() private _ending = false;
+  /** The settings are open. */
+  @state() private _panel = false;
+  /** An offset of the lyrics just chosen here, until the integration reports it back. */
+  @state() private _offset: number | null = null;
+  /** The covers that are loaded: the one that shows, over the one before while it fades in. */
+  @state() private _pictures: string[] = [];
+  /** Requests that just came in. */
+  @state() private _fresh = new Set<string>();
+  @state() private _size: [number, number] = [window.innerWidth, window.innerHeight];
   @state() private _error = "";
 
   private _hass?: Hass;
@@ -62,6 +75,14 @@ export class MixtapeParty extends LitElement {
   /** The queue did not come: tried again together with the party. */
   private _queueFailed = false;
   private _accentFor = "";
+  private _pictureFor = "";
+  /** The requests as last seen in the queue of a player. */
+  private _wishes: { player: string; seen: Set<string> } | null = null;
+  private _freshTimers: number[] = [];
+  private _offsetTimer: number | undefined;
+  private _lookBefore: PartyLook | null = null;
+  private _coverBox: DOMRect | null = null;
+  private _fitted = "";
   private _asked = 0;
   private _rows: Map<string, number> | null = null;
   private _qrFor = "";
@@ -108,6 +129,7 @@ export class MixtapeParty extends LitElement {
         background-position: center;
         filter: blur(48px) saturate(1.4) brightness(0.36);
         transform: scale(1.1);
+        animation: come calc(var(--mx-motion, 1) * 1.2s) ease;
       }
       .backdrop.plain {
         inset: 0;
@@ -119,89 +141,134 @@ export class MixtapeParty extends LitElement {
         position: absolute;
         inset: 0;
         display: grid;
-        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-        grid-template-rows: auto minmax(0, 1fr);
-        grid-column-gap: 7vmin;
-        padding: 6vmin 7vmin;
+        grid-template-columns: minmax(0, 1fr) 48vmin;
+        grid-template-rows: minmax(0, 1fr);
+        grid-column-gap: 5.5vmin;
+        padding: 6vmin;
         transition: transform 3s ease;
+        --mx-lyrics-size: 6.4vmin;
       }
-      .name {
-        grid-column: 1 / -1;
-        padding-bottom: 3vmin;
-        font-size: 5.4vmin;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        text-align: center;
-        color: var(--mx-accent);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+      .page.swap {
+        grid-template-columns: 48vmin minmax(0, 1fr);
       }
-      .now {
-        grid-row: 2;
-        grid-column: 1;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        min-width: 0;
-        text-align: center;
+      .page.tight {
+        grid-template-columns: minmax(0, 1fr) 44vmin;
+        --mx-lyrics-size: 5vmin;
       }
+      .page.tight.swap {
+        grid-template-columns: 44vmin minmax(0, 1fr);
+      }
+      .main,
       .side {
-        grid-row: 2;
-        grid-column: 2;
+        grid-row: 1;
         display: flex;
         flex-direction: column;
-        justify-content: center;
         min-width: 0;
         min-height: 0;
       }
-      .swap .now {
+      .main {
+        grid-column: 1;
+        animation: come calc(var(--mx-motion, 1) * 0.5s) ease;
+      }
+      .side {
+        grid-column: 2;
+      }
+      .swap .main {
         grid-column: 2;
       }
       .swap .side {
         grid-column: 1;
       }
+
+      /* The words of the song. Those marked data-fit shrink until they fit, see _fit() */
+      [data-fit] {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      [data-fit].two {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        white-space: normal;
+      }
+      .name {
+        flex: none;
+        max-width: 100%;
+        font-size: 7.4vmin;
+        font-weight: 800;
+        line-height: 1.2;
+        letter-spacing: -0.03em;
+        color: var(--mx-accent);
+      }
+      .title {
+        flex: none;
+        max-width: 100%;
+        font-size: 6.4vmin;
+        font-weight: 800;
+        line-height: 1.12;
+        letter-spacing: -0.03em;
+      }
+      .artist {
+        flex: none;
+        display: flex;
+        align-items: center;
+        max-width: 100%;
+        margin-top: 0.8vmin;
+        font-size: 3.5vmin;
+        font-weight: 500;
+        color: rgba(255, 255, 255, 0.75);
+      }
+      .artist > span:first-child {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .wish {
+        flex: none;
+        display: flex;
+        align-items: center;
+        margin-left: 2vmin;
+        font-size: 0.8em;
+        font-weight: 700;
+        color: var(--mx-accent);
+      }
+      .wish .ic {
+        width: 1.3em;
+        height: 1.3em;
+        margin-right: 0.3em;
+      }
       .cover {
         flex: none;
+        position: relative;
         display: grid;
         place-items: center;
         width: 50vmin;
         height: 50vmin;
         border-radius: 2.4vmin;
-        object-fit: cover;
+        overflow: hidden;
         background: rgba(255, 255, 255, 0.08);
-        box-shadow: 0 2vmin 7vmin rgba(0, 0, 0, 0.5);
+        box-shadow: 0 1.5vmin 5vmin rgba(0, 0, 0, 0.45);
+        transform-origin: 0 0;
       }
       .cover .ic {
-        width: 18vmin;
-        height: 18vmin;
+        width: 36%;
+        height: 36%;
         opacity: 0.5;
       }
-      .title {
-        max-width: 100%;
-        margin-top: 3.4vmin;
-        font-size: 5vmin;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        display: -webkit-box;
-        -webkit-box-orient: vertical;
-        -webkit-line-clamp: 2;
-        overflow: hidden;
-      }
-      .artist {
-        max-width: 100%;
-        margin-top: 1vmin;
-        font-size: 3.3vmin;
-        font-weight: 500;
-        color: rgba(255, 255, 255, 0.75);
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
+      .cover img {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        animation: come calc(var(--mx-motion, 1) * 0.8s) ease;
       }
       .bar {
-        width: 50vmin;
-        max-width: 100%;
+        flex: none;
+        width: 100%;
         height: 0.8vmin;
         margin-top: 2.6vmin;
         border-radius: 1vmin;
@@ -214,50 +281,211 @@ export class MixtapeParty extends LitElement {
         background: var(--mx-accent);
         transform-origin: left center;
       }
-      .badge {
+      cloudless-mixtape-lyrics {
+        flex: 1 1 0;
+        min-width: 0;
+        min-height: 0;
+      }
+      cloudless-mixtape-lyrics[brief] {
         flex: none;
-        display: inline-block;
-        padding: 0.7vmin 1.6vmin;
-        border-radius: 3vmin;
-        font-size: 2.1vmin;
-        font-weight: 700;
-        white-space: nowrap;
+        margin-top: 3vmin;
+        font-size: 4.6vmin;
       }
-      .now .badge {
-        margin-top: 1.8vmin;
+      .rest {
+        flex: 1;
       }
+
+      /* Cover: the song beside its words */
+      .cover-look .name {
+        margin-bottom: 3vmin;
+      }
+      .duo {
+        flex: 1;
+        display: flex;
+        min-height: 0;
+      }
+      .now {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        width: 50vmin;
+        min-width: 0;
+      }
+      .named .now {
+        justify-content: flex-start;
+      }
+      .now .title {
+        margin-top: 3vmin;
+      }
+      .duo cloudless-mixtape-lyrics {
+        margin-left: 6vmin;
+        --mx-lyrics-size: 4.7vmin;
+      }
+      .alone .name {
+        text-align: center;
+      }
+      .alone .now {
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        text-align: center;
+      }
+      .alone .cover {
+        width: 54vmin;
+        height: 54vmin;
+      }
+      .alone .bar {
+        width: 54vmin;
+        max-width: 100%;
+      }
+      .tight .cover {
+        width: 44vmin;
+        height: 44vmin;
+      }
+      .tight .now {
+        width: 100%;
+      }
+
+      /* Karaoke and stage: the song above, small or large, and its words over the whole width */
+      .head {
+        flex: none;
+        display: flex;
+        align-items: center;
+      }
+      .head .about {
+        flex: 1;
+        min-width: 0;
+        margin-left: 2.6vmin;
+      }
+      .head + .bar {
+        margin-bottom: 1.4vmin;
+      }
+      .karaoke-look .cover {
+        width: 12vmin;
+        height: 12vmin;
+        border-radius: 1.4vmin;
+      }
+      .karaoke-look .title {
+        font-size: 4.6vmin;
+      }
+      .karaoke-look .artist {
+        font-size: 3vmin;
+      }
+      .karaoke-look .name {
+        flex: 0 1 auto;
+        max-width: 55%;
+        margin-left: 4vmin;
+      }
+      .stage-look .cover {
+        width: 32vmin;
+        height: 32vmin;
+      }
+      .stage-look .about {
+        margin-left: 4vmin;
+      }
+      .stage-look .title {
+        margin-top: 1vmin;
+        font-size: 14vmin;
+        line-height: 1.08;
+        letter-spacing: -0.045em;
+      }
+
+      /* Poster: the cover as large as the screen allows, everything else on it */
+      .art {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 0;
+        width: calc(100% - 46vmin);
+        overflow: hidden;
+        -webkit-mask-image: linear-gradient(90deg, #000 72%, transparent);
+        mask-image: linear-gradient(90deg, #000 72%, transparent);
+      }
+      .art.swap {
+        left: auto;
+        right: 0;
+        -webkit-mask-image: linear-gradient(270deg, #000 72%, transparent);
+        mask-image: linear-gradient(270deg, #000 72%, transparent);
+      }
+      .art div {
+        position: absolute;
+        inset: 0;
+        background-size: cover;
+        background-position: center;
+        animation: come calc(var(--mx-motion, 1) * 1.2s) ease;
+      }
+      .art .shade {
+        animation: none;
+        background: linear-gradient(rgba(10, 8, 16, 0.5), transparent 26%, transparent 34%, rgba(10, 8, 16, 0.9) 82%);
+      }
+      .poster-look .name {
+        color: #fff;
+      }
+      .poster-look .title {
+        font-size: 16vmin;
+        line-height: 1.08;
+        letter-spacing: -0.05em;
+      }
+      .poster-look .artist {
+        font-size: 4.2vmin;
+        color: rgba(255, 255, 255, 0.85);
+      }
+
+      /* What comes next, and the way in */
       h2 {
         flex: none;
-        margin: 0 0 1.6vmin;
+        display: flex;
+        align-items: center;
+        height: 4.6vmin;
+        margin: 0;
         font-size: 2.6vmin;
         font-weight: 700;
-        color: rgba(255, 255, 255, 0.6);
+      }
+      .entry + h2 {
+        margin-top: 2vmin;
+      }
+      h2 .ic {
+        width: 3vmin;
+        height: 3vmin;
+        margin-right: 1.2vmin;
+        color: var(--mx-accent);
       }
       .entry {
         flex: none;
         display: flex;
         align-items: center;
-        height: 9.4vmin;
+        height: 7.5vmin;
+        margin: 0 -1.2vmin;
+        padding: 0 1.2vmin;
+        border-radius: 1.4vmin;
+        transition:
+          background-color 0.8s ease,
+          color 0.8s ease;
+      }
+      .entry.fresh {
+        background: var(--mx-accent);
+        color: var(--mx-on-accent);
+        animation: arrive calc(var(--mx-motion, 1) * 0.7s) cubic-bezier(0.2, 0.8, 0.2, 1);
       }
       .thumb {
         flex: none;
         display: grid;
         place-items: center;
-        width: 7.6vmin;
-        height: 7.6vmin;
-        border-radius: 1vmin;
+        width: 6vmin;
+        height: 6vmin;
+        border-radius: 0.8vmin;
         object-fit: cover;
         background: rgba(255, 255, 255, 0.08);
       }
       .thumb .ic {
-        width: 4vmin;
-        height: 4vmin;
+        width: 3.4vmin;
+        height: 3.4vmin;
         opacity: 0.5;
       }
       .words {
         flex: 1;
         min-width: 0;
-        margin: 0 2vmin;
+        margin-left: 1.9vmin;
       }
       .words div {
         overflow: hidden;
@@ -265,38 +493,53 @@ export class MixtapeParty extends LitElement {
         white-space: nowrap;
       }
       .song {
-        font-size: 3vmin;
+        font-size: 2.8vmin;
         font-weight: 700;
       }
       .by {
-        margin-top: 0.5vmin;
-        font-size: 2.3vmin;
-        color: rgba(255, 255, 255, 0.65);
+        margin-top: 0.2vmin;
+        font-size: 2.2vmin;
+        color: rgba(255, 255, 255, 0.68);
       }
-      .entry.guest {
-        animation: arrive calc(var(--mx-motion, 1) * 0.6s) ease both;
+      .fresh .by {
+        font-weight: 700;
+        color: inherit;
+      }
+      .entry > .ic {
+        width: 3.2vmin;
+        height: 3.2vmin;
+        margin-left: 1.4vmin;
+        color: var(--mx-accent);
+      }
+      .entry.fresh > .ic {
+        color: inherit;
       }
       .join {
         flex: none;
         display: flex;
         align-items: center;
-        margin-top: 4vmin;
+        margin-top: auto;
       }
       .code {
         flex: none;
         display: block;
-        width: 30vmin;
-        height: 30vmin;
-        border-radius: 2vmin;
+        border-radius: 1.4vmin;
         background: #fff;
       }
       .invite {
         min-width: 0;
-        margin-left: 4vmin;
-        font-size: 3.6vmin;
+        margin-left: 2.6vmin;
+        font-size: 3vmin;
         font-weight: 700;
-        line-height: 1.3;
+        line-height: 1.25;
         overflow-wrap: anywhere;
+      }
+      .join.big {
+        margin-bottom: auto;
+      }
+      .join.wide .invite {
+        margin-left: 2vmin;
+        font-size: 2.6vmin;
       }
       .hint {
         margin-top: 2vmin;
@@ -305,8 +548,12 @@ export class MixtapeParty extends LitElement {
       }
 
       /* The party has not begun: what plays between the requests, and off it goes */
+      .begin {
+        justify-content: center;
+      }
       .begin h2 {
-        margin-top: 4vmin;
+        height: auto;
+        margin: 4vmin 0 1.6vmin;
       }
       .invite-title {
         font-size: 5vmin;
@@ -318,7 +565,6 @@ export class MixtapeParty extends LitElement {
         margin: -0.8vmin;
       }
       .options button,
-      .question button,
       .go {
         max-width: 100%;
         min-height: 44px;
@@ -345,87 +591,35 @@ export class MixtapeParty extends LitElement {
         background: var(--mx-accent);
         color: var(--mx-on-accent);
       }
-      .begin button:focus-visible,
-      .question button:focus-visible {
+      .begin button:focus-visible {
         outline: 4px solid #fff;
         outline-offset: 3px;
       }
-      .question {
-        position: absolute;
-        top: 3vmin;
-        right: 5vmin;
-        max-width: 80vmin;
-        padding: 3.4vmin;
-        border-radius: 3vmin;
-        background: rgba(30, 30, 36, 0.98);
-        box-shadow: 0 2vmin 7vmin rgba(0, 0, 0, 0.5);
-        font-size: 2.8vmin;
-        line-height: 1.35;
-      }
-      .question b {
-        display: block;
-        margin-bottom: 1vmin;
-        font-size: 3.4vmin;
-      }
-      .question div {
-        display: flex;
-        margin-top: 3vmin;
-      }
-      .question button {
-        margin-right: 2vmin;
-      }
-
-      /* Karaoke: the words take the screen, the rest is a strip below them */
-      .page.karaoke {
-        grid-template-columns: minmax(0, 1fr);
-        grid-template-rows: auto minmax(0, 1fr) auto;
-      }
-      .karaoke cloudless-mixtape-lyrics {
-        grid-row: 2;
-        min-height: 0;
-      }
-      .strip {
-        grid-row: 3;
-        display: flex;
-        align-items: center;
-        min-width: 0;
-        padding-top: 2.4vmin;
-      }
-      .strip.swap {
-        flex-direction: row-reverse;
-      }
-      .part {
-        flex: 1;
-        min-width: 0;
-        padding-right: 4vmin;
-      }
-      .part .words {
-        margin: 0;
-      }
-      .part h2 {
-        margin-bottom: 0.6vmin;
-        font-size: 2.2vmin;
-      }
-      .strip .code {
-        width: 24vmin;
-        height: 24vmin;
-      }
 
       /* An upright screen: one above the other */
-      @media (max-aspect-ratio: 1/1) {
-        .page:not(.karaoke) {
-          grid-template-columns: minmax(0, 1fr);
-          grid-template-rows: auto auto minmax(0, 1fr);
-        }
-        .page:not(.karaoke) .now {
-          grid-row: 2;
-          grid-column: 1;
-        }
-        .page:not(.karaoke) .side {
-          grid-row: 3;
-          grid-column: 1;
-          margin-top: 5vmin;
-        }
+      .page.upright {
+        display: flex;
+        flex-direction: column;
+      }
+      .upright .main {
+        flex: 1;
+      }
+      .upright .side {
+        flex: none;
+        margin-top: 4vmin;
+      }
+      .upright .join {
+        margin-top: 3vmin;
+      }
+      .upright .now {
+        justify-content: center;
+      }
+      .art.upright {
+        right: 0;
+        bottom: 34%;
+        width: 100%;
+        -webkit-mask-image: linear-gradient(#000 76%, transparent);
+        mask-image: linear-gradient(#000 76%, transparent);
       }
 
       .keys {
@@ -453,9 +647,6 @@ export class MixtapeParty extends LitElement {
         border-radius: 50%;
         background: rgba(30, 30, 36, 0.94);
       }
-      .keys button.on {
-        color: var(--mx-accent);
-      }
       .keys button:focus-visible {
         outline: 4px solid #fff;
         outline-offset: 3px;
@@ -472,12 +663,12 @@ export class MixtapeParty extends LitElement {
       @keyframes arrive {
         from {
           opacity: 0;
-          transform: translateX(6vmin);
+          transform: scale(1.12);
         }
       }
       @media (prefers-reduced-motion: reduce) {
         :host,
-        .entry.guest {
+        .entry.fresh {
           animation: none;
         }
         .page {
@@ -517,6 +708,8 @@ export class MixtapeParty extends LitElement {
     this.addEventListener("pointerdown", this._wake);
     document.addEventListener("fullscreenchange", this._onFullscreen);
     document.addEventListener("visibilitychange", this._onVisible);
+    window.addEventListener("resize", this._onResize);
+    this._onResize();
     const started = Date.now();
     this._timers = [
       window.setInterval(() => void this._ask(), ASK_MS),
@@ -540,7 +733,9 @@ export class MixtapeParty extends LitElement {
     this.removeEventListener("pointerdown", this._wake);
     document.removeEventListener("fullscreenchange", this._onFullscreen);
     document.removeEventListener("visibilitychange", this._onVisible);
+    window.removeEventListener("resize", this._onResize);
     this._timers.forEach((timer) => window.clearInterval(timer));
+    this._freshTimers.forEach((timer) => window.clearTimeout(timer));
     window.clearTimeout(this._awakeTimer);
     this._ticker.stop();
     this._unsubscribe?.();
@@ -580,6 +775,16 @@ export class MixtapeParty extends LitElement {
     }
   }
 
+  private _onResize = (): void => {
+    this._size = [window.innerWidth, window.innerHeight];
+  };
+
+  /** "upright", "tight" for a screen like a tablet's, or nothing for a wide one. */
+  private get _shape(): "" | "tight" | "upright" {
+    const ratio = this._size[0] / Math.max(1, this._size[1]);
+    return ratio < 1 ? "upright" : ratio < 1.56 ? "tight" : "";
+  }
+
   /** A browser fills the screen when it may; the app and the television do so anyway. */
   private _fillScreen(): void {
     if (this._hass?.mixtape_app || !document.fullscreenEnabled || document.fullscreenElement) return;
@@ -617,25 +822,70 @@ export class MixtapeParty extends LitElement {
     window.clearTimeout(this._awakeTimer);
     this._awakeTimer = window.setTimeout(() => {
       this._awake = false;
-      this._ending = false;
+      this._panel = false;
       // A hidden button must not be pressed by accident
       this.focus({ preventScroll: true });
-    }, this._ending || this._closed ? QUESTION_MS : CONTROLS_MS);
+    }, this._panel ? PANEL_MS : this._closed ? QUESTION_MS : CONTROLS_MS);
     if (asleep) this._error = "";
   };
 
-  private _askEnd = (): void => {
-    this._ending = true;
+  private _openPanel = (): void => {
+    this._panel = true;
     this._error = "";
     this._wake();
-    this._focusOn(".question button.stay");
   };
 
-  private _stay = (): void => {
-    this._ending = false;
+  private _closePanel = (): void => {
+    this._panel = false;
+    this._error = "";
     this._wake();
-    this._focusOn(".keys button");
+    this._focusOn(".keys .gear");
   };
+
+  /** For the whole party, or on this screen alone for those who may not change it. */
+  private _chooseLook(view: PartyLook): void {
+    this._wordless = "";
+    if (this._party?.can_manage && this._party.view) void this._setUp({ view });
+    else this._look = view;
+  }
+
+  /** Change the party and show it at once. Presses may follow each other faster than the answers. */
+  private async _setUp(change: PartyChange): Promise<void> {
+    if (!this._hass || !this._party) return;
+    this._asked += 1;
+    this._party = { ...this._party, ...change };
+    this._error = "";
+    this._wake();
+    try {
+      await this._hass.callWS({ type: "cloudless_mixtape/party/settings", ...change });
+    } catch (err: any) {
+      this._error = translator(this._hass)("failed", { detail: err?.message ?? String(err) });
+    }
+    await this._ask();
+  }
+
+  private get _lyricsOffset(): number {
+    return this._offset ?? this._player?.lyrics_offset ?? 0;
+  }
+
+  private _shiftLyrics(presses: number): void {
+    const player = this._player?.player_id;
+    if (!player) return;
+    const seconds = shifted(this._lyricsOffset, presses);
+    this._offset = seconds;
+    this._error = "";
+    this._wake();
+    // Several presses in a row send one value
+    window.clearTimeout(this._offsetTimer);
+    this._offsetTimer = window.setTimeout(async () => {
+      try {
+        await this._hass?.callWS({ type: "cloudless_mixtape/lyrics/offset", player_id: player, seconds });
+      } catch (err: any) {
+        if (this._offset === seconds) this._offset = null;
+        this._error = translator(this._hass)("failed", { detail: err?.message ?? String(err) });
+      }
+    }, 600);
+  }
 
   private _focusOn(selector: string): void {
     void this.updateComplete.then(() => this.renderRoot.querySelector<HTMLElement>(selector)?.focus());
@@ -650,7 +900,8 @@ export class MixtapeParty extends LitElement {
 
   private _end = async (): Promise<void> => {
     await this._change({ type: "cloudless_mixtape/party/end" });
-    if (!this._error) this._ending = false;
+    if (this._error) return;
+    this._panel = false;
     this.focus({ preventScroll: true });
   };
 
@@ -674,8 +925,9 @@ export class MixtapeParty extends LitElement {
       // Only this view closes, not what lies under it
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (this._ending) this._stay();
-      else this.close();
+      const panel = this.renderRoot.querySelector<MixtapePartyPanel>("cloudless-mixtape-party-panel");
+      if (!panel) this.close();
+      else if (!panel.back()) this._closePanel();
       return;
     }
     const asleep = !this._awake;
@@ -744,10 +996,43 @@ export class MixtapeParty extends LitElement {
     this._queueFailed = false;
     try {
       const queue = await this._hass.callWS<QueueData>({ type: "cloudless_mixtape/queue", player_id: player.player_id });
-      if (key === this._queueKey) this._queue = queue;
+      if (key !== this._queueKey) return;
+      this._queue = queue;
+      this._noteWishes(queue);
     } catch {
       if (key === this._queueKey) this._queueFailed = true;
     }
+  }
+
+  /** Requests that were not there a moment ago stand out for a while, also those moved up from the mix. */
+  private _noteWishes(queue: QueueData): void {
+    const wishes = new Map(queue.items.filter((item) => item.guest).map((item) => [`${item.item_id}|${item.guest}`, item.item_id]));
+    const seen = this._wishes?.player === queue.player_id ? this._wishes.seen : null;
+    this._wishes = { player: queue.player_id, seen: new Set(wishes.keys()) };
+    const fresh = seen ? [...wishes].filter(([key]) => !seen.has(key)).map(([, id]) => id) : [];
+    if (!fresh.length) return;
+    this._fresh = new Set([...this._fresh, ...fresh]);
+    this._freshTimers.push(
+      window.setTimeout(() => (this._fresh = new Set([...this._fresh].filter((id) => !fresh.includes(id)))), FRESH_MS),
+    );
+  }
+
+  /** The next cover fades in over the last one once it is there. */
+  private _loadPicture(picture: string): void {
+    if (picture === this._pictureFor) return;
+    this._pictureFor = picture;
+    if (!picture) {
+      this._pictures = [];
+      return;
+    }
+    const image = new Image();
+    image.onload = () => {
+      if (picture === this._pictureFor) this._pictures = [...this._pictures.filter((other) => other !== picture).slice(-1), picture];
+    };
+    image.onerror = () => {
+      if (picture === this._pictureFor) this._pictures = [];
+    };
+    image.src = picture;
   }
 
   private async _loadAccent(picture: string): Promise<void> {
@@ -762,6 +1047,11 @@ export class MixtapeParty extends LitElement {
   override willUpdate(changed: PropertyValues): void {
     this.toggleAttribute("asleep", !this._awake);
     if (changed.has("_queue")) this._rows = measure(this.renderRoot?.querySelector(".side"));
+    const look = this._shownLook;
+    this._coverBox = this._lookBefore && look !== this._lookBefore ? (this.renderRoot.querySelector(".cover")?.getBoundingClientRect() ?? null) : null;
+    this._lookBefore = look;
+    // The integration has the new offset: it takes over from the one chosen here
+    if (this._offset !== null && Math.abs((this._player?.lyrics_offset ?? 0) - this._offset) < 0.01) this._offset = null;
   }
 
   override updated(): void {
@@ -769,7 +1059,46 @@ export class MixtapeParty extends LitElement {
     this._rows = null;
     void this._loadQueue();
     void this._loadAccent(this._picture);
+    this._loadPicture(this._picture);
+    this._fit();
+    this._growCover();
     this._ticker.run(this.isConnected && this._entity?.state === "playing");
+  }
+
+  /** Titles and names as large as their place allows: smaller first, then in two lines. */
+  private _fit(): void {
+    const texts = [...this.renderRoot.querySelectorAll<HTMLElement>("[data-fit]")];
+    const key = [this._shownLook, ...this._size, this._wordless === this._song, ...texts.map((element) => element.textContent)].join("|");
+    if (key === this._fitted) return;
+    this._fitted = key;
+    for (const element of texts) {
+      element.style.fontSize = "";
+      element.classList.remove("two");
+    }
+    for (const element of texts) {
+      const ratio = element.clientWidth / element.scrollWidth;
+      if (!(ratio < 1)) continue;
+      const two = ratio < 0.55;
+      const size = parseFloat(getComputedStyle(element).fontSize);
+      // Never smaller than the artist below; what does not fit then ends in dots
+      const least = Math.min(...this._size) * 0.036;
+      element.style.fontSize = `${Math.floor(Math.max(least, size * (two ? Math.min(0.55, ratio * 1.7) : ratio * 0.99)))}px`;
+      element.classList.toggle("two", two);
+    }
+  }
+
+  /** From one view to the next the cover grows or shrinks to its new place. */
+  private _growCover(): void {
+    const from = this._coverBox;
+    this._coverBox = null;
+    const cover = this.renderRoot.querySelector<HTMLElement>(".cover");
+    if (!from || !cover || !motion(this)) return;
+    const to = cover.getBoundingClientRect();
+    if (!to.width) return;
+    cover.animate([{ transform: `translate(${from.left - to.left}px, ${from.top - to.top}px) scale(${from.width / to.width})` }, { transform: "none" }], {
+      duration: 600,
+      easing: "cubic-bezier(0.2, 0.8, 0.2, 1)",
+    });
   }
 
   // ---------------------------------------------------------------- render
@@ -784,115 +1113,214 @@ export class MixtapeParty extends LitElement {
     return this._hasTrack ? this._url(attributes?.entity_picture_local ?? attributes?.entity_picture) : "";
   }
 
+  private get _song(): string {
+    return this._hasTrack ? (this._player?.song?.uri ?? this._entity?.attributes.media_title ?? "") : "";
+  }
+
+  /** The view as chosen: here, for the party, or by an older integration that only knows karaoke. */
+  private get _chosenLook(): PartyLook {
+    return this._look ?? this._party?.view ?? (this._party?.karaoke ? "karaoke" : "cover");
+  }
+
+  /** The view as shown: without words to sing, or before the party, the cover takes the place. */
+  private get _shownLook(): PartyLook {
+    const look = this._chosenLook;
+    if (!this._song || this._closed) return "cover";
+    return look !== "poster" && this._wordless === this._song ? "cover" : look;
+  }
+
+  private get _codeSize(): number {
+    const size = { small: 12, medium: 18, large: 30 }[this._party?.code_size ?? "medium"];
+    return this._hasTrack ? size : Math.max(size, 30);
+  }
+
   override render() {
     const t = translator(this._hass);
     const entity = this._entity;
     const player = this._player;
-    const attributes = entity?.attributes ?? {};
     const playing = entity?.state === "playing";
-    const picture = this._picture;
     const queue = this._queue && this._queue.player_id === player?.player_id ? this._queue : null;
     // The queue may still tell of the song before
     const guest = queue && queue.current_item_id === player?.current_item_id ? (queue.current_guest ?? null) : null;
-    const song = this._hasTrack ? (player?.song?.uri ?? attributes.media_title ?? "") : "";
-    const wanted = this._karaoke ?? this._party?.karaoke ?? false;
-    const karaoke = wanted && !this._closed && !!song && !!player && this._wordless !== song;
+    const look = this._shownLook;
     const [x, y] = this._guard ? DRIFT[this._drift] : [0, 0];
-    const swap = this._swapped && this._guard ? "swap" : "";
-    const name = this._party?.name;
+    const shape = `${this._shape} ${this._swapped && this._guard && this._shape !== "upright" ? "swap" : ""}`;
+    const poster = look === "poster" && this._pictures.length > 0;
     return html`<div style=${this._accent ? `--mx-accent:${this._accent}` : ""}>
-      <div class="backdrop ${picture && !this._lite ? "" : "plain"}" style=${picture && !this._lite ? `background-image:url('${picture}')` : ""}></div>
-      <div class="page ${karaoke ? "karaoke" : swap}" style="transform:translate(${x}vmin, ${y}vmin)">
-        ${name ? html`<div class="name">${name}</div>` : nothing}
-        ${karaoke
-          ? html`<cloudless-mixtape-lyrics
-                big
-                .hass=${this._hass}
-                .player=${player.player_id}
-                .song=${song}
-                .position=${Number(attributes.media_position) || 0}
-                .reportedAt=${Date.parse(attributes.media_position_updated_at ?? "")}
-                .duration=${Number(attributes.media_duration) || 0}
-                .playing=${playing}
-                .online=${withDisplay(this.config).lyrics_online !== false}
-                .offset=${player.lyrics_offset ?? 0}
-                .ahead=${this._party?.lyrics_ahead ?? true}
-                @mx-wordless=${() => (this._wordless = song)}
-              ></cloudless-mixtape-lyrics>
-              ${this._renderStrip(t, attributes, guest, queue, swap)}`
-          : html`${this._renderNow(t, attributes, picture, guest, playing)}${this._renderSide(t, queue)}`}
-      </div>
-      ${this._ending
-        ? html`<div class="question" role="alertdialog" aria-label=${t("party_end_question")}>
-            <b>${t("party_end_question")}</b>${this._error || t("party_end_hint")}
-            <div>
-              <button class="stay" ?disabled=${this._busy} @click=${this._stay}>${t("cancel")}</button>
-              <button ?disabled=${this._busy} @click=${this._end}>${t("party_end")}</button>
-            </div>
+      ${this._lite || !this._pictures.length
+        ? html`<div class="backdrop plain"></div>`
+        : repeat(
+            this._pictures,
+            (picture) => picture,
+            (picture) => html`<div class="backdrop" style="background-image:url('${picture}')"></div>`,
+          )}
+      ${poster
+        ? html`<div class="art ${shape}">
+            ${repeat(
+              this._pictures,
+              (picture) => picture,
+              (picture) => html`<div style="background-image:url('${picture}')"></div>`,
+            )}
+            <div class="shade"></div>
           </div>`
         : nothing}
-      <div class="keys" ?hidden=${this._ending}>
+      <div class="page ${shape}" style="transform:translate(${x}vmin, ${y}vmin)">
+        ${this._renderMain(t, look, guest, playing)}${this._renderSide(t, queue, look)}
+      </div>
+      ${this._panel
+        ? html`<cloudless-mixtape-party-panel
+            .hass=${this._hass}
+            .party=${this._party}
+            .view=${this._chosenLook}
+            .offset=${player ? this._lyricsOffset : null}
+            .error=${this._error}
+            @mx-done=${this._closePanel}
+            @mx-look=${(event: CustomEvent<PartyLook>) => this._chooseLook(event.detail)}
+            @mx-shift=${(event: CustomEvent<number>) => this._shiftLyrics(event.detail)}
+            @mx-change=${(event: CustomEvent<PartyChange>) => void this._setUp(event.detail)}
+            @mx-end=${this._end}
+          ></cloudless-mixtape-party-panel>`
+        : nothing}
+      <div class="keys" ?hidden=${this._panel}>
         <button aria-label=${t(playing ? "pause" : "play")} title=${t(playing ? "pause" : "play")} @click=${() => this._media("media_play_pause")}>
           ${icon(playing ? "pause" : "play")}
         </button>
         <button aria-label=${t("next")} title=${t("next")} @click=${() => this._media("media_next_track")}>${icon("next")}</button>
-        <button
-          class=${wanted ? "on" : ""}
-          aria-label=${t("party_karaoke")}
-          title=${t("party_karaoke")}
-          aria-pressed=${wanted ? "true" : "false"}
-          @click=${() => ((this._karaoke = !wanted), (this._wordless = ""))}
-        >
-          ${icon("quote")}
-        </button>
-        ${this._party?.url && this._party.can_manage
-          ? html`<button aria-label=${t("party_end")} title=${t("party_end")} @click=${this._askEnd}>${icon("stop")}</button>`
-          : nothing}
+        <button class="gear" aria-label=${t("party_panel")} title=${t("party_panel")} @click=${this._openPanel}>${icon("settings")}</button>
         <button aria-label=${t("close")} title=${t("close")} @click=${this.close}>${icon("close")}</button>
       </div>
     </div>`;
   }
 
-  private _renderNow(t: Translate, attributes: HassEntity["attributes"], picture: string, guest: Guest | null, playing: boolean): TemplateResult {
+  private _renderMain(t: Translate, look: PartyLook, guest: Guest | null, playing: boolean): TemplateResult {
+    const attributes = this._entity?.attributes ?? {};
+    const name = this._party?.name ? html`<div class="name" data-fit>${this._party.name}</div>` : nothing;
     if (!this._hasTrack) {
-      return html`<div class="now">
-        <span class="cover">${icon("music")}</span>
-        <div class="title">${t("nothing_playing")}</div>
-        ${this._party?.url && this._party.can_add ? html`<div class="hint">${t("party_first")}</div>` : nothing}
+      return html`<div class="main cover-look alone">
+        ${name}
+        <div class="duo">
+          <div class="now">
+            ${this._renderCover()}
+            <div class="title" data-fit>${t("nothing_playing")}</div>
+            ${this._party?.url && this._party.can_add ? html`<div class="hint">${t("party_first")}</div>` : nothing}
+          </div>
+        </div>
       </div>`;
     }
     const duration = Number(attributes.media_duration) || 0;
     const reported = Date.parse(attributes.media_position_updated_at ?? "");
     const position = livePosition(Number(attributes.media_position) || 0, reported, playing, duration, this._now);
-    return html`<div class="now">
-      ${picture ? html`<img class="cover" src=${picture} alt="" draggable="false" />` : html`<span class="cover">${icon("music")}</span>`}
-      <div class="title">${attributes.media_title}</div>
-      <div class="artist">${attributes.media_artist ?? ""}</div>
-      ${duration ? html`<div class="bar"><div style="transform:scaleX(${(position / duration).toFixed(4)})"></div></div>` : nothing}
-      ${this._badge(t, guest)}
+    const title = html`<div class="title" data-fit>${attributes.media_title}</div>`;
+    const artist = html`<div class="artist">
+      <span>${attributes.media_artist ?? ""}</span>${guest
+        ? html`<span class="wish">${icon(guest === "boost" ? "playNext" : "person")}${t(guest === "boost" ? "party_boost" : "party_request")}</span>`
+        : nothing}
+    </div>`;
+    const bar = duration ? html`<div class="bar"><div style="transform:scaleX(${(position / duration).toFixed(4)})"></div></div>` : nothing;
+    const worded = this._wordless !== this._song;
+    const lyrics = (brief: boolean) =>
+      worded && this._player
+        ? html`<cloudless-mixtape-lyrics
+            big
+            ?brief=${brief}
+            .hass=${this._hass}
+            .player=${this._player.player_id}
+            .song=${this._song}
+            .position=${Number(attributes.media_position) || 0}
+            .reportedAt=${reported}
+            .duration=${duration}
+            .playing=${playing}
+            .online=${withDisplay(this.config).lyrics_online !== false}
+            .offset=${this._lyricsOffset}
+            .ahead=${this._party?.lyrics_ahead ?? true}
+            @mx-wordless=${() => (this._wordless = this._song)}
+          ></cloudless-mixtape-lyrics>`
+        : nothing;
+    switch (look) {
+      case "poster":
+        return html`<div class="main poster-look">${name}<div class="rest"></div>${title}${artist}${lyrics(true)}${bar}</div>`;
+      case "karaoke":
+        return html`<div class="main karaoke-look">
+          <div class="head">${this._renderCover()}<div class="about">${title}${artist}</div>${name}</div>
+          ${bar}${lyrics(false)}
+        </div>`;
+      case "stage":
+        return html`<div class="main stage-look">
+          <div class="head">${this._renderCover()}<div class="about">${name}${title}${artist}</div></div>
+          ${bar}${lyrics(false)}
+        </div>`;
+      default: {
+        // Beside the cover the words need a wide screen, otherwise two lines go below it
+        const beside = this._shape === "" && worded;
+        return html`<div class="main cover-look ${beside ? "" : "alone"} ${this._party?.name ? "named" : ""}">
+          ${name}
+          <div class="duo">
+            <div class="now">${this._renderCover()}${title}${artist}${bar}${beside ? nothing : lyrics(true)}</div>
+            ${beside ? lyrics(false) : nothing}
+          </div>
+        </div>`;
+      }
+    }
+  }
+
+  private _renderCover(): TemplateResult {
+    return html`<div class="cover">
+      ${this._pictures.length
+        ? repeat(
+            this._pictures,
+            (picture) => picture,
+            (picture) => html`<img src=${picture} alt="" draggable="false" />`,
+          )
+        : icon("music")}
     </div>`;
   }
 
-  private _renderSide(t: Translate, queue: QueueData | null): TemplateResult {
+  private _renderSide(t: Translate, queue: QueueData | null, look: PartyLook): TemplateResult {
     if (this._closed) return this._renderBegin(t);
-    const join = this._renderCode(t);
-    // As many rows as fit in full beside the code and under the name
-    const room = (join === nothing ? 8 : 5) - (this._party?.name ? 1 : 0);
-    const items = queue?.items.slice(0, room) ?? [];
+    const code = this._renderCode(t);
+    const items = queue?.items ?? [];
     return html`<div class="side">
-      ${items.length ? html`<h2>${t("up_next")}</h2>` : nothing}
-      ${repeat(
-        items,
-        (item) => item.item_id,
-        (item) => this._renderRow(t, item),
-      )}
-      ${join === nothing
+      ${this._renderRows(t, items, code !== nothing, look)}
+      ${code === nothing
         ? this._party && !this._party.url
           ? html`<div class="hint">${t(this._party.can_manage ? "party_no_player" : "party_closed")}</div>`
           : nothing
-        : html`<div class="join">${join}<div class="invite">${this._party?.text || t(this._party?.can_add ? "party_invite" : "party_join")}</div></div>`}
-      ${this._error && !this._ending ? html`<div class="hint">${this._error}</div>` : nothing}
+        : html`<div class="join ${items.length ? "" : "big"} ${this._codeSize > 20 ? "wide" : ""}">
+            ${code}
+            <div class="invite">${this._party?.text || t(this._party?.can_add ? "party_invite" : "party_join")}</div>
+          </div>`}
+      ${this._error && !this._panel ? html`<div class="hint">${this._error}</div>` : nothing}
     </div>`;
+  }
+
+  /** As many songs as there is room for, under a heading for the requests and one for the rest. */
+  private _renderRows(t: Translate, items: QueueItem[], coded: boolean, look: PartyLook): unknown {
+    // In hundredths of the shorter side, as the styles measure
+    const [width, height] = this._size;
+    const upright = this._shape === "upright";
+    const taken = upright ? { cover: 88, poster: 84, stage: 78, karaoke: 66 }[look] : 0;
+    let room = (height / Math.min(width, height)) * 100 - 12 - taken - (coded ? this._codeSize + (upright ? 7 : 4) : 0);
+    const shown: { item: QueueItem; heading: Key | null }[] = [];
+    let before: Key | null = null;
+    for (const item of items) {
+      const heading: Key = item.guest ? "party_requests" : item.auto ? "party_from_mix" : "up_next";
+      const cost = 7.5 + (heading === before ? 0 : shown.length ? 6.6 : 4.6);
+      if (cost > room) break;
+      room -= cost;
+      shown.push({ item, heading: heading === before ? null : heading });
+      before = heading;
+    }
+    // A new request further down shows in the last row while it is new
+    const last = shown[shown.length - 1];
+    const hidden = items.slice(shown.length).find((item) => this._fresh.has(item.item_id));
+    if (last && hidden && !this._fresh.has(last.item.item_id)) last.item = hidden;
+    return repeat(
+      shown,
+      ({ item }) => item.item_id,
+      ({ item, heading }) => html`${heading
+        ? html`<h2>${icon(heading === "party_requests" ? "person" : "music")}${t(heading)}</h2>`
+        : nothing}${this._renderRow(t, item)}`,
+    );
   }
 
   private _renderBegin(t: Translate): TemplateResult {
@@ -910,48 +1338,21 @@ export class MixtapeParty extends LitElement {
               ${(this._snapshot?.presets ?? []).map((preset) => option(preset.id, preset.name))} ${option(null, t("party_filler_none"))}
             </div>`}
       <div><button class="go" ?disabled=${this._busy} @click=${this._start}>${t(this._busy ? "party_starting" : "party_start")}</button></div>
-      ${this._error ? html`<div class="hint">${this._error}</div>` : nothing}
+      ${this._error && !this._panel ? html`<div class="hint">${this._error}</div>` : nothing}
     </div>`;
   }
 
   private _renderRow(t: Translate, item: QueueItem): TemplateResult {
-    return html`<div class="entry ${item.guest ? "guest" : ""}" data-flip=${item.item_id}>
+    const fresh = this._fresh.has(item.item_id);
+    const artists = item.artists.join(", ");
+    return html`<div class="entry ${fresh ? "fresh" : ""}" data-flip=${item.item_id}>
       ${item.image ? html`<img class="thumb" src=${this._url(item.image)} alt="" draggable="false" />` : html`<span class="thumb">${icon("music")}</span>`}
       <div class="words">
         <div class="song">${item.title}</div>
-        <div class="by">${item.artists.join(", ")}</div>
+        <div class="by">${fresh ? `${t(item.guest === "boost" ? "party_boost" : "party_new_request")} · ${artists}` : artists}</div>
       </div>
-      ${this._badge(t, item.guest ?? null)}
+      ${item.guest === "boost" ? icon("playNext") : nothing}
     </div>`;
-  }
-
-  private _renderStrip(t: Translate, attributes: HassEntity["attributes"], guest: Guest | null, queue: QueueData | null, swap: string): TemplateResult {
-    const next = queue?.items[0];
-    return html`<div class="strip ${swap}">
-      <div class="part">
-        <h2>${t("party_now")} ${this._badge(t, guest)}</h2>
-        <div class="words">
-          <div class="song">${attributes.media_title}</div>
-          <div class="by">${attributes.media_artist ?? ""}</div>
-        </div>
-      </div>
-      <div class="part">
-        ${next
-          ? html`<h2>${t("up_next")} ${this._badge(t, next.guest ?? null)}</h2>
-              <div class="words">
-                <div class="song">${next.title}</div>
-                <div class="by">${next.artists.join(", ")}</div>
-              </div>`
-          : nothing}
-      </div>
-      ${this._renderCode(t)}
-    </div>`;
-  }
-
-  private _badge(t: Translate, guest: Guest | null): TemplateResult | typeof nothing {
-    if (!guest) return nothing;
-    const color = (guest === "boost" ? this._party?.boost_color : this._party?.request_color) || (guest === "boost" ? "#B55522" : "#2D6A4F");
-    return html`<span class="badge" style="background:${color};color:${readableOn(color)}">${t(guest === "boost" ? "party_boost" : "party_request")}</span>`;
   }
 
   private _renderCode(t: Translate): TemplateResult | typeof nothing {
@@ -963,16 +1364,18 @@ export class MixtapeParty extends LitElement {
     if (!this._qr) return nothing;
     // Four modules of white around it, as readers want it
     const size = this._qr.size + 8;
-    return html`<svg class="code" viewBox="-4 -4 ${size} ${size}" shape-rendering="crispEdges" role="img" aria-label=${t("party_join")}>
+    const edge = this._codeSize;
+    return html`<svg
+      class="code"
+      style="width:${edge}vmin;height:${edge}vmin"
+      viewBox="-4 -4 ${size} ${size}"
+      shape-rendering="crispEdges"
+      role="img"
+      aria-label=${t("party_join")}
+    >
       <path d=${this._qr.path} fill="#000"></path>
     </svg>`;
   }
-}
-
-/** Black or white, whichever reads better on a colour. */
-function readableOn(color: string): string {
-  const [r, g, b] = [1, 3, 5].map((at) => parseInt(color.slice(at, at + 2), 16));
-  return r * 0.299 + g * 0.587 + b * 0.114 > 150 ? "#101014" : "#fff";
 }
 
 if (!customElements.get("cloudless-mixtape-party")) customElements.define("cloudless-mixtape-party", MixtapeParty);

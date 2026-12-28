@@ -14,6 +14,17 @@ const LEAD = 0.3;
 const OFFSET_STEP = 0.5;
 const OFFSET_LIMIT = 10;
 
+/** The offset after so many presses on the buttons. */
+export const shifted = (offset: number, presses: number): number =>
+  Math.max(-OFFSET_LIMIT, Math.min(OFFSET_LIMIT, Math.round((offset + presses * OFFSET_STEP) * 2) / 2));
+
+export function offsetLabel(hass: Hass | undefined, offset: number): string {
+  const t = translator(hass);
+  if (Math.abs(offset) < 0.01) return t("lyrics_offset_none");
+  const n = Math.abs(offset).toLocaleString(hass?.language, { maximumFractionDigits: 1 });
+  return t(offset > 0 ? "lyrics_offset_later" : "lyrics_offset_earlier", { n });
+}
+
 export class MixtapeLyrics extends LitElement {
   @property({ attribute: false }) hass?: Hass;
   @property() player = "";
@@ -28,8 +39,10 @@ export class MixtapeLyrics extends LitElement {
   /** Seconds the lyrics run later than the player reports, kept per player in the integration. */
   @property({ type: Number }) offset = 0;
   /** The offset just chosen here, until the integration reports it back. */
-  /** Over a whole screen, read from afar: large, in the middle, without buttons. */
+  /** Over a whole screen, read from afar: large, without buttons. */
   @property({ type: Boolean, reflect: true }) big = false;
+  /** Only the line that is sung and the one after it. */
+  @property({ type: Boolean, reflect: true }) brief = false;
   /** Whether a line lights up just before it is sung, or right as it begins. */
   @property({ type: Boolean }) ahead = true;
   @state() private _offset: number | null = null;
@@ -146,20 +159,35 @@ export class MixtapeLyrics extends LitElement {
       opacity: 1;
     }
     :host([big]) .lines {
-      padding: 22vh 4vw 30vh;
-      font-size: 7.4vmin;
-      text-align: center;
+      padding: 16vh 3vmin 40vh 0;
+      font-size: var(--mx-lyrics-size, 6.4vmin);
+      line-height: 1.18;
     }
     :host([big]) .line {
-      transform-origin: center;
+      color: rgba(255, 255, 255, 0.46);
+    }
+    :host([big]) .line.past {
+      color: rgba(255, 255, 255, 0.26);
+    }
+    :host([big]) .line.now {
+      color: #fff;
     }
     :host([big]) .plain {
-      padding: 10vh 4vw 20vh;
-      font-size: 4.4vmin;
-      text-align: center;
+      padding: 10vh 3vmin 20vh 0;
+      font-size: 4vmin;
     }
-    :host([big]) .source {
-      text-align: center;
+    :host([brief]) .line {
+      font-size: 0.72em;
+      font-weight: 700;
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transition: none;
+    }
+    :host([brief]) .line.now {
+      font-size: 1em;
+      transform: none;
     }
     .shift button {
       all: unset;
@@ -226,8 +254,14 @@ export class MixtapeLyrics extends LitElement {
     if (this._loading) return html`<div class="note">…</div>`;
     if (!lyrics || (!lyrics.synced && !lyrics.plain)) return html`<div class="note">${t("lyrics_none")}</div>`;
     const source = lyrics.source === "lrclib" ? html`<div class="source">${t("lyrics_from_lrclib")}</div>` : nothing;
+    if (this.brief && !lyrics.synced) return nothing;
     if (!lyrics.synced) return html`<div class="scroll"><div class="plain">${lyrics.plain}</div>${source}</div>`;
     const now = this._current(lyrics.synced);
+    if (this.brief) {
+      const [current, next] = [lyrics.synced[now]?.[1], lyrics.synced[now + 1]?.[1]];
+      return html`<div class="line now">${current || "\u00a0"}</div>
+        <div class="line">${next || "\u00a0"}</div>`;
+    }
     return html`<div class="scroll">
         <div class="lines">
           ${lyrics.synced.map(
@@ -244,23 +278,16 @@ export class MixtapeLyrics extends LitElement {
   private _renderShift() {
     const t = translator(this.hass);
     const offset = this._offset ?? this.offset;
-    const words = (value: number) => value.toLocaleString(this.hass?.language, { maximumFractionDigits: 1 });
-    const label =
-      Math.abs(offset) < 0.01
-        ? t("lyrics_offset_none")
-        : offset > 0
-          ? t("lyrics_offset_later", { n: words(offset) })
-          : t("lyrics_offset_earlier", { n: words(-offset) });
+    const label = offsetLabel(this.hass, offset);
     return html`<div class="shift ${this._offset !== null ? "moved" : ""}" @click=${(event: Event) => event.stopPropagation()}>
-      <button aria-label=${t("lyrics_earlier")} title=${t("lyrics_earlier")} @click=${() => this._shift(-OFFSET_STEP)}>${icon("minus")}</button>
+      <button aria-label=${t("lyrics_earlier")} title=${t("lyrics_earlier")} @click=${() => this._shift(-1)}>${icon("minus")}</button>
       <span aria-live="polite">${label}</span>
-      <button aria-label=${t("lyrics_later")} title=${t("lyrics_later")} @click=${() => this._shift(OFFSET_STEP)}>${icon("plus")}</button>
+      <button aria-label=${t("lyrics_later")} title=${t("lyrics_later")} @click=${() => this._shift(1)}>${icon("plus")}</button>
     </div>`;
   }
 
-  private _shift(step: number): void {
-    const current = this._offset ?? this.offset;
-    const next = Math.max(-OFFSET_LIMIT, Math.min(OFFSET_LIMIT, Math.round((current + step) * 2) / 2));
+  private _shift(presses: number): void {
+    const next = shifted(this._offset ?? this.offset, presses);
     this._offset = next;
     // Several presses in a row send one value
     window.clearTimeout(this._offsetTimer);

@@ -27,11 +27,14 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-SETTING_PARTY = "party"  # {"idle_hours": int, "denied": [profile]}
+SETTING_PARTY = "party"  # {"idle_hours": int, "denied": [profile], "view": str | None, "code_size": str}
 SETTING_PARTY_STATE = "party_state"  # {"active": bool, "queue_id": str | None, "last_used": int}
 
 IDLE_HOURS = 6
 IDLE_CHOICES = (1, 2, 3, 6, 12, 24, 0)  # 0: only ends by hand
+VIEWS = ("cover", "karaoke", "stage", "poster")
+CODE_SIZES = ("small", "medium", "large")
+CODE_SIZE = "medium"
 CHECK_EVERY = timedelta(minutes=5)
 RELOAD_TIME = 10.0  # seconds: the plugin loads anew after a change of its settings and is gone meanwhile
 RELOAD_WAIT = 0.5
@@ -46,6 +49,8 @@ class Party:
         self._unsub: Callable[[], None] | None = None
         self._idle_hours = IDLE_HOURS
         self._denied: set[int] = set()
+        self._view: str | None = None  # None: as the plugin says, with karaoke or without
+        self._code_size = CODE_SIZE
         self._active = False
         self._queue_id: str | None = None
         self._last_used = 0.0
@@ -58,6 +63,8 @@ class Party:
         hours = settings.get("idle_hours")
         self._idle_hours = hours if isinstance(hours, int) and 0 <= hours <= 168 else IDLE_HOURS
         self._denied = {entry for entry in settings.get("denied") or [] if isinstance(entry, int)}
+        self._view = settings.get("view") if settings.get("view") in VIEWS else None
+        self._code_size = settings.get("code_size") if settings.get("code_size") in CODE_SIZES else CODE_SIZE
         state = await self._get(SETTING_PARTY_STATE)
         self._active = bool(state.get("active"))
         self._queue_id = state.get("queue_id")
@@ -98,7 +105,15 @@ class Party:
         return {"denied": sorted(self._denied)}
 
     async def _save_settings(self) -> None:
-        await self._put(SETTING_PARTY, {"idle_hours": self._idle_hours, "denied": sorted(self._denied)})
+        await self._put(
+            SETTING_PARTY,
+            {
+                "idle_hours": self._idle_hours,
+                "denied": sorted(self._denied),
+                "view": self._view,
+                "code_size": self._code_size,
+            },
+        )
 
     # -------------------------------------------------------------------- party
 
@@ -110,8 +125,12 @@ class Party:
         await self._note(party, watching)
         data = asdict(party)
         data["player_id"] = data.pop("queue_id")
+        view = self._view or ("karaoke" if party.karaoke else "cover")
         return {
             **data,
+            "karaoke": view == "karaoke",
+            "view": view,
+            "code_size": self._code_size,
             "can_manage": self.may(user, profile),
             "idle_hours": self._idle_hours,
             "idle_choices": list(IDLE_CHOICES),
@@ -154,9 +173,14 @@ class Party:
             self._active = False
             await self._save_state()
 
-    async def async_set_up(self, idle_hours: int | None, values: dict[str, Any]) -> None:
-        if idle_hours is not None:
-            self._idle_hours = idle_hours
+    async def async_set_up(self, own: dict[str, Any], values: dict[str, Any]) -> None:
+        """Change what Mixtape keeps itself (`own`) and the settings of the plugin (`values`)."""
+        if "karaoke_mode" in values:
+            own = {"view": None, **own}  # an older card only knows karaoke, which the plugin keeps
+        self._idle_hours = own.get("idle_hours", self._idle_hours)
+        self._view = own.get("view", self._view)
+        self._code_size = own.get("code_size", self._code_size)
+        if own:
             await self._save_settings()
         if values:
             async with self._lock:

@@ -7,7 +7,8 @@ import { property, state } from "lit/decorators.js";
 import { translator, type Key, type Translate } from "./i18n";
 import { controls } from "./styles";
 import { getPrefs, onPrefs, setPref, type DisplayPrefs } from "./prefs";
-import type { CardConfig, Hass, PartyInfo, ProfileInfo } from "./types";
+import { CODE_SIZES, LOOKS } from "./party-panel";
+import type { CardConfig, CodeSize, Hass, PartyChange, PartyInfo, PartyLook, ProfileInfo } from "./types";
 
 const STYLES = [
   controls,
@@ -286,7 +287,6 @@ export class MixtapeHistoryDays extends LitElement {
 
 // ------------------------------------------------------------------ party
 
-type PartyChange = Partial<Pick<PartyInfo, "name" | "text" | "karaoke" | "can_add" | "can_boost" | "can_skip" | "idle_hours">>;
 
 /** How the party looks, what guests may do and when it ends by itself: for everybody. */
 export class MixtapePartyPrefs extends LitElement {
@@ -336,6 +336,12 @@ export class MixtapePartyPrefs extends LitElement {
         ?disabled=${busy}
         @change=${(event: Event) => this._send({ [key]: (event.target as HTMLInputElement).value.trim() })}
     /></label>`;
+    const choice = (label: string, options: [string, Key][], chosen: string, choose: (value: string) => void) => html`<div class="row">
+      <span>${label}</span>
+      <select aria-label=${label} ?disabled=${busy} @change=${(event: Event) => choose((event.target as HTMLSelectElement).value)}>
+        ${options.map(([value, name]) => html`<option value=${value} ?selected=${value === chosen}>${t(name)}</option>`)}
+      </select>
+    </div>`;
     return html`<div class="group">
         <div class="row">
           <span>${t("party_idle")}</span>
@@ -354,7 +360,8 @@ export class MixtapePartyPrefs extends LitElement {
       <div class="group">
         <h3>${t("party_view")}</h3>
         ${text("name", t("party_name"), 60)} ${text("text", t("party_text"), 120)}
-        ${switchRow(t("party_karaoke"), state.karaoke, (on) => this._send({ karaoke: on }), t("party_karaoke_hint"), busy)}
+        ${choice(t("party_look"), LOOKS, state.view ?? "cover", (view) => this._send({ view: view as PartyLook }))}
+        ${choice(t("party_code"), CODE_SIZES, state.code_size ?? "medium", (size) => this._send({ code_size: size as CodeSize }))}
       </div>`;
   }
 
