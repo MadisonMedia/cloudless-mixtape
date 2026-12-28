@@ -41,13 +41,26 @@ export class MixtapePartyPanel extends LitElement {
         bottom: 0;
         width: 470px;
         max-width: 100%;
-        padding: 30px 36px;
+        padding: calc(30px + var(--safe-top, 0px)) calc(36px + var(--safe-right, 0px)) calc(30px + var(--safe-bottom, 0px)) 36px;
         overflow-y: auto;
         background: #17131f;
         box-shadow: 0 0 80px rgba(0, 0, 0, 0.55);
         font-size: 19px;
         line-height: 1.25;
         animation: slide calc(var(--mx-motion, 1) * 0.25s) ease;
+      }
+      :host([left]) {
+        left: 0;
+        right: auto;
+        padding-left: calc(36px + var(--safe-left, 0px));
+        padding-right: 36px;
+        animation-name: slide-left;
+      }
+      @keyframes slide-left {
+        from {
+          opacity: 0;
+          transform: translateX(-40px);
+        }
       }
       @keyframes slide {
         from {

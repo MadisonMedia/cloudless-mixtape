@@ -163,6 +163,15 @@ export class MixtapeLyrics extends LitElement {
       font-size: var(--mx-lyrics-size, 6.4vmin);
       line-height: 1.18;
     }
+    :host([big]) .lines,
+    :host([brief]) .line {
+      animation: lines-in calc(var(--mx-motion, 1) * 0.7s) ease;
+    }
+    @keyframes lines-in {
+      from {
+        opacity: 0;
+      }
+    }
     :host([big]) .line {
       color: rgba(255, 255, 255, 0.46);
     }
@@ -251,6 +260,7 @@ export class MixtapeLyrics extends LitElement {
   override render() {
     const t = translator(this.hass);
     const lyrics = this._lyrics;
+    if (this._loading && this.big) return nothing;
     if (this._loading) return html`<div class="note">…</div>`;
     if (!lyrics || (!lyrics.synced && !lyrics.plain)) return html`<div class="note">${t("lyrics_none")}</div>`;
     const source = lyrics.source === "lrclib" ? html`<div class="source">${t("lyrics_from_lrclib")}</div>` : nothing;
