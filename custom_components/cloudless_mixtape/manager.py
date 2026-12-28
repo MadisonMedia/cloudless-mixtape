@@ -15,7 +15,7 @@ import re
 import shutil
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 import uuid
 import zipfile
 
@@ -120,6 +120,7 @@ from .ma.backend import (
 from .ma.client import MAAuthError, MAClient, MAConnectionError, MAError
 from .musicbrainz import MusicBrainz, MusicBrainzError
 from .party import Party
+from .preview import async_offer_clip
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1385,6 +1386,19 @@ class MixtapeManager:
 
     async def async_lookup(self, uris: list[str], profile: int | None = None) -> dict[str, dict[str, Any]]:
         return await self.hass.async_add_executor_job(self.library.lookup, uris, profile)
+
+    async def async_song_preview(self, uri: str) -> str:
+        """A path that serves a short clip of a track, to listen in without a player."""
+        backend = self.backend
+        if backend is None:
+            raise MixtapeError("backend_failed", "Not connected")
+        try:
+            source = await backend.preview_url(uri)
+        except BackendError as err:
+            raise MixtapeError("backend_failed", str(err)) from err
+        if source is None:
+            raise MixtapeError("not_playable")
+        return async_offer_clip(self.hass, urljoin(f"{str(self.entry.data[CONF_URL]).rstrip('/')}/", source))
 
     async def async_related(self, uri: str, song_id: int | None = None, profile: int | None = None) -> dict[str, Any]:
         """The album and the artists of a song, as entries of the library to open. What is not found stays empty."""

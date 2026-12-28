@@ -14,6 +14,7 @@ from homeassistant.helpers.start import async_at_started
 from .const import PANEL_URL, URL_STATIC
 from .files import ExportView, ImportUploadView
 from .image import ImageView
+from .preview import PreviewView
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,8 +32,9 @@ def card_version() -> str:
 
 
 async def async_register_frontend(hass: HomeAssistant) -> None:
-    """Register the static files, the card and the view for pictures."""
+    """Register the static files, the card and the views for pictures, clips and files."""
     hass.http.register_view(ImageView(hass))
+    hass.http.register_view(PreviewView(hass))
     hass.http.register_view(ExportView(hass))
     hass.http.register_view(ImportUploadView(hass))
     await hass.http.async_register_static_paths([StaticPathConfig(URL_STATIC, str(FILES), cache_headers=True)])

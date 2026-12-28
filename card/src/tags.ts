@@ -6,6 +6,7 @@ import { property, state } from "lit/decorators.js";
 
 import { translator, type Translate } from "./i18n";
 import { icon } from "./icons";
+import { Listening } from "./listen";
 import { motionStyles } from "./motion";
 import { controls } from "./styles";
 import type { Hass, MediaItem, SearchResult, Tag, TagState, TagTarget } from "./types";
@@ -401,6 +402,7 @@ export class MixtapeTagManager extends LitElement {
   @state() private _found: MediaItem[] | null = null;
   private _stamp: string | null = null;
   private _searchTimer?: number;
+  private _listening = new Listening(this, () => this._toast(translator(this.hass)("listen_failed")));
 
   static override styles = [
     ...STYLES,
@@ -566,6 +568,17 @@ export class MixtapeTagManager extends LitElement {
         width: 20px;
         height: 20px;
       }
+      .listen.on {
+        color: var(--mx-accent);
+      }
+      .listen.loading .ic {
+        animation: listen-wait 0.9s ease-in-out infinite alternate;
+      }
+      @keyframes listen-wait {
+        to {
+          opacity: 0.25;
+        }
+      }
       h4 {
         margin: 6px 0 0;
         font-size: 12px;
@@ -688,6 +701,7 @@ export class MixtapeTagManager extends LitElement {
                 ? found.map((item) => {
                     const has = tagged.has(item.uri);
                     return html`<div class="song">
+                      ${this._listenButton(t, item)}
                       <span class="text"><span>${item.title}</span><span class="by">${item.artists.join(", ")}</span></span>
                       <button
                         class="icon-btn"
@@ -710,6 +724,7 @@ export class MixtapeTagManager extends LitElement {
           : songs.length
             ? songs.map(
                 (song) => html`<div class="song">
+                  ${this._listenButton(t, song)}
                   <span class="text"><span>${song.title}</span><span class="by">${song.artists.join(", ")}</span></span>
                   <button class="icon-btn" ?disabled=${this._busy} aria-label=${t("tag_song_remove")} title=${t("tag_song_remove")} @click=${() => this._tagSong(tag, song, false)}>
                     ${icon("close")}
@@ -721,7 +736,23 @@ export class MixtapeTagManager extends LitElement {
     </div>`;
   }
 
+  /** Listen in on a song, on this device; again to stop. */
+  private _listenButton(t: Translate, song: MediaItem): TemplateResult {
+    const on = this._listening.uri === song.uri;
+    const label = t(on ? "listen_stop" : "listen_in");
+    return html`<button
+      class="icon-btn listen ${on ? "on" : ""} ${on && this._listening.loading ? "loading" : ""}"
+      ?disabled=${!song.uri || song.available === false}
+      aria-label=${`${label}: ${song.title}`}
+      title=${label}
+      @click=${() => this.hass && this._listening.toggle(this.hass, song.uri)}
+    >
+      ${icon(on ? "stop" : "play")}
+    </button>`;
+  }
+
   private async _showSongs(tag: Tag | null): Promise<void> {
+    this._listening.stop();
     // The page around steps back while the songs show, so there is one way back
     this.dispatchEvent(new CustomEvent("mx-subpage", { detail: { open: !!tag }, bubbles: true, composed: true }));
     this._songsOf = tag;

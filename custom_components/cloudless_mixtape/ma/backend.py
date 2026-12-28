@@ -371,6 +371,15 @@ class MusicAssistantBackend:
                 return f"{provider}://{media_type}/{mapping['item_id']}"
         return None
 
+    async def preview_url(self, uri: str) -> str | None:
+        """Where a short clip of a track can be heard: a full address, or a path on the server."""
+        source = await self.provider_uri(uri)
+        if source is None:
+            return None
+        provider, _, item_id = split_uri(source)
+        found = await self._command("music/tracks/preview", provider_instance_id_or_domain=provider, item_id=item_id)
+        return found if isinstance(found, str) and found else None
+
     async def track(self, uri: str) -> BackendTrack | None:
         return parse_track(await self._command("music/item_by_uri", uri=uri), library_only=False)
 

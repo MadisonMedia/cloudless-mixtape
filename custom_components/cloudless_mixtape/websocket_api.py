@@ -801,6 +801,14 @@ async def ws_library_related(hass: HomeAssistant, connection: Any, msg: dict[str
     return await manager.async_related(msg["uri"], msg.get("song_id"), _pid(msg))
 
 
+@_command(
+    {vol.Required("type"): f"{DOMAIN}/library/preview", vol.Required("uri"): vol.All(str, vol.Length(min=1, max=500))}
+)
+async def ws_library_preview(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Where a short clip of a song can be heard, on the device that asks."""
+    return {"url": await manager.async_song_preview(msg["uri"])}
+
+
 @_command({vol.Required("type"): f"{DOMAIN}/genres"})
 async def ws_genres(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     return await manager.async_genres(_pid(msg))
@@ -1726,6 +1734,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_library_search,
         ws_library_open,
         ws_library_related,
+        ws_library_preview,
         ws_rotation_explain,
         ws_statistics,
         ws_library_recent,
