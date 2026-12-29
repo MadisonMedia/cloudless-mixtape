@@ -2,6 +2,7 @@
   "domain": "cloudless_mixtape",
   "name": "Cloudless Mixtape",
   "after_dependencies": [
+    "hue",
     "lovelace",
     "music_assistant"
   ],
@@ -19,6 +20,9 @@
   "integration_type": "service",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/MadisonMedia/cloudless-mixtape/issues",
-  "requirements": [],
+  "requirements": [
+    "aiosendspin==11.0.0",
+    "hue-entertainment==0.7.0"
+  ],
   "version": "0.1.0b1"
 }

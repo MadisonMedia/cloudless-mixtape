@@ -16,6 +16,7 @@ import "./former";
 import "./history";
 import "./library-io";
 import "./library-mode";
+import "./lights";
 import type { OpenQuestionsDetail } from "./library-io";
 import "./open-items";
 import { displaySummary } from "./settings-more";
@@ -45,6 +46,7 @@ const PAGES = [
   "display",
   "notify",
   "party",
+  "lights",
   "app",
   "profiles",
   "rights",
@@ -504,6 +506,10 @@ export class MixtapeSettings extends LitElement {
           { page: "display", symbol: "devTablet", title: t("set_display"), summary: displaySummary(t) },
           { page: "notify", symbol: "bell", title: t("set_notify"), summary: t("set_notify_hint") },
           { page: "party", symbol: "party", title: t("party_settings"), summary: t("party_settings_hint") },
+          // The card may be newer than the Mixtape that answers it
+          ...(this.snapshot?.players.some((player) => player.light_show !== undefined)
+            ? [{ page: "lights" as const, symbol: "bulb" as const, title: t("lights"), summary: t("lights_settings_hint") }]
+            : []),
           ...(app
             ? [{ page: "app" as const, symbol: "phone" as const, title: t("app_title"), summary: [app.user, app.ha_url.replace(/^https?:\/\//, "")].filter(Boolean).join(" · ") }]
             : []),
@@ -710,6 +716,8 @@ export class MixtapeSettings extends LitElement {
         return [t("profiles_admin"), "", this._renderAdmin(t)];
       case "party":
         return [t("party_settings"), t("party_page_hint"), html`<cloudless-mixtape-party-prefs .hass=${this.hass}></cloudless-mixtape-party-prefs>`];
+      case "lights":
+        return [t("lights"), t("lights_page_hint"), html`<cloudless-mixtape-lights-prefs .hass=${this.hass}></cloudless-mixtape-lights-prefs>`];
       case "rights":
         return [
           t("rights"),

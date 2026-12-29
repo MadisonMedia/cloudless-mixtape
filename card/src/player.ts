@@ -12,6 +12,7 @@ import "./steady";
 import "./library";
 import "./lyrics";
 import "./mix";
+import "./lights";
 import "./party";
 import "./rating";
 import type { RateDetail } from "./rating";
@@ -908,6 +909,17 @@ export class MixtapePlayer extends LitElement {
             >
               ${icon("quote")}
             </button>
+            ${this._hasLights(player)
+              ? html`<button
+                  class="btn ghost lamp ${player!.light_show ? "on" : ""}"
+                  aria-label=${t("lights")}
+                  aria-pressed=${player!.light_show ? "true" : "false"}
+                  title=${t("lights")}
+                  @click=${() => this._openSheet({ kind: "lights" })}
+                >
+                  ${icon("bulb")}
+                </button>`
+              : nothing}
             <button class="btn ghost" aria-label=${t("more_actions")} title=${t("more_actions")} @click=${() => this._openSheet({ kind: "menu" })}>
               ${icon("more")}
             </button>`
@@ -2905,6 +2917,18 @@ export class MixtapePlayer extends LitElement {
     } else if (sheet.kind === "devices") {
       title = t("devices");
       body = this._renderDevices(t, player);
+    } else if (sheet.kind === "lights") {
+      title = t("lights");
+      body = html`<cloudless-mixtape-lights
+        .hass=${this._hass}
+        .player=${player?.player_id ?? ""}
+        .revision=${player?.light_show?.revision ?? 0}
+        .names=${(id: string) => {
+          const other = this._snapshot?.players.find((entry) => entry.player_id === id);
+          return other ? this._nameOf(other.entity_id, other.name) : id;
+        }}
+        @mx-toast=${this._onToast}
+      ></cloudless-mixtape-lights>`;
     } else if (sheet.kind === "sleep") {
       title = t("sleep_timer");
       const left = player?.sleep_until ? Math.max(0, player.sleep_until - Date.now() / 1000) : 0;
@@ -3143,6 +3167,12 @@ export class MixtapePlayer extends LitElement {
       : nothing}`;
   }
 
+  /** A home without lights needs no light show, and an older Mixtape knows none. */
+  private _hasLights(player: PlayerState | undefined): boolean {
+    if (!player || player.light_show === undefined) return false;
+    return !!player.light_show || Object.keys(this._hass?.states ?? {}).some((id) => id.startsWith("light."));
+  }
+
   private _renderMenu(t: Translate, player: PlayerState | undefined): TemplateResult {
     const entity = this._entity;
     const song = this._currentSong(player);
@@ -3162,6 +3192,12 @@ export class MixtapePlayer extends LitElement {
             <button class="sheet-item" @click=${() => this._openSheet({ kind: "sleep" })}>
               ${icon("sleep")}<span>${t("sleep_timer")}</span>${left ? html`<em>${fmtTime(left)}</em>` : nothing}
             </button>`
+        : nothing}
+      ${this._hasLights(player)
+        ? html`<button class="sheet-item ${player!.light_show ? "on" : ""}" @click=${() => this._openSheet({ kind: "lights" })}>${icon("bulb")}<span>${t("lights")}</span></button>`
+        : nothing}
+      ${player?.light_show && song?.song_id
+        ? html`<cloudless-mixtape-lights-song .hass=${this._hass} .song=${song.song_id} @mx-toast=${this._onToast}></cloudless-mixtape-lights-song>`
         : nothing}
       ${player && song?.uri
         ? html`<button class="sheet-item" @click=${() => this._radio(song.uri, title)}>${icon("radio")}<span>${t("radio")}</span></button>`

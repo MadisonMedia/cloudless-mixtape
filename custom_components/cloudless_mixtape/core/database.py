@@ -10,7 +10,7 @@ import threading
 
 from .normalize import spelled_key
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (
@@ -539,6 +539,16 @@ ALTER TABLE playlists ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE playlists ADD COLUMN editable INTEGER NOT NULL DEFAULT 0;
 """
 
+# What the light show knows about a song: how strong it is, its course, and whether it was wished calmer or stronger
+_SCHEMA_V14 = """
+CREATE TABLE song_lights (
+    song_id INTEGER PRIMARY KEY REFERENCES songs (id) ON DELETE CASCADE,
+    adjust INTEGER NOT NULL DEFAULT 0,       -- steps, -2 calmer .. 2 stronger
+    memory TEXT,                             -- JSON, once the song was heard as a whole
+    heard_at INTEGER
+);
+"""
+
 _MIGRATIONS: dict[int, str] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
@@ -553,6 +563,7 @@ _MIGRATIONS: dict[int, str] = {
     11: _SCHEMA_V11,
     12: _SCHEMA_V12,
     13: _SCHEMA_V13,
+    14: _SCHEMA_V14,
 }
 
 

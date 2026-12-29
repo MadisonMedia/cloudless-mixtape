@@ -197,6 +197,32 @@
           "description": "Whose ratings and mixes are meant, by name or id. Without it, the person who runs the action, otherwise the profile of the player. Other people's profiles only for admins and automations."
         }
       }
+    },
+    "start_light_show": {
+      "name": "Start light show",
+      "description": "Lights go with what the player plays. When it ends they get their previous light back.",
+      "fields": {
+        "areas": {
+          "name": "Areas and lights",
+          "description": "Names of areas or lights. Without any, the choice of the last time."
+        },
+        "mode": {
+          "name": "Effect mode",
+          "description": "How strongly the lights go along. Without one, each area uses its preset mode. Name your own modes by their name."
+        },
+        "strength": {
+          "name": "Strength",
+          "description": "50 is normal, less is calmer, more is stronger."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "Brightness of the whole show."
+        }
+      }
+    },
+    "stop_light_show": {
+      "name": "Stop light show",
+      "description": "Ends the light show of the player. The lights get their previous light back."
     }
   },
   "selector": {
@@ -214,6 +240,14 @@
         "jspf": "Tags as playlists (JSPF)",
         "m3u8": "Tags as playlists (M3U8)",
         "xspf": "Tags as playlists (XSPF)"
+      }
+    },
+    "light_mode": {
+      "options": {
+        "calm": "Calm",
+        "gentle": "Gentle",
+        "balanced": "Balanced",
+        "party": "Party"
       }
     }
   },
@@ -304,6 +338,36 @@
     },
     "unknown_follow": {
       "message": "This artist is not followed."
+    },
+    "lights_nothing_chosen": {
+      "message": "Choose at least one light or area."
+    },
+    "lights_unknown_area": {
+      "message": "Mixtape does not know this area or light: {detail}"
+    },
+    "lights_unknown_mode": {
+      "message": "There is no effect mode with this name: {detail}"
+    },
+    "lights_not_running": {
+      "message": "No light show is running on this player."
+    },
+    "lights_failed": {
+      "message": "The light show could not start: {detail}"
+    },
+    "lights_cannot_join": {
+      "message": "The light show cannot listen in on this player: {detail}"
+    },
+    "bridge_unreachable": {
+      "message": "The Hue bridge does not answer: {detail}"
+    },
+    "bridge_failed": {
+      "message": "The Hue bridge refused: {detail}"
+    },
+    "bridge_unpaired": {
+      "message": "The Hue bridge no longer knows Mixtape. Pair it again in the settings."
+    },
+    "bridge_busy": {
+      "message": "The Hue bridge is taken: {detail}"
     }
   },
   "issues": {

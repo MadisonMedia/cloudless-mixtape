@@ -250,6 +250,16 @@ class FakeClient:
         if not self.connected:
             raise MAConnectionError("Not connected")
         self.server.commands.append((command, args))
+        if command == "players/cmd/set_members" and command not in self.server.answers:
+            return None
+        if command == "players/get" and command not in self.server.answers:
+            joined = [
+                member
+                for name, given in self.server.commands
+                if name == "players/cmd/set_members" and given.get("target_player") == args["player_id"]
+                for member in given.get("player_ids_to_add") or []
+            ]
+            return {"player_id": args["player_id"], "group_members": joined}
         if command == "music/tracks/library_items":
             items = list(self.server.tracks.values())
             return items[args["offset"] : args["offset"] + args["limit"]]

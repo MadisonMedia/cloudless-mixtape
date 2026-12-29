@@ -197,6 +197,32 @@
           "description": "Wessen Bewertungen und Mixe gemeint sind, als Name oder ID. Ohne Angabe gilt die Person, die die Aktion auslöst, sonst das Profil des Players. Fremde Profile nur für Admins und Automationen."
         }
       }
+    },
+    "start_light_show": {
+      "name": "Lichtshow starten",
+      "description": "Leuchten spielen passend zu dem, was der Player spielt. Am Ende bekommen sie ihr vorheriges Licht zurück.",
+      "fields": {
+        "areas": {
+          "name": "Bereiche und Leuchten",
+          "description": "Namen von Bereichen oder Leuchten. Ohne Angabe gilt die Auswahl vom letzten Mal."
+        },
+        "mode": {
+          "name": "Effektmodus",
+          "description": "Wie stark die Leuchten mitgehen. Ohne Angabe gilt die Vorgabe jedes Bereichs. Eigene Modi mit ihrem Namen."
+        },
+        "strength": {
+          "name": "Stärke",
+          "description": "50 ist normal, darunter ruhiger, darüber stärker."
+        },
+        "brightness": {
+          "name": "Helligkeit",
+          "description": "Helligkeit der ganzen Show."
+        }
+      }
+    },
+    "stop_light_show": {
+      "name": "Lichtshow beenden",
+      "description": "Beendet die Lichtshow des Players. Die Leuchten bekommen ihr vorheriges Licht zurück."
     }
   },
   "selector": {
@@ -214,6 +240,14 @@
         "jspf": "Tags als Playlists (JSPF)",
         "m3u8": "Tags als Playlists (M3U8)",
         "xspf": "Tags als Playlists (XSPF)"
+      }
+    },
+    "light_mode": {
+      "options": {
+        "calm": "Stimmung",
+        "gentle": "Dezent",
+        "balanced": "Ausgewogen",
+        "party": "Party"
       }
     }
   },
@@ -304,6 +338,36 @@
     },
     "unknown_follow": {
       "message": "Diesem Künstler folgst du nicht."
+    },
+    "lights_nothing_chosen": {
+      "message": "Wähle mindestens eine Leuchte oder einen Bereich."
+    },
+    "lights_unknown_area": {
+      "message": "Mixtape kennt diesen Bereich oder diese Leuchte nicht: {detail}"
+    },
+    "lights_unknown_mode": {
+      "message": "Es gibt keinen Effektmodus mit diesem Namen: {detail}"
+    },
+    "lights_not_running": {
+      "message": "Auf diesem Player läuft keine Lichtshow."
+    },
+    "lights_failed": {
+      "message": "Die Lichtshow konnte nicht starten: {detail}"
+    },
+    "lights_cannot_join": {
+      "message": "Die Lichtshow kann auf diesem Player nicht mithören: {detail}"
+    },
+    "bridge_unreachable": {
+      "message": "Die Hue Bridge antwortet nicht: {detail}"
+    },
+    "bridge_failed": {
+      "message": "Die Hue Bridge hat abgelehnt: {detail}"
+    },
+    "bridge_unpaired": {
+      "message": "Die Hue Bridge kennt Mixtape nicht mehr. Koppele sie in den Einstellungen neu."
+    },
+    "bridge_busy": {
+      "message": "Die Hue Bridge ist belegt: {detail}"
     }
   },
   "issues": {

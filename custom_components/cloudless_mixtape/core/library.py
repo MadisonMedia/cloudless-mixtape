@@ -2406,7 +2406,7 @@ class Library(LibraryModes, LibrarySources, LibraryCatalog, LibraryPlaylists):
             conn.execute(f"UPDATE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         for table in ("song_tags", "album_songs", "song_artists"):
             conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
-        for table in ("account_songs", "saved_library", "pending_pushes", "catalog_checks"):
+        for table in ("account_songs", "saved_library", "pending_pushes", "catalog_checks", "song_lights"):
             conn.execute(f"UPDATE OR IGNORE {table} SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         conn.execute("UPDATE match_rules SET song_id = ? WHERE song_id = ?", (target_id, song_id))
         conn.execute("UPDATE match_rules SET other_id = ? WHERE other_id = ?", (target_id, song_id))

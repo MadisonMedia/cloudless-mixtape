@@ -154,3 +154,44 @@ play_tag:
       example: "Matt"
       selector:
         text:
+
+start_light_show:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player
+  fields:
+    areas:
+      example: '["Living room", "light.floor_lamp"]'
+      selector:
+        text:
+          multiple: true
+    mode:
+      example: "balanced"
+      selector:
+        select:
+          translation_key: light_mode
+          custom_value: true
+          options:
+            - calm
+            - gentle
+            - balanced
+            - party
+    strength:
+      selector:
+        number:
+          min: 0
+          max: 100
+          unit_of_measurement: "%"
+    brightness:
+      selector:
+        number:
+          min: 5
+          max: 100
+          unit_of_measurement: "%"
+
+stop_light_show:
+  target:
+    entity:
+      integration: music_assistant
+      domain: media_player

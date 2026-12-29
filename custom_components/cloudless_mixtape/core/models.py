@@ -212,3 +212,6 @@ class QueueInfo:
     autoplay: bool = False
     shuffle: bool = False
     items: int = 0
+    elapsed: float | None = None  # seconds into the song, at the unix time `elapsed_at`
+    elapsed_at: float | None = None
+    media_type: str = ""  # of the current item: track, radio, podcast_episode, …

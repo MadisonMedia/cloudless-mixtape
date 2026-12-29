@@ -31,6 +31,7 @@ from .core.library import (
     SORT_NAME,
     SORTS,
 )
+from .core.lights import ADJUST_MAX, COLORS, NAME_MAX
 from .core.models import ORIGIN_APP_OFFLINE, ORIGIN_CARD, Actor
 from .core.modes import (
     DIRECTIONS,
@@ -46,6 +47,7 @@ from .core.modes import (
     TAKE,
 )
 from .core.readers import FORMATS as IMPORT_FORMATS
+from .lights import OFFSET_MAX
 from .manager import (
     CARD_PREFS,
     CHANGE_DAY_CHOICES,
@@ -573,6 +575,159 @@ async def ws_party_settings(hass: HomeAssistant, connection: Any, msg: dict[str,
 async def ws_party_rights(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
     """The profiles that may not start, end or set up the party. Admins always may."""
     return await manager.party.async_rights(msg.get("denied"))
+
+
+_SHARE = vol.All(int, vol.Range(min=0, max=100))
+_LIGHT_CHOICE = {vol.All(str, vol.Length(max=255)): vol.All(str, vol.Length(max=60))}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lights", vol.Optional("player_id"): str})
+async def ws_lights(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """The light show of a player, and the areas, lights and modes to choose from."""
+    return await manager.lights.async_view(_queue(manager, msg["player_id"]) if "player_id" in msg else None)
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/lights/set",
+        vol.Required("player_id"): str,
+        vol.Optional("choice"): _LIGHT_CHOICE,
+        vol.Optional("strength"): _SHARE,
+        vol.Optional("brightness"): vol.All(int, vol.Range(min=5, max=100)),
+        vol.Optional("again"): [str],
+    }
+)
+async def ws_lights_set(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """Choose areas and lights, each with its mode. The show starts with the first one and ends with the last.
+
+    `again` takes lights back in that somebody changed by hand.
+    """
+    queue_id = _queue(manager, msg["player_id"])
+    await manager.lights.async_set(
+        queue_id, msg.get("choice"), msg.get("strength"), msg.get("brightness"), msg.get("again")
+    )
+    return await manager.lights.async_view(queue_id)
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lights/stop", vol.Required("player_id"): str})
+async def ws_lights_stop(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """End the show. The lights get back what they had."""
+    queue_id = _queue(manager, msg["player_id"])
+    await manager.lights.async_stop(queue_id)
+    return await manager.lights.async_view(queue_id)
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lights/take_over", vol.Required("player_id"): str})
+async def ws_lights_take_over(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """End a stream somebody else has to the bridge, after asking the person."""
+    queue_id = _queue(manager, msg["player_id"])
+    await manager.lights.async_take_over(queue_id)
+    return await manager.lights.async_view(queue_id)
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/lights/song",
+        **_TARGET,
+        vol.Optional("steps"): vol.All(int, vol.Range(min=-ADJUST_MAX, max=ADJUST_MAX)),
+    }
+)
+async def ws_lights_song(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """How much calmer or stronger a song's show is, for everybody. With `steps` it changes."""
+    return {"steps": await manager.lights.async_adjust(await _song(manager, msg), msg.get("steps"))}
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/lights/settings",
+        vol.Optional("include_off"): bool,
+        vol.Optional("pause_seconds"): vol.All(int, vol.Range(min=0, max=600)),
+        vol.Optional("hidden"): [str],
+        vol.Optional("area"): str,
+        vol.Optional("mode"): vol.Any(str, None),
+        vol.Optional("offset"): vol.All(int, vol.Range(min=-OFFSET_MAX, max=OFFSET_MAX)),
+    },
+    admin=True,
+)
+async def ws_lights_settings(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """What holds for every show; `mode` and `offset` belong to the area named by `area`."""
+    await manager.lights.async_settings(
+        {key: msg[key] for key in ("include_off", "pause_seconds", "hidden", "area", "mode", "offset") if key in msg}
+    )
+    return await manager.lights.async_view(None)
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/lights/area/save",
+        vol.Required("name"): vol.All(str, vol.Strip, vol.Length(min=1, max=NAME_MAX)),
+        vol.Required("lamps"): vol.All([str], vol.Length(min=1, max=200)),
+        vol.Optional("key"): str,
+    },
+    admin=True,
+)
+async def ws_lights_area_save(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Make an area out of any lights, or change one."""
+    return {"key": await manager.lights.async_save_area(msg["name"], msg["lamps"], msg.get("key"))}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lights/area/delete", vol.Required("key"): str}, admin=True)
+async def ws_lights_area_delete(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    await manager.lights.async_delete_area(msg["key"])
+    return None
+
+
+@_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/lights/mode/save",
+        vol.Required("mode"): {
+            vol.Optional("id"): str,
+            vol.Optional("name"): vol.All(str, vol.Strip, vol.Length(max=NAME_MAX)),
+            vol.Optional("max_stage"): vol.All(int, vol.Range(min=0, max=4)),
+            **{vol.Optional(key): _SHARE for key in ("beats", "bass", "loudness", "highs", "pulse", "soft", "unison")},
+            vol.Optional("bright_min"): vol.All(int, vol.Range(min=1, max=100)),
+            vol.Optional("bright_max"): vol.All(int, vol.Range(min=5, max=100)),
+            vol.Optional("colors"): vol.In(COLORS),
+            vol.Optional("palette"): vol.All([vol.Match(r"^#[0-9a-fA-F]{6}$")], vol.Length(max=6)),
+            vol.Optional("white"): bool,
+            vol.Optional("breath"): bool,
+            vol.Optional("peaks"): bool,
+        },
+    },
+    admin=True,
+)
+async def ws_lights_mode_save(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Change how a mode moves the lights, or make a new one."""
+    return {"id": await manager.lights.async_save_mode(msg["mode"])}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lights/mode/delete", vol.Required("mode_id"): str}, admin=True)
+async def ws_lights_mode_delete(
+    hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager
+) -> Any:
+    """Remove an own mode; one that comes along is as before again."""
+    await manager.lights.async_delete_mode(msg["mode_id"])
+    return None
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lights/bridge/pair", vol.Required("bridge_id"): str}, admin=True)
+async def ws_lights_pair(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    """One try to pair with a Hue bridge; the card asks again until its button was pressed."""
+    return {"paired": await manager.lights.async_pair(msg["bridge_id"])}
+
+
+@_command({vol.Required("type"): f"{DOMAIN}/lights/bridge/forget", vol.Required("bridge_id"): str}, admin=True)
+async def ws_lights_unpair(hass: HomeAssistant, connection: Any, msg: dict[str, Any], manager: MixtapeManager) -> Any:
+    await manager.lights.async_unpair(msg["bridge_id"])
+    return None
 
 
 @_command({vol.Required("type"): f"{DOMAIN}/groups"})
@@ -1749,6 +1904,18 @@ def async_register_websocket(hass: HomeAssistant) -> None:
         ws_party_end,
         ws_party_settings,
         ws_party_rights,
+        ws_lights,
+        ws_lights_set,
+        ws_lights_stop,
+        ws_lights_take_over,
+        ws_lights_song,
+        ws_lights_settings,
+        ws_lights_area_save,
+        ws_lights_area_delete,
+        ws_lights_mode_save,
+        ws_lights_mode_delete,
+        ws_lights_pair,
+        ws_lights_unpair,
         ws_groups,
         ws_groups_save,
         ws_groups_delete,

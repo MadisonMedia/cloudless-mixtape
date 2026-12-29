@@ -101,6 +101,7 @@ from .core.radio import (
 from .core.rotation import normalize_settings
 from .frontend import DATA_CARD_URL, card_version
 from .groups import GroupKeeper
+from .lights import LightShows
 from .ma.backend import (
     BUILTIN_PROVIDER,
     EVENT_ADDED,
@@ -291,6 +292,7 @@ class MixtapeManager:
         self._stopping = False
         self.groups = GroupKeeper(self)
         self.party = Party(self)
+        self.lights = LightShows(self)
 
     @property
     def signal(self) -> str:
@@ -309,6 +311,7 @@ class MixtapeManager:
         await self._async_refresh_settings()
         await self.groups.async_load()
         await self.party.async_load()
+        await self.lights.async_load()
         await self.engine.load()
         self.entry.async_create_background_task(self.hass, self._async_run(), "cloudless_mixtape_connection")
         minutes = self.entry.options.get(CONF_SYNC_INTERVAL, DEFAULT_SYNC_INTERVAL)
@@ -328,6 +331,7 @@ class MixtapeManager:
         self._stopping = True
         if self._push_task is not None:
             self._push_task.cancel()
+        await self.lights.async_unload()
         self.groups.stop()
         self.party.stop()
         if self._unsub_nightly is not None:
@@ -1267,6 +1271,8 @@ class MixtapeManager:
         async_dispatcher_send(self.hass, self.signal)
 
     async def _async_queue_changed(self, queue: QueueInfo, process: bool = True) -> None:
+        if self.lights.is_client(queue.queue_id):
+            return  # Music Assistant keeps a queue for it, but it plays nothing
         known = self.queues.get(queue.queue_id)
         self.queues[queue.queue_id] = queue
         new_player = known is None
@@ -1277,6 +1283,7 @@ class MixtapeManager:
             await self._async_refresh_states()
         if new_player:
             async_dispatcher_send(self.hass, SIGNAL_PLAYERS.format(self.entry.entry_id), queue.queue_id)
+        await self.lights.async_queue_changed(queue)
         async_dispatcher_send(self.hass, self.signal)
         if process and (known is None or known.current_item_id != queue.current_item_id or known.state != queue.state):
             self._process_rotation(queue.queue_id)
@@ -1722,6 +1729,7 @@ class MixtapeManager:
             self._start_run(source_id, rest, items)
             raise MixtapeError("backend_failed", str(err)) from err
         self._stop_run(target_id)
+        await self.lights.async_moved(source_id, target_id)
         if rest:
             # A list that still goes in goes on there
             with contextlib.suppress(BackendError):
@@ -4034,6 +4042,7 @@ class MixtapeManager:
             "queue_revision": self.revisions.get(queue_id, 0),
             "sleep_until": expires if (expires := self.sleep_until.get(queue_id)) and expires > time.time() else None,
             "lyrics_offset": self.lyrics_offsets.get(queue_id, 0),
+            "light_show": self.lights.brief(queue_id),
             "song": self.song_view(queue_id, profile),
             "profile": {"id": owner, "name": self.profile_name(owner)},
             "interrupted": self._interruption(queue_id, profile),

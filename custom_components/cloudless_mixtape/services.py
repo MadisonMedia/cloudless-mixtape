@@ -33,6 +33,12 @@ SERVICE_ADJUST_ROTATION = "adjust_rotation"
 SERVICE_SYNC = "sync"
 SERVICE_EXPORT = "export"
 SERVICE_PLAY_TAG = "play_tag"
+SERVICE_START_LIGHTS = "start_light_show"
+SERVICE_STOP_LIGHTS = "stop_light_show"
+ATTR_AREAS = "areas"
+ATTR_MODE = "mode"
+ATTR_STRENGTH = "strength"
+ATTR_BRIGHTNESS = "brightness"
 ATTR_FORMAT = "format"
 ATTR_TAG = "tag"
 ATTR_SHUFFLE = "shuffle"
@@ -201,6 +207,27 @@ def async_register_services(hass: HomeAssistant) -> None:
         except MixtapeError as err:
             raise _error(err) from err
 
+    async def start_light_show(call: ServiceCall) -> None:
+        """Lights go with what the players play: the named areas and lights, or those of the last time."""
+        manager = _manager(hass)
+        lights = manager.lights
+        try:
+            await lights.async_refresh()
+            mode = lights.find_mode(call.data[ATTR_MODE]) if ATTR_MODE in call.data else None
+            for queue_id in _require_queues(manager, call):
+                if call.data.get(ATTR_AREAS):
+                    choice = lights.find_choice(call.data[ATTR_AREAS], mode)
+                else:
+                    choice = {key: mode or known for key, known in lights.last_choice(queue_id).items()}
+                await lights.async_set(queue_id, choice, call.data.get(ATTR_STRENGTH), call.data.get(ATTR_BRIGHTNESS))
+        except MixtapeError as err:
+            raise _error(err) from err
+
+    async def stop_light_show(call: ServiceCall) -> None:
+        manager = _manager(hass)
+        for queue_id in _require_queues(manager, call):
+            await manager.lights.async_stop(queue_id)
+
     async def sync(call: ServiceCall) -> None:
         await _manager(hass).async_sync()
 
@@ -265,6 +292,20 @@ def async_register_services(hass: HomeAssistant) -> None:
             }
         ),
     )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_START_LIGHTS,
+        start_light_show,
+        entity_schema(
+            {
+                vol.Optional(ATTR_AREAS): vol.All(cv.ensure_list, [cv.string]),
+                vol.Optional(ATTR_MODE): cv.string,
+                vol.Optional(ATTR_STRENGTH): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
+                vol.Optional(ATTR_BRIGHTNESS): vol.All(vol.Coerce(int), vol.Range(min=5, max=100)),
+            }
+        ),
+    )
+    hass.services.async_register(DOMAIN, SERVICE_STOP_LIGHTS, stop_light_show, entity_schema({}))
     hass.services.async_register(DOMAIN, SERVICE_SYNC, sync, vol.Schema({}))
     hass.services.async_register(
         DOMAIN,

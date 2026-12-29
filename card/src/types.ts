@@ -400,6 +400,83 @@ export interface PlayerState {
   lyrics_offset?: number;
   /** A Rotation that something else replaced the queue of: it can go on, or the old queue come back. */
   interrupted?: Interruption | null;
+  /** The light show that goes with what plays here; missing before Mixtape knew any. */
+  light_show?: { state: LightShowState; revision: number } | null;
+}
+
+export type LightShowState = "connecting" | "waiting" | "starting" | "running";
+
+/** How the lights of an area move with the music. Shares are 0 to 100. */
+export interface LightMode {
+  id: string;
+  /** Empty for those that come along. */
+  name: string;
+  max_stage: number;
+  beats: number;
+  bass: number;
+  loudness: number;
+  highs: number;
+  bright_min: number;
+  bright_max: number;
+  colors: "cover" | "stage" | "palette" | "white";
+  palette: string[];
+  pulse: number;
+  soft: number;
+  unison: number;
+  white: boolean;
+  breath: boolean;
+  peaks: boolean;
+  own: boolean;
+  /** One that comes along, with changed values. */
+  changed: boolean;
+}
+
+export interface LightArea {
+  key: string;
+  name: string;
+  kind: "room" | "group" | "own";
+  lamps: string[];
+  hidden: boolean;
+  /** The mode it starts with. */
+  mode: string;
+  /** Milliseconds its lights are ahead. */
+  offset: number;
+}
+
+export interface LightLamp {
+  id: string;
+  name: string;
+  /** Whether it can follow the beat; others only change slowly. */
+  fast: boolean;
+  /** The player whose show it belongs to, when that is another one. */
+  player_id: string | null;
+}
+
+export interface LightShow {
+  state: LightShowState;
+  /** Area or light, and its mode. */
+  choice: Record<string, string>;
+  strength: number;
+  brightness: number;
+  stage: number;
+  zones: { key: string; fast: string[]; slow: string[] }[];
+  /** Lights somebody changed by hand. */
+  out: string[];
+  problem: { key: string; detail: string } | null;
+}
+
+export interface LightsView {
+  modes: LightMode[];
+  areas: LightArea[];
+  lamps: LightLamp[];
+  bridges: { id: string; name: string; paired: boolean }[];
+  include_off: boolean;
+  pause_seconds: number;
+  pause_choices: number[];
+  /** How many lights a bridge can move quickly. */
+  max_fast: number;
+  last: { choice: Record<string, string>; strength: number; brightness: number } | null;
+  show: LightShow | null;
 }
 
 export interface Interruption {
@@ -872,6 +949,7 @@ export type Sheet =
   | { kind: "menu" }
   | { kind: "devices" }
   | { kind: "sleep" }
+  | { kind: "lights" }
   | { kind: "playlists"; uris: string[]; title: string }
   | { kind: "device"; uri: string; title: string }
   | { kind: "explain"; title: string; data: Explain | null }

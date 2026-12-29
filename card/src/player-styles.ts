@@ -335,6 +335,12 @@ export const playerStyles = css`
     display: flex;
     gap: 8px;
   }
+  /* Where the title would hardly fit, starting a light show is left to the menu */
+  @container (max-width: 345px) {
+    .top-actions .lamp:not(.on) {
+      display: none;
+    }
+  }
 
   .tap {
     position: absolute;

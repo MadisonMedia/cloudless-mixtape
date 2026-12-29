@@ -437,6 +437,18 @@ class MusicAssistantBackend:
                 return True
         return False
 
+    async def add_member(self, target_id: str, member_id: str) -> None:
+        """Let a player, or a client that only listens in, take part in what another one plays."""
+        await self._command("players/cmd/set_members", target_player=target_id, player_ids_to_add=[member_id])
+
+    async def is_member(self, target_id: str, member_id: str) -> bool:
+        """Whether a player takes part. Music Assistant drops members it does not know yet without a word."""
+        target = await self._command("players/get", player_id=target_id)
+        if isinstance(target, dict) and member_id in (target.get("group_members") or []):
+            return True
+        member = await self._command("players/get", player_id=member_id)
+        return isinstance(member, dict) and target_id in (member.get("synced_to"), member.get("active_group"))
+
     async def set_sleep_timer(self, queue_id: str, seconds: int) -> float | None:
         if seconds <= 0:
             await self._command("players/sleep_timer/clear", player_id=queue_id)
@@ -536,7 +548,14 @@ def parse_queue(data: Any) -> QueueInfo | None:
         autoplay=bool(data.get("autoplay_enabled")),
         shuffle=bool(data.get("shuffle_enabled")),
         items=int(data.get("items") or 0),
+        elapsed=_number(data.get("elapsed_time")),
+        elapsed_at=_number(data.get("elapsed_time_last_updated")),
+        media_type=str((current.get("media_item") or {}).get("media_type") or "") if current else "",
     )
+
+
+def _number(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def parse_party(config: Any, url: Any, queue_id: Any) -> PartyInfo:
