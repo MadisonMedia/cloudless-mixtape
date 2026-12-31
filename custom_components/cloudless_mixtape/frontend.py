@@ -20,6 +20,8 @@ _LOGGER = logging.getLogger(__name__)
 
 FILES = Path(__file__).parent / "frontend"
 CARD_FILE = "cloudless-mixtape-card.js"
+ICON_FILE = "logo-icon.js"
+LOGO_FILE = "logo.svg"
 DATA_CARD_URL = "cloudless_mixtape_card_url"
 
 
@@ -27,6 +29,14 @@ def card_version() -> str:
     """A short hash of the card, so browsers pick up a new version at once."""
     try:
         return hashlib.sha256((FILES / CARD_FILE).read_bytes()).hexdigest()[:10]
+    except OSError:
+        return "0"
+
+
+def icon_version() -> str:
+    """The same for the logo as an icon, together with its picture."""
+    try:
+        return hashlib.sha256((FILES / ICON_FILE).read_bytes() + (FILES / LOGO_FILE).read_bytes()).hexdigest()[:10]
     except OSError:
         return "0"
 
@@ -44,6 +54,9 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
     # The extra module makes the card available everywhere. The dashboard resource makes
     # sure it is ready before a dashboard renders, also in companion apps.
     frontend.add_extra_js_url(hass, card_url)
+    # The logo as an icon for the sidebar, "cloudless:mixtape".
+    version = await hass.async_add_executor_job(icon_version)
+    frontend.add_extra_js_url(hass, f"{URL_STATIC}/{ICON_FILE}?v={version}")
 
     @callback
     def _register_resource(_hass: HomeAssistant) -> None:
@@ -63,7 +76,7 @@ async def async_set_panel(hass: HomeAssistant, sidebar: bool) -> None:
         frontend_url_path=PANEL_URL,
         webcomponent_name="cloudless-mixtape-panel",
         sidebar_title="Mixtape" if sidebar else None,
-        sidebar_icon="mdi:cassette" if sidebar else None,
+        sidebar_icon="cloudless:mixtape" if sidebar else None,
         module_url=card_url,
         require_admin=False,
     )

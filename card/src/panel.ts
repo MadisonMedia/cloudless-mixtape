@@ -3,6 +3,7 @@
 import { LitElement, css, html } from "lit";
 import { property } from "lit/decorators.js";
 
+import { LOGO } from "./logo";
 import "./player";
 import type { CardConfig, Hass } from "./types";
 
@@ -30,7 +31,7 @@ export class MixtapePanel extends LitElement {
     .bar {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 8px;
       min-height: 56px;
       padding: 0 8px;
       padding-top: env(safe-area-inset-top, 0px);
@@ -50,7 +51,7 @@ export class MixtapePanel extends LitElement {
   override render() {
     return html`<div class="page">
       ${this.narrow
-        ? html`<div class="bar"><ha-menu-button .hass=${this.hass} .narrow=${this.narrow}></ha-menu-button><span>Mixtape</span></div>`
+        ? html`<div class="bar"><ha-menu-button .hass=${this.hass} .narrow=${this.narrow}></ha-menu-button><img src=${LOGO} width="28" height="28" alt="" /><span>Mixtape</span></div>`
         : html`<span></span>`}
       <cloudless-mixtape-player dialog page .hass=${this.hass} .config=${CONFIG}></cloudless-mixtape-player>
     </div>`;

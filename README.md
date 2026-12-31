@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/MadisonMedia/cloudless-mixtape/main/custom_components/cloudless_mixtape/brand/icon@2x.png" alt="Mixtape logo: two cassettes" width="120">
+
 # Cloudless Mixtape
 
 Ratings and a weighted mix for [Music Assistant](https://www.music-assistant.io), as a Home Assistant integration. Mixtape keeps its own record of every song: rating, heart, the date you added it and what you played. That record does not depend on Music Assistant's database or on your music provider, so it survives a rebuild of Music Assistant and a move from one provider to another.

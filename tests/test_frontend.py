@@ -16,14 +16,17 @@ async def test_card_is_served(hass: HomeAssistant, hass_client) -> None:
     assert await async_setup_component(hass, "http", {})
     with patch.object(frontend.frontend, "add_extra_js_url") as add_url:
         await frontend.async_register_frontend(hass)
-    url = add_url.call_args[0][1]
+    url, icon_url = (call.args[1] for call in add_url.call_args_list)
     assert url.startswith(f"{URL_STATIC}/{frontend.CARD_FILE}?v=")
+    assert icon_url.startswith(f"{URL_STATIC}/{frontend.ICON_FILE}?v=")
     assert (frontend.FILES / frontend.CARD_FILE).is_file()
 
     client = await hass_client()
     response = await client.get(url)
     assert response.status == 200
     assert "cloudless-mixtape-card" in await response.text()
+    for path in (icon_url, f"{URL_STATIC}/{frontend.LOGO_FILE}"):
+        assert (await client.get(path)).status == 200
 
     # Browsers that accept it get the compressed copy, which holds exactly the card
     card = (frontend.FILES / frontend.CARD_FILE).read_bytes()

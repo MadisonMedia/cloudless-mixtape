@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/MadisonMedia/cloudless-mixtape/main/custom_components/cloudless_mixtape/brand/icon@2x.png" alt="Mixtape-Logo: zwei Kassetten" width="120">
+
 # Cloudless Mixtape
 
 Bewertungen und ein gewichteter Mix für [Music Assistant](https://www.music-assistant.io), als Integration für Home Assistant. Mixtape führt zu jedem Song eigene Daten: Bewertung, Herz, das Datum, an dem du ihn hinzugefügt hast, und was du gespielt hast. Diese Daten hängen weder an der Datenbank von Music Assistant noch am Musikanbieter. Sie überstehen deshalb einen Neuaufbau von Music Assistant und einen Wechsel des Anbieters.
