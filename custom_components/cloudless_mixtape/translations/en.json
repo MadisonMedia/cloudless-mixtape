@@ -172,7 +172,7 @@
       "fields": {
         "format": {
           "name": "Format",
-          "description": "JSON for a complete copy, CSV for a spreadsheet."
+          "description": "OML for a complete copy, CSV for a spreadsheet, or your tags as playlists."
         },
         "profile": {
           "name": "Profile",
@@ -244,7 +244,7 @@
     },
     "light_mode": {
       "options": {
-        "calm": "Calm",
+        "calm": "Mood",
         "gentle": "Gentle",
         "balanced": "Balanced",
         "party": "Party"

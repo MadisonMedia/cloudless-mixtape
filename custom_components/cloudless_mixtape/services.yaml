@@ -23,7 +23,7 @@ rate:
           mode: box
     profile:
       advanced: true
-      example: "Matt"
+      example: "Anna"
       selector:
         text:
 
@@ -46,7 +46,7 @@ set_favorite:
           mode: box
     profile:
       advanced: true
-      example: "Matt"
+      example: "Anna"
       selector:
         text:
 
@@ -57,7 +57,7 @@ start_rotation:
       domain: media_player
   fields:
     preset:
-      example: "Neu & gut"
+      example: "Party"
       selector:
         text:
     settings:
@@ -66,7 +66,7 @@ start_rotation:
         object:
     profile:
       advanced: true
-      example: "Matt"
+      example: "Anna"
       selector:
         text:
 
@@ -77,7 +77,7 @@ set_rotation:
       domain: media_player
   fields:
     preset:
-      example: "Neu & gut"
+      example: "Party"
       selector:
         text:
     settings:
@@ -86,7 +86,7 @@ set_rotation:
         object:
     profile:
       advanced: true
-      example: "Matt"
+      example: "Anna"
       selector:
         text:
 
@@ -130,7 +130,7 @@ export:
             - xspf
     profile:
       advanced: true
-      example: "Matt"
+      example: "Anna"
       selector:
         text:
 
@@ -151,7 +151,7 @@ play_tag:
         boolean:
     profile:
       advanced: true
-      example: "Matt"
+      example: "Anna"
       selector:
         text:
 

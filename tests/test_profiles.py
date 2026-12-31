@@ -207,9 +207,9 @@ def test_changes_from_outside_are_logged_and_old_ones_go(library: Library) -> No
 
 
 def test_people_and_profiles(library: Library) -> None:
-    lena, created = library.ensure_user_profile("user-lena", "  Lena   Lorenz ")
+    lena, created = library.ensure_user_profile("user-lena", "  Lena   Beispiel ")
     assert created and library.ensure_user_profile("user-lena", "Lena") == (lena, False)
-    assert library.profiles()[-1]["name"] == "Lena Lorenz"
+    assert library.profiles()[-1]["name"] == "Lena Beispiel"
 
     library.assign_user("user-terminal", library.main_profile)
     assert library.profile_of_user("user-terminal") == library.main_profile

@@ -274,6 +274,20 @@ async def test_somebody_else_streams(hass, playing, lights, hue, hass_ws_client)
     await until(lambda: hue.streams and hue.streams[-1].running)
 
 
+async def test_a_bridge_gets_free_again(hass, playing, lights, hue, hass_ws_client, monkeypatch) -> None:
+    monkeypatch.setattr("custom_components.cloudless_mixtape.lights.show.BLOCKED_AGAIN", 0.1)
+    monkeypatch.setattr("custom_components.cloudless_mixtape.lights.show.HEALTH", 0.1)
+    await paired(hass, hass_ws_client, hue)
+    hue.busy = [("tv", "TV area")]
+    await ws(hass, hass_ws_client, "lights/set", player_id=PLAYER, choice={SOFA: "party"})
+    show = playing.lights.shows[PLAYER]
+    await until(lambda: show.blocked)
+    assert not hue.streams
+    hue.busy = []
+    await until(lambda: hue.streams and hue.streams[-1].running)
+    assert not show.blocked
+
+
 async def test_second_show_and_moving(hass, playing, lights, hue, hass_ws_client, fake_ma: FakeMusicAssistant) -> None:
     fake_ma.add_queue("bath", "Bath")
     fake_ma.emit("queue_updated", "bath", dict(fake_ma.queues["bath"]))

@@ -42,6 +42,7 @@ OFFSET_MAX = 500  # milliseconds
 PAUSE_CHOICES = (0, 2, 5, 10, 30, 60)
 PAUSE_SECONDS = 2
 BRIDGE_TTL = 600.0  # seconds the list of lights of a bridge holds
+BRIDGE_RETRY = 60.0  # the same after it did not answer
 GIVEN_BACK = 20.0  # seconds Home Assistant may still tell the light of the show after it ended
 SETTLE = 3.0  # seconds after a light joined in which a bridge may still report what was
 WAIT_FOR_LIGHTS = 60
@@ -178,6 +179,8 @@ class LightShows:
                 self._streams[bridge.id] = await bridge.lights()
                 self._streams_at[bridge.id] = time.monotonic()
             except (HueError, KeyError) as err:
+                # Not on every look: a bridge that is away takes ten seconds to say nothing
+                self._streams_at[bridge.id] = time.monotonic() - BRIDGE_TTL + BRIDGE_RETRY
                 _LOGGER.warning("The Hue bridge does not tell its lights: %s", err)
         streams = {
             light: (bridge, service)
