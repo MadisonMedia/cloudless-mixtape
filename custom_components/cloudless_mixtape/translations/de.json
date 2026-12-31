@@ -172,7 +172,7 @@
       "fields": {
         "format": {
           "name": "Format",
-          "description": "JSON für eine vollständige Sicherung, CSV für eine Tabelle."
+          "description": "OML für eine vollständige Sicherung, CSV für eine Tabelle oder deine Tags als Playlists."
         },
         "profile": {
           "name": "Profil",

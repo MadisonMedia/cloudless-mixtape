@@ -17,7 +17,7 @@ from ..core.lights import Choice, Zone, plan
 from ..core.models import QueueInfo
 from . import house
 from .feed import Feed
-from .hue import HueError, HueStream
+from .hue import AREA, HueError, HueStream
 
 if TYPE_CHECKING:
     from . import LightShows
@@ -30,6 +30,7 @@ EARLY_SLOW = 0.5  # the same for commands through Home Assistant
 CHECK = 0.1
 SLOW_CHECK = 0.25
 HEALTH = 5.0
+BLOCKED_AGAIN = 60.0  # seconds until we ask a bridge again that was busy or away
 RETRY = 3.0  # seconds after something went wrong
 JOIN_TRIES = 8
 JOIN_WAIT = 0.5  # seconds until Music Assistant has worked in a new member
@@ -71,6 +72,7 @@ class Show:
         self._silent = False
         self._stopped = time.monotonic()
         self._retry_at = 0.0
+        self._asked_at = 0.0
         self._joining = False
         self._joined_at = 0.0
         self._tasks: list[asyncio.Task[Any]] = []
@@ -271,6 +273,7 @@ class Show:
             except HueError as err:
                 _LOGGER.warning("The light show cannot stream to the Hue bridge: %s %s", err.key, err)
                 self.blocked[bridge] = (err.key, str(err))
+                self._asked_at = time.monotonic()
                 failed = True
             else:
                 self._streams[bridge] = stream
@@ -386,7 +389,22 @@ class Show:
                 busy = next((name for _, name in await stream.bridge.streaming()), "")
             if busy:
                 self.blocked[bridge] = ("bridge_busy", busy)
+                self._asked_at = time.monotonic()
             self.replan()
+        if self.blocked and time.monotonic() - self._asked_at >= BLOCKED_AGAIN:
+            self._asked_at = time.monotonic()
+            await self._unblock()
+
+    async def _unblock(self) -> None:
+        """A bridge that was busy or away may be free again."""
+        for bridge, (reason, _) in list(self.blocked.items()):
+            known = self.owner.bridges.get(bridge)
+            if known is None or reason not in ("bridge_busy", "bridge_unreachable"):
+                continue
+            with contextlib.suppress(HueError):
+                if all(name == AREA for _, name in await known.streaming()):
+                    self.blocked.pop(bridge, None)
+                    self.replan()
 
     async def _drift(self) -> None:
         """Slow changes for all lights without a stream."""

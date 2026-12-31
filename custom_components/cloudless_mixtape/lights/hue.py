@@ -102,8 +102,8 @@ class Bridge:
     async def stop(self, area: str) -> None:
         await self._request("PUT", f"entertainment_configuration/{area}", {"action": "stop"})
 
-    async def use(self, services: list[str]) -> tuple[str, dict[str, int]]:
-        """Make Mixtape's own area hold exactly these lights. Gives back its id and the channel of each."""
+    async def use(self, services: list[str]) -> tuple[str, dict[str, list[int]]]:
+        """Make Mixtape's own area hold exactly these lights. Gives back its id and the channels of each."""
         last = max(1, len(services) - 1)
         places = {
             "service_locations": [
@@ -132,11 +132,11 @@ class Bridge:
             )
             area = made[0]["rid"]
         found = (await self._request("GET", f"entertainment_configuration/{area}"))[0]
-        return area, {
-            member["service"]["rid"]: channel["channel_id"]
-            for channel in found.get("channels") or []
-            for member in channel.get("members") or []
-        }
+        channels: dict[str, list[int]] = {}
+        for channel in found.get("channels") or []:
+            for member in channel.get("members") or []:
+                channels.setdefault(member["service"]["rid"], []).append(channel["channel_id"])
+        return area, channels
 
 
 class HueStream:
@@ -164,7 +164,7 @@ class HueStream:
             await self.bridge.stop(area)
         self.lamps = dict(lamps)
         self._area, channels = await self.bridge.use(list(lamps.values()))
-        self._channels = {lamp: [channels[service]] for lamp, service in lamps.items() if service in channels}
+        self._channels = {lamp: channels[service] for lamp, service in lamps.items() if service in channels}
         session = EntertainmentSession(self.bridge.host, self.bridge.app_key, self.bridge.client_key, idle_timeout=0)
         try:
             await session.start(self._area, stop_others=False)

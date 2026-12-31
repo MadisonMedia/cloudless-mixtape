@@ -8,7 +8,7 @@ import math
 
 import pytest
 
-from custom_components.cloudless_mixtape.core.light_effects import FLASHES, Renderer, SlowPlan
+from custom_components.cloudless_mixtape.core.light_effects import FLASHES, Renderer, SlowPlan, measures
 from custom_components.cloudless_mixtape.core.light_music import BANDS, RATE, Moment, Music, SongMemory, StageKeeper
 from custom_components.cloudless_mixtape.core.lights import (
     COLORS_PALETTE,
@@ -138,17 +138,21 @@ def test_stages_do_not_flicker() -> None:
 
 
 @pytest.mark.parametrize("mode", list(MODES))
-@pytest.mark.parametrize("gap", [0.5, 0.21])
-def test_never_flashes_too_fast(mode: str, gap: float) -> None:
+@pytest.mark.parametrize("gap", [0.5, 0.47, 0.4, 0.21])
+@pytest.mark.parametrize("cover", [(), ((240.0, 1.0), (55.0, 1.0), (0.0, 1.0))])
+def test_never_flashes_too_fast(mode: str, gap: float, cover: tuple) -> None:
     """WCAG 2.3.1: at most three flashes a second, for every light and for the room, however fast the song is."""
     lamps = [f"light.l{index}" for index in range(5)]
     renderer = Renderer()
     renderer.strength = 100
+    renderer.cover = cover
     renderer.set_zones([Zone("room", MODES[mode], streamed=lamps)])
     _, _, pictures = play(Song(40, gap, 5), renderer)
-    for lamp in lamps:
-        assert flashes([max(picture[lamp]) for picture in pictures]) <= FLASHES
-    assert flashes([sum(max(color) for color in picture.values()) / 5 for picture in pictures]) <= FLASHES
+    # Colors count as well: from blue to white is a flash even when the strongest part stays the same
+    for way in range(3):
+        for lamp in lamps:
+            assert flashes([measures(picture[lamp])[way] for picture in pictures]) <= FLASHES
+        assert flashes([sum(measures(color)[way] for color in p.values()) / 5 for p in pictures]) <= FLASHES
 
 
 def test_modes_differ_and_show_the_beat() -> None:

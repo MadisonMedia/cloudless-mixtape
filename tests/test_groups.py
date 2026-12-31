@@ -52,7 +52,7 @@ def active(manager) -> dict:
     return {entry["leader"]: entry for entry in manager.groups.snapshot()}
 
 
-async def save(hass, hass_ws_client, members: list[str], name: str = "Dings") -> str:
+async def save(hass, hass_ws_client, members: list[str], name: str = "Downstairs") -> str:
     response = await ws(hass, hass_ws_client, "groups/save", name=name, members=members)
     assert response["success"], response
     return response["result"]["id"]
@@ -168,7 +168,7 @@ async def test_editing_an_active_group_works_at_once(
     put(hass, A, "playing", [A, B, C])
     await settle(hass)
 
-    response = await ws(hass, hass_ws_client, "groups/save", group_id=group_id, name="Dings", members=[A, B, D])
+    response = await ws(hass, hass_ws_client, "groups/save", group_id=group_id, name="Downstairs", members=[A, B, D])
     assert response["success"], response
     assert joins[-1].data == {"entity_id": A, "group_members": [D]}
     assert [call.data["entity_id"] for call in unjoins] == [C]

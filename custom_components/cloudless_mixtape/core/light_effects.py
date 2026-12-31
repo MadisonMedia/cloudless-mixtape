@@ -16,6 +16,7 @@ Picture = dict[str, tuple[float, float, float]]  # light -> red, green, blue, ea
 ROLES = ("kick", "snare", "mid", "kick", "high", "mid")  # what the lights of an area listen to, in turn
 FLASHES = 3  # strong flashes within a second, for a light and for all together (WCAG 2.3.1). Not a setting.
 FLASH_RISE = 0.10  # how much brighter counts as a flash
+GAMMA = 2.2
 STEP = 1 / 30
 JUMP = 0.5  # seconds without a picture after which the effects start afresh
 
@@ -59,6 +60,47 @@ class _Limit:
                 self.flashes.append(now)
 
 
+Rgb = tuple[float, float, float]
+
+
+def measures(color: Rgb) -> Rgb:
+    """How bright a color is, in three ways: its strongest part, its luminance, and that of a screen.
+
+    A change of color alone can be a flash: white and yellow are far brighter than blue. Which of the
+    three comes closest depends on the light, so the limit holds for each of them.
+    """
+    red, green, blue = color
+    return (
+        max(color),
+        0.2126 * red + 0.7152 * green + 0.0722 * blue,
+        0.2126 * red**GAMMA + 0.7152 * green**GAMMA + 0.0722 * blue**GAMMA,
+    )
+
+
+class _Guard:
+    """Keeps the finished colors of a light, or the mean of a room, from flashing too often."""
+
+    def __init__(self) -> None:
+        self._limits = (_Limit(), _Limit(), _Limit())
+
+    def share(self, now: float, values: Rgb) -> float:
+        """How much of the light may stay. Dimming lowers all three, so the lowest share fits every one."""
+        share = 1.0
+        for limit, value, power in zip(self._limits, values, (1, 1, GAMMA), strict=True):
+            allowed = limit.allow(now, value)
+            if allowed < value:
+                share = min(share, (allowed / value) ** (1 / power))
+        return share
+
+    def show(self, now: float, values: Rgb) -> None:
+        for limit, value in zip(self._limits, values, strict=True):
+            limit.show(now, value)
+
+
+def _dim(color: Rgb, share: float) -> Rgb:
+    return (color[0] * share, color[1] * share, color[2] * share)
+
+
 @dataclass
 class _Lit:
     """One light of an area."""
@@ -66,7 +108,7 @@ class _Lit:
     glow: float = 0.0  # what is left of its last pulse
     hue: float | None = None
     saturation: float = 0.98
-    limit: _Limit = field(default_factory=_Limit)
+    guard: _Guard = field(default_factory=_Guard)
 
 
 @dataclass
@@ -81,7 +123,7 @@ class _Moving:
     aim: float = 0.0
     hit: float = 0.0
     white: float = 0.0
-    room: _Limit = field(default_factory=_Limit)  # all its lights taken together
+    room: _Guard = field(default_factory=_Guard)  # all its lights taken together
 
 
 def blend(first: float, second: float, share: float) -> float:
@@ -218,7 +260,7 @@ class Renderer:
             breath = clip((self.felt(moment.soon) - drive - 0.16) / 0.25) * min(1.0, pulse + 0.2)
         colors = palette_for(mode, stage, self.cover)
         weights = {"kick": mode.bass, "snare": mode.highs, "mid": mode.loudness, "high": mode.highs}
-        values: list[float] = []
+        shown: list[Rgb] = []
         for index, light in enumerate(area.lights):
             role = ROLES[index % len(ROLES)] if count > 1 else "kick"
             hit = (0.4 if role == "kick" else 0.75) * moment.hits[role] * weights[role] / 100
@@ -232,31 +274,23 @@ class Renderer:
             base += 0.10 * pulse * moment.level[role] * drive * weights[role] / 100
             lift = 1 - (1 - min(1.0, light.glow)) * (1 - min(1.0, area.hit))
             value = min(top, base + max(0.0, top - base) * lift) * (1 - 0.75 * breath)
-            values.append(light.limit.allow(now, max(0.012, clip(value))))
             self._tint(light, area, index, colors, passed)
-        self._show(area, now, values)
-        for name, light in zip(area.zone.streamed, area.lights, strict=True):
             saturation = light.saturation * (1 - min(0.9, area.white))
-            shown = light.limit.shown * self.brightness / 100
-            red, green, blue = colorsys.hsv_to_rgb(light.hue / 360 % 1 if light.hue is not None else 0, saturation, 1)
-            picture[name] = (red * shown, green * shown, blue * shown)
+            hue = light.hue / 360 % 1 if light.hue is not None else 0
+            color = colorsys.hsv_to_rgb(hue, saturation, max(0.012, clip(value)))
+            shown.append(_dim(color, light.guard.share(now, measures(color))))
+        # Lights that flash in turn make the room flash, so the limit holds for all of them together, too
+        share = area.room.share(now, self._mean(shown))
+        shown = [_dim(color, share) for color in shown]
+        area.room.show(now, self._mean(shown))
+        for name, light, color in zip(area.zone.streamed, area.lights, shown, strict=True):
+            light.guard.show(now, measures(color))
+            picture[name] = _dim(color, self.brightness / 100)
 
     @staticmethod
-    def _show(area: _Moving, now: float, values: list[float]) -> None:
-        """Lights that flash in turn make the room flash, so the limit holds for all of them together, too."""
-        count = len(values)
-        mean = sum(values) / count
-        excess = (mean - area.room.allow(now, mean)) * count
-        if excess > 0:
-            risen = sum(max(0.0, value - lit.limit.shown) for lit, value in zip(area.lights, values, strict=True))
-            keep = clip(1 - excess / risen) if risen > 0 else 1.0
-            values = [
-                lit.limit.shown + (value - lit.limit.shown) * keep if value > lit.limit.shown else value
-                for lit, value in zip(area.lights, values, strict=True)
-            ]
-        for lit, value in zip(area.lights, values, strict=True):
-            lit.limit.show(now, value)
-        area.room.show(now, sum(values) / count)
+    def _mean(colors: list[Rgb]) -> Rgb:
+        first, second, third = zip(*(measures(color) for color in colors), strict=True)
+        return sum(first) / len(colors), sum(second) / len(colors), sum(third) / len(colors)
 
     @staticmethod
     def _tint(light: _Lit, area: _Moving, index: int, colors: tuple[Color, ...], passed: float) -> None:
